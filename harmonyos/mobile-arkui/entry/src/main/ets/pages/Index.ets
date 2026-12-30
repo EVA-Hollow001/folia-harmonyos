@@ -440,6 +440,7 @@ struct Index {
                   hifiPause: function() { return call('hifiPause', {}); },
                   hifiSeek: function(positionSec) { return call('hifiSeek', { positionSec: positionSec }); },
                   hifiStop: function() { return call('hifiStop', {}); },
+                  hifiSetLoopFile: function(loop) { return call('hifiSetLoopFile', { loop: !!loop }); },
                   hifiSnapshot: function() { return call('hifiSnapshot', {}); },
                   listMobileMods: function() { return call('listMobileMods', {}); },
                   setMobileModEnabled: function(modId, enabled) { return call('setMobileModEnabled', { modId: modId, enabled: !!enabled }); },

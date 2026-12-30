@@ -225,14 +225,49 @@ export class MobileModStore {
     return this.listMods();
   }
 
-  uninstallMod(modId: string): MobileModEntry[] {
-    const dir = `${this.modsDir}/${modId}`;
-    this.clearFileCache();
+  private removeDirRecursive(dirPath: string): void {
     try {
-      fs.rmdirSync(dir);
+      if (!fs.accessSync(dirPath)) return;
+    } catch {
+      return;
+    }
+    let entries: string[] = [];
+    try {
+      entries = fs.listFileSync(dirPath);
+    } catch {
+      entries = [];
+    }
+    for (let i = 0; i < entries.length; i++) {
+      const child = `${dirPath}/${entries[i]}`;
+      try {
+        const st = fs.statSync(child);
+        if (st.isDirectory()) {
+          this.removeDirRecursive(child);
+        } else {
+          fs.unlinkSync(child);
+        }
+      } catch {
+        try {
+          fs.unlinkSync(child);
+        } catch {
+          // ignore single entry removal failure
+        }
+      }
+    }
+    try {
+      fs.rmdirSync(dirPath);
     } catch {
       // ignore
     }
+  }
+
+  uninstallMod(modId: string): MobileModEntry[] {
+    if (!modId || modId.indexOf('/') >= 0 || modId.indexOf('\\') >= 0 || modId.indexOf('..') >= 0) {
+      return this.listMods();
+    }
+    const dir = `${this.modsDir}/${modId}`;
+    this.clearFileCache();
+    this.removeDirRecursive(dir);
     const reg = this.readRegistry();
     const nextEnabled: Record<string, boolean> = {};
     const keys = Object.keys(reg.enabled);

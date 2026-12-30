@@ -34,6 +34,15 @@ function isAudioFileName(name: string): boolean {
 
 const REGISTRY_KEY = 'folia_mobile_local_audio_registry_v1';
 
+interface CacheFileEntry {
+  path: string;
+  size: number;
+  mtime: number;
+}
+
+const MAX_HIFI_CACHE_OTHERS = 2;
+const MAX_HIFI_CACHE_TOTAL_BYTES = 250 * 1024 * 1024;
+
 const MIME_MAP: Record<string, string> = {
   'flac': 'audio/flac',
   'mp3': 'audio/mpeg',
@@ -42,6 +51,12 @@ const MIME_MAP: Record<string, string> = {
   'aac': 'audio/aac',
   'ogg': 'audio/ogg',
   'opus': 'audio/opus',
+  'alac': 'audio/mp4',
+  'aiff': 'audio/aiff',
+  'ape': 'audio/x-ape',
+  'wv': 'audio/x-wavpack',
+  'dsf': 'audio/x-dsf',
+  'dff': 'audio/x-dff',
   'webm': 'audio/webm',
 };
 
@@ -133,7 +148,7 @@ export class LocalAudioBridge {
       const audioPicker = new picker.DocumentViewPicker(this.context);
       const opts = new picker.DocumentSelectOptions();
       opts.maxSelectNumber = maxSelect;
-      opts.fileSuffixFilters = ['.flac', '.mp3', '.wav', '.m4a', '.aac', '.ogg', '.opus'];
+      opts.fileSuffixFilters = AUDIO_EXTENSIONS.slice();
       const uris: string[] = await audioPicker.select(opts);
       await this.tryPersistUriPermission(uris);
       const result: PickedAudioItem[] = [];
@@ -236,7 +251,14 @@ export class LocalAudioBridge {
         existingUris.add(v.uri);
       });
 
-      const dirPath = new fileUri.FileUri(uris[0]).path;
+      let dirPath = '';
+      try {
+        dirPath = new fileUri.FileUri(uris[0]).path;
+      } catch (uriErr) {
+        const ue = uriErr as BusinessError;
+        console.warn(`[FoliaLocalAudio] FileUri parse failed: ${ue?.message ?? ''}`);
+        return [];
+      }
       const result: PickedAudioItem[] = [];
       this.collectAudioFromDir(dirPath, 0, result, existingUris, Math.max(1, maxImport));
       if (result.length > 0) {
@@ -308,16 +330,61 @@ export class LocalAudioBridge {
     return this.base64Helper.encodeToStringSync(new Uint8Array(buf));
   }
 
+  private pruneHifiLocalCache(keepFileName: string): void {
+    if (!this.context) return;
+    try {
+      const dir = this.context.cacheDir;
+      const names = fs.listFileSync(dir);
+      let keepSize = 0;
+      const others: CacheFileEntry[] = [];
+      for (let i = 0; i < names.length; i++) {
+        const name = names[i];
+        if (!name.startsWith('hifi_local_')) continue;
+        const fullPath = `${dir}/${name}`;
+        try {
+          const st = fs.statSync(fullPath);
+          if (name === keepFileName) {
+            keepSize = st.size;
+          } else {
+            others.push({ path: fullPath, size: st.size, mtime: st.mtime });
+          }
+        } catch {
+          // ignore unreadable cache file
+        }
+      }
+      others.sort((a: CacheFileEntry, b: CacheFileEntry) => b.mtime - a.mtime);
+      let keptCount = 0;
+      let totalBytes = keepSize;
+      for (let i = 0; i < others.length; i++) {
+        const entry = others[i];
+        if (keptCount < MAX_HIFI_CACHE_OTHERS && totalBytes + entry.size <= MAX_HIFI_CACHE_TOTAL_BYTES) {
+          keptCount += 1;
+          totalBytes += entry.size;
+        } else {
+          try {
+            fs.unlinkSync(entry.path);
+          } catch {
+            // ignore unlink error
+          }
+        }
+      }
+    } catch {
+      // ignore cache scan error
+    }
+  }
+
   copyToPlayablePath(id: string): string | null {
     const item = this.entries.get(id);
     if (!item || !this.context) return null;
     const dot = item.name.lastIndexOf('.');
     const ext = dot >= 0 ? item.name.substring(dot).toLowerCase() : '.mp3';
-    const dest = `${this.context.cacheDir}/hifi_local_${id}${ext}`;
+    const fileName = `hifi_local_${id}${ext}`;
+    const dest = `${this.context.cacheDir}/${fileName}`;
     try {
       if (fs.accessSync(dest)) {
         const st = fs.statSync(dest);
         if (st.size > 0 && (item.size <= 0 || st.size === item.size)) {
+          this.pruneHifiLocalCache(fileName);
           return dest;
         }
       }
@@ -335,6 +402,7 @@ export class LocalAudioBridge {
         fs.writeSync(dst.fd, buf, { length: readLen });
         readLen = fs.readSync(src.fd, buf);
       }
+      this.pruneHifiLocalCache(fileName);
       return dest;
     } catch (err) {
       const e = err as BusinessError;

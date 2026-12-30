@@ -31,6 +31,7 @@ interface MobileHifiBridge {
     hifiPause?: () => Promise<void>;
     hifiSeek?: (positionSec: number) => Promise<void>;
     hifiStop?: () => Promise<void>;
+    hifiSetLoopFile?: (loop: boolean) => Promise<void>;
     hifiSnapshot?: () => Promise<HifiEngineState | null>;
     on?: (name: string, fn: (data: unknown) => void) => () => void;
 }
@@ -138,7 +139,7 @@ export function getMobileHifiApi(): HifiApi | undefined {
         pause: async () => { await bridge.hifiPause?.(); },
         seek: async (posSec: number) => { await bridge.hifiSeek?.(posSec); },
         stop: async () => { await bridge.hifiStop?.(); },
-        setLoopFile: async () => undefined,
+        setLoopFile: async (loop: boolean) => { await bridge.hifiSetLoopFile?.(loop); },
         preloadNext: async () => false,
         clearNext: async () => undefined,
         getSnapshot: async () => (await bridge.hifiSnapshot?.()) ?? ({

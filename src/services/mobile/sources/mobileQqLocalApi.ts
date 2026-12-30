@@ -806,9 +806,30 @@ async function resolveProfileWithRefresh(cred: QqMobileCredential): Promise<{ pr
     }
 }
 
-async function handleMusicPlay(songmid: string, quality: string): Promise<Record<string, unknown>> {
+async function handleMusicPlay(songmid: string, quality: string, mediaMidHint = ''): Promise<Record<string, unknown>> {
     const cred = getEffectiveCredential();
     const uin = cred ? credMusicId(cred) : '0';
+    let mediaMid = mediaMidHint.trim();
+    let sizeTry = 0;
+
+    if (!mediaMid) {
+        try {
+            const detail = await callMusicuRpc(
+                'music.pf_song_detail_svr',
+                'get_song_detail_yqq',
+                { song_type: 0, song_mid: songmid },
+                { cred, android: false },
+            );
+            const trackInfo = (detail.track_info as Record<string, unknown> | undefined) ?? {};
+            const fileInfo = (trackInfo.file as Record<string, unknown> | undefined) ?? {};
+            const fetchedMid = String(fileInfo.media_mid || '').trim();
+            if (fetchedMid) mediaMid = fetchedMid;
+            sizeTry = Number(fileInfo.size_try ?? 0) || 0;
+        } catch {
+            // 详情查询失败时回退使用 songmid，不阻断播放链路
+        }
+    }
+
     const candidates: Array<{ prefix: string; ext: string; key: string }> = quality === 'flac' || quality === 'lossless'
         ? [
             { prefix: 'F000', ext: 'flac', key: 'flac' },
@@ -827,8 +848,9 @@ async function handleMusicPlay(songmid: string, quality: string): Promise<Record
                 { prefix: 'C400', ext: 'm4a', key: 'm4a' },
             ];
     const guid = '7391482650';
-    for (const c of candidates) {
-        const filename = `${c.prefix}${songmid}${songmid}.${c.ext}`;
+    // 与 qq-music-api playbackFiles.js 严格一致：完整音质为 prefix + songmid + (media_mid || songmid) + ext
+    const fullSecondId = mediaMid || songmid;
+    const requestVkey = async (filename: string): Promise<string> => {
         const { body: raw } = await callMusicuRaw({
             req_0: {
                 module: 'music.vkey.GetVkeyServer',
@@ -847,11 +869,24 @@ async function handleMusicPlay(songmid: string, quality: string): Promise<Record
         const data = (raw.req_0 as Record<string, unknown> | undefined)?.data as Record<string, unknown> | undefined;
         const list = Array.isArray(data?.midurlinfo) ? data.midurlinfo as Array<Record<string, unknown>> : [];
         const purl = String(list[0]?.purl || '');
-        if (purl) {
-            const sips = Array.isArray(data?.sip) ? data.sip as string[] : ['https://ws.stream.qqmusic.qq.com/'];
-            const domain = sips[0] || 'https://ws.stream.qqmusic.qq.com/';
-            const playUrl = `${domain.replace(/\/+$/, '')}/${purl.replace(/^\/+/, '')}`;
-            return { data: { playUrl: { [songmid]: { url: playUrl, quality: c.key } } } };
+        if (!purl) return '';
+        const sips = Array.isArray(data?.sip) ? data.sip as string[] : ['https://ws.stream.qqmusic.qq.com/'];
+        const domain = sips[0] || 'https://ws.stream.qqmusic.qq.com/';
+        return `${domain.replace(/\/+$/, '')}/${purl.replace(/^\/+/, '')}`;
+    };
+
+    for (const c of candidates) {
+        const playUrl = await requestVkey(`${c.prefix}${songmid}${fullSecondId}.${c.ext}`);
+        if (playUrl) {
+            return { data: { playUrl: { [songmid]: { url: playUrl, quality: c.key, mediaMid: fullSecondId } } } };
+        }
+    }
+
+    // 完整音质均不可用且存在试听文件时，使用 RS02 + 真实 media_mid 试听兜底（不能用 songmid 替代）
+    if (sizeTry > 0 && mediaMid && mediaMid !== songmid) {
+        const previewUrl = await requestVkey(`RS02${mediaMid}.mp3`);
+        if (previewUrl) {
+            return { data: { playUrl: { [songmid]: { url: previewUrl, quality: 'preview', isPreview: true, mediaMid } } } };
         }
     }
     return { data: { playUrl: {} } };
@@ -1131,7 +1166,8 @@ export async function handleMobileQqInternalRequest(urlStr: string, init?: Reque
         if (path.startsWith('/getMusicPlay/')) {
             const songmid = decodeURIComponent(path.slice('/getMusicPlay/'.length));
             const quality = sp.get('quality') || 'flac';
-            return jsonResponse(await handleMusicPlay(songmid, quality));
+            const mediaMidHint = sp.get('mediaMid') || sp.get('media_mid') || '';
+            return jsonResponse(await handleMusicPlay(songmid, quality, mediaMidHint));
         }
         if (path.startsWith('/getSongListDetail/')) {
             const disstid = decodeURIComponent(path.slice('/getSongListDetail/'.length));

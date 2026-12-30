@@ -441,6 +441,9 @@ function ohosSpawnMpv(cmd, args, opts) {
   let directLastPaused = null;
   let directCachedVol = 100;
   let directCachedMuted = false;
+  let directCachedLoop = false;
+  let directDeviceLabel = 'USB-DAC';
+  let directCachedMpvVol = 100;
 
   const stopDirectTimers = () => {
     if (directPollTimer) { clearInterval(directPollTimer); directPollTimer = null; }
@@ -455,6 +458,7 @@ function ohosSpawnMpv(cmd, args, opts) {
     directPendingCmd = null;
     directPendingUrl = '';
     directStartedSent = false;
+    directCachedLoop = false;
     if (wasActive && global.__ohosUsbDacApi && typeof global.__ohosUsbDacApi.directStop === 'function') {
       try { global.__ohosUsbDacApi.directStop(); } catch (_) {}
     }
@@ -578,10 +582,13 @@ function ohosSpawnMpv(cmd, args, opts) {
           });
           if (st.duration > 0) pushProp('duration', st.duration);
           pushProp('pause', Boolean(st.paused));
+          pushProp('paused-for-cache', false);
+          pushProp('loop-file', directCachedLoop ? 'inf' : 'no');
           pushProp('time-pos', Number(st.timePos || 0));
           pushProp('eof-reached', false);
           pushProp('playlist-pos', 0);
           pushProp('playlist-count', 1);
+          socket.pushFromMpv(JSON.stringify({ event: 'playback-restart' }));
           directLastTimePos = Number(st.timePos || 0);
           directLastPaused = Boolean(st.paused);
           return;
@@ -633,6 +640,7 @@ function ohosSpawnMpv(cmd, args, opts) {
           const myEntryId = ++directEntryId;
           const stBefore = usbDac.getStatus ? usbDac.getStatus() : {};
           const devLabel = stBefore.productName || stBefore.deviceName || 'USB-DAC';
+          directDeviceLabel = devLabel;
           reply('success', { playlist_entry_id: myEntryId });
           setTimeout(() => {
             if (destroyed || exited || !directStarting || directPendingUrl !== loadUrl) return;
@@ -658,7 +666,17 @@ function ohosSpawnMpv(cmd, args, opts) {
           return;
         }
         if (c0 === 'seek' && cmdArr.length >= 2) {
-          const sec = Number(cmdArr[1]) || 0;
+          const rawDelta = Number(cmdArr[1]) || 0;
+          const mode = String(cmdArr[2] || 'absolute').toLowerCase();
+          let sec = rawDelta;
+          if (mode === 'relative' || mode === 'relative+exact' || mode === 'relative+keyframes') {
+            const dsNow = usbDac.getDirectStatus ? usbDac.getDirectStatus() : null;
+            const curPos = (dsNow && Number.isFinite(Number(dsNow.timePos)))
+              ? Number(dsNow.timePos)
+              : (directLastTimePos >= 0 ? directLastTimePos : 0);
+            sec = curPos + rawDelta;
+          }
+          sec = Math.max(0, sec);
           usbDac.directSeek(sec);
           directLastTimePos = sec;
           reply('success');
@@ -679,6 +697,7 @@ function ohosSpawnMpv(cmd, args, opts) {
           }
           if (prop === 'loop-file') {
             const loopOn = val !== false && val !== 'no' && val !== 0 && val !== undefined;
+            directCachedLoop = loopOn;
             usbDac.directSetLoop(loopOn);
             pushProp('loop-file', loopOn ? 'inf' : 'no');
             reply('success');
@@ -687,6 +706,7 @@ function ohosSpawnMpv(cmd, args, opts) {
           if (prop === 'volume') {
             const mpvVol = Math.max(0, Math.min(100, Number(val) || 0));
             const appPct = Math.round(Math.pow(mpvVol / 100, 3) * 100);
+            directCachedMpvVol = mpvVol;
             directCachedVol = appPct;
             usbDac.setHardwareVolume(appPct, directCachedMuted);
             pushProp('volume', mpvVol);
@@ -705,9 +725,29 @@ function ohosSpawnMpv(cmd, args, opts) {
           const prop = String(cmdArr[1] || '');
           const ds = usbDac.getDirectStatus();
           if (prop === 'current-ao') { reply('success', 'usb-uac2'); return; }
+          if (prop === 'audio-device') { reply('success', `usb-uac2/${directDeviceLabel || 'DAC'}`); return; }
           if (prop === 'time-pos') { reply('success', Number(ds.timePos || 0)); return; }
           if (prop === 'duration') { reply('success', Number(ds.duration || 0)); return; }
           if (prop === 'pause') { reply('success', Boolean(ds.paused)); return; }
+          if (prop === 'paused-for-cache') { reply('success', false); return; }
+          if (prop === 'loop-file') { reply('success', directCachedLoop ? 'inf' : 'no'); return; }
+          if (prop === 'eof-reached') { reply('success', Boolean(ds.eofReached)); return; }
+          if (prop === 'volume') { reply('success', directCachedMpvVol); return; }
+          if (prop === 'track-list') {
+            reply('success', [{
+              id: 1,
+              type: 'audio',
+              selected: true,
+              codec: ds.codec || 'pcm',
+              'codec-desc': ds.codec || 'USB UAC2 Direct',
+              decoder: 'ffmpeg-usb-uac2',
+              'demux-samplerate': Number(ds.inSampleRate || 0),
+              'demux-channel-count': Number(ds.inChannels || 2),
+              'demux-bitrate': 0,
+              'format-name': ds.inFormat || '',
+            }]);
+            return;
+          }
           if (prop === 'audio-params') { reply('success', { samplerate: ds.inSampleRate, 'channel-count': ds.inChannels, channels: ds.inChannels === 1 ? 'mono' : 'stereo', format: ds.inFormat }); return; }
           if (prop === 'audio-out-params') { reply('success', { samplerate: ds.lockedSampleRate, 'channel-count': ds.inChannels, channels: ds.inChannels === 1 ? 'mono' : 'stereo', format: ds.outFormat }); return; }
         }

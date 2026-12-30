@@ -167,8 +167,8 @@ function start() {
       sendJson(res, 200, { ok: true, app: 'Folia', platform: 'openharmony-desktop', version: '0.8.6', ips: getLocalIps() });
       return;
     }
-    const pin = String(req.headers['x-folia-sync-pin'] || '');
-    if (lastPin && pin && pin !== lastPin) {
+    const pin = String(req.headers['x-folia-sync-pin'] || '').trim();
+    if (lastPin && pin !== lastPin) {
       sendJson(res, 403, { ok: false, error: '配对口令不匹配' });
       return;
     }

@@ -128,9 +128,13 @@ export class MobileHifiHttpProxy {
   }
 
   private sendText(conn: socket.TCPSocketConnection, text: string): Promise<void> {
-    const encoded = this.textEncoder.encodeInto(text);
-    const ab = encoded.buffer.slice(encoded.byteOffset, encoded.byteOffset + encoded.byteLength);
-    return this.sendBytes(conn, ab);
+    try {
+      const encoded = this.textEncoder.encodeInto(text);
+      const ab = encoded.buffer.slice(encoded.byteOffset, encoded.byteOffset + encoded.byteLength);
+      return this.sendBytes(conn, ab);
+    } catch {
+      return Promise.resolve();
+    }
   }
 
   private registerConnCleanup(fn: () => void): void {
@@ -241,17 +245,119 @@ export class MobileHifiHttpProxy {
       const k = eKeys[i];
       reqHeaders[k] = entry.headers[k];
     }
+    const isHead = parsed.method === 'HEAD';
     if (parsed.range) {
       reqHeaders['Range'] = parsed.range;
+    } else if (isHead) {
+      // 兼容禁 HEAD 的 CDN（如 B 站音频节点）：内部改用 GET + Range: bytes=0-0 探测真实长度与类型
+      reqHeaders['Range'] = 'bytes=0-0';
     }
 
     let sendChain: Promise<void> = Promise.resolve();
     let headersSent = false;
+    let headersDeferred = false;
+    let pendingRespHead = '';
+    let bufferedBytes = 0;
+    const bufferedChunks: Array<ArrayBuffer> = [];
     let pendingBytes = 0;
+    let upstreamStatus: number = 0;
+    let upstreamDone = false;
+    const MAX_SUSPECT_BUFFER = 64 * 1024;
 
-    client.on('headersReceive', (rawHeaders: Object) => {
+    const buildHeadText = (norm: Record<string, string>): string => {
+      const contentRange = norm['content-range'] ?? '';
+      const contentType = norm['content-type'] ?? 'application/octet-stream';
+      let contentLength = norm['content-length'] ?? '';
+      if (isHead && contentRange) {
+        const slashIdx = contentRange.lastIndexOf('/');
+        if (slashIdx >= 0) {
+          const total = contentRange.substring(slashIdx + 1).trim();
+          if (total && total !== '*') {
+            contentLength = total;
+          }
+        }
+      }
+      const statusLine = (!isHead && contentRange) ? 'HTTP/1.1 206 Partial Content' : 'HTTP/1.1 200 OK';
+      let respHead = `${statusLine}\r\n`;
+      respHead += 'Content-Type: ' + contentType + '\r\n';
+      respHead += 'Accept-Ranges: bytes\r\n';
+      respHead += 'Access-Control-Allow-Origin: *\r\n';
+      respHead += 'Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\n';
+      if (!isHead && contentRange) {
+        respHead += `Content-Range: ${contentRange}\r\n`;
+      }
+      if (contentLength) {
+        respHead += `Content-Length: ${contentLength}\r\n`;
+      }
+      respHead += 'Connection: close\r\n\r\n';
+      return respHead;
+    };
+
+    const isSuspectMime = (norm: Record<string, string>): boolean => {
+      const ct = (norm['content-type'] ?? '').toLowerCase();
+      const cr = norm['content-range'] ?? '';
+      if (cr) return false;
+      return ct.indexOf('text/html') >= 0
+        || ct.indexOf('application/json') >= 0
+        || ct.indexOf('text/plain') >= 0
+        || ct.indexOf('application/xml') >= 0
+        || ct.indexOf('text/xml') >= 0;
+    };
+
+    const flushDeferredAsOk = (finishAfter: boolean): void => {
       if (headersSent || state.closed) return;
       headersSent = true;
+      headersDeferred = false;
+      const head = pendingRespHead || 'HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n';
+      const chunksToFlush = bufferedChunks.splice(0, bufferedChunks.length);
+      bufferedBytes = 0;
+      sendChain = sendChain.then(() => {
+        if (state.closed) return;
+        return this.sendText(conn, head);
+      }).catch(() => {
+        cleanup();
+      });
+      if (!isHead) {
+        for (let i = 0; i < chunksToFlush.length; i++) {
+          const buf = chunksToFlush[i];
+          const byteLen = buf.byteLength;
+          pendingBytes += byteLen;
+          sendChain = sendChain.then(() => {
+            if (state.closed) return;
+            return this.sendBytes(conn, buf);
+          }).catch(() => {
+            cleanup();
+          }).finally(() => {
+            pendingBytes = Math.max(0, pendingBytes - byteLen);
+          });
+        }
+      }
+      if (finishAfter || isHead) {
+        sendChain = sendChain.finally(() => {
+          cleanup();
+        });
+      }
+    };
+
+    const sendErrorStatus = (code: number): void => {
+      if (headersSent || state.closed) return;
+      headersSent = true;
+      headersDeferred = false;
+      bufferedChunks.length = 0;
+      bufferedBytes = 0;
+      this.log(`[FoliaHifiProxy] upstream HTTP ${code}`);
+      sendChain = sendChain.then(() => {
+        if (state.closed) return;
+        return this.sendText(conn, `HTTP/1.1 ${code} Error\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+      }).catch(() => {
+        // ignore
+      }).finally(() => {
+        cleanup();
+      });
+    };
+
+    client.on('headersReceive', (rawHeaders: Object) => {
+      if (headersSent || headersDeferred || state.closed) return;
       const norm: Record<string, string> = {};
       const keys = Object.keys(rawHeaders);
       for (let i = 0; i < keys.length; i++) {
@@ -261,29 +367,27 @@ export class MobileHifiHttpProxy {
           norm[k.toLowerCase()] = String(v);
         }
       }
-      const contentRange = norm['content-range'] ?? '';
-      const contentType = norm['content-type'] ?? 'application/octet-stream';
-      const contentLength = norm['content-length'] ?? '';
-      const statusLine = contentRange ? 'HTTP/1.1 206 Partial Content' : 'HTTP/1.1 200 OK';
-      let respHead = `${statusLine}\r\n`;
-      respHead += 'Content-Type: ' + contentType + '\r\n';
-      respHead += 'Accept-Ranges: bytes\r\n';
-      respHead += 'Access-Control-Allow-Origin: *\r\n';
-      respHead += 'Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\n';
-      if (contentRange) {
-        respHead += `Content-Range: ${contentRange}\r\n`;
+      pendingRespHead = buildHeadText(norm);
+      if (isSuspectMime(norm)) {
+        if (upstreamDone && upstreamStatus >= 400) {
+          sendErrorStatus(upstreamStatus);
+          return;
+        }
+        if (upstreamDone && upstreamStatus > 0 && upstreamStatus < 400) {
+          flushDeferredAsOk(true);
+          return;
+        }
+        headersDeferred = true;
+        return;
       }
-      if (contentLength) {
-        respHead += `Content-Length: ${contentLength}\r\n`;
-      }
-      respHead += 'Connection: close\r\n\r\n';
+      headersSent = true;
       sendChain = sendChain.then(() => {
         if (state.closed) return;
-        return this.sendText(conn, respHead);
+        return this.sendText(conn, pendingRespHead);
       }).catch(() => {
         cleanup();
       });
-      if (parsed.method === 'HEAD') {
+      if (isHead) {
         sendChain = sendChain.finally(() => {
           cleanup();
         });
@@ -291,8 +395,17 @@ export class MobileHifiHttpProxy {
     });
 
     client.on('dataReceive', (data: ArrayBuffer) => {
-      if (state.closed || parsed.method === 'HEAD') return;
+      if (state.closed || isHead) return;
       const byteLen = data.byteLength;
+      if (headersDeferred) {
+        if (bufferedBytes + byteLen <= MAX_SUSPECT_BUFFER) {
+          bufferedChunks.push(data.slice(0));
+          bufferedBytes += byteLen;
+          return;
+        }
+        // 超过 64KB 说明并非短错误 JSON/HTML，转为直通放行
+        flushDeferredAsOk(false);
+      }
       if (pendingBytes + byteLen > MAX_PENDING_BYTES) {
         this.log(`[FoliaHifiProxy] backpressure abort pending=${pendingBytes} add=${byteLen}`);
         cleanup();
@@ -321,25 +434,38 @@ export class MobileHifiHttpProxy {
     });
 
     client.on('dataEnd', () => {
+      if (headersDeferred) {
+        if (upstreamDone && upstreamStatus >= 400) {
+          sendErrorStatus(upstreamStatus);
+        } else if (upstreamDone) {
+          flushDeferredAsOk(true);
+        }
+        return;
+      }
       sendChain = sendChain.finally(() => {
         cleanup();
       });
     });
 
-    const methodEnum = parsed.method === 'HEAD' ? http.RequestMethod.HEAD : http.RequestMethod.GET;
     const opts: http.HttpRequestOptions = {
-      method: methodEnum,
+      method: http.RequestMethod.GET,
       header: reqHeaders,
       connectTimeout: 15000,
       readTimeout: 60000,
       remoteValidation: 'skip',
     };
     void client.requestInStream(entry.url, opts).then((code: number) => {
+      upstreamStatus = code;
+      upstreamDone = true;
       if (code >= 400 && !headersSent && !state.closed) {
-        this.log(`[FoliaHifiProxy] upstream HTTP ${code}`);
-        void this.sendText(conn, `HTTP/1.1 ${code} Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`).finally(cleanup);
+        sendErrorStatus(code);
+        return;
+      }
+      if (headersDeferred && !state.closed) {
+        flushDeferredAsOk(true);
       }
     }).catch((err: BusinessError) => {
+      upstreamDone = true;
       const msg = err?.message ?? String(err);
       if (!state.closed && msg.indexOf('Failed to write the received data') < 0) {
         this.log(`[FoliaHifiProxy] stream err: ${msg}`);

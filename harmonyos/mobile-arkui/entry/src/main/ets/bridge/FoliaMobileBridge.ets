@@ -82,6 +82,7 @@ export class FoliaMobileBridge {
   public mods: MobileModStore = new MobileModStore();
   private onCastAnchorChange: (rect: CastAnchorRect) => void;
   private onDebugLog: ((line: string) => void) | null = null;
+  private bgStopTimer: number = -1;
 
   constructor(
     context: common.UIAbilityContext,
@@ -118,6 +119,23 @@ export class FoliaMobileBridge {
     }
   }
 
+  private cancelBgStopTimer(): void {
+    if (this.bgStopTimer >= 0) {
+      clearTimeout(this.bgStopTimer);
+      this.bgStopTimer = -1;
+    }
+  }
+
+  private scheduleBgStopIfIdle(): void {
+    this.cancelBgStopTimer();
+    this.bgStopTimer = setTimeout(() => {
+      this.bgStopTimer = -1;
+      if (!this.hifi.isPlaying()) {
+        void this.bgTask.stopAudioPlayback();
+      }
+    }, 15000);
+  }
+
   private resolveCall(callId: string, res: BridgeResult): void {
     const safeId = JSON.stringify(callId);
     const safePayload = JSON.stringify(res);
@@ -152,6 +170,7 @@ export class FoliaMobileBridge {
         const payload = JSON.parse(payloadJson) as AvSessionPayload;
         const ok = await this.avSession.sync(payload);
         if (payload.playing === true) {
+          this.cancelBgStopTimer();
           await this.bgTask.startAudioPlayback();
         }
         this.resolveCall(callId, { ok, data: null });
@@ -160,11 +179,17 @@ export class FoliaMobileBridge {
       if (action === 'setBackgroundPlaying') {
         const p = JSON.parse(payloadJson) as BgPayload;
         if (p.playing) {
+          this.cancelBgStopTimer();
           const ok = await this.bgTask.startAudioPlayback();
           this.resolveCall(callId, { ok, data: null });
         } else {
-          await this.bgTask.stopAudioPlayback();
-          this.resolveCall(callId, { ok: true, data: null });
+          if (this.hifi.isPlaying()) {
+            this.cancelBgStopTimer();
+            this.resolveCall(callId, { ok: true, data: null });
+          } else {
+            this.scheduleBgStopIfIdle();
+            this.resolveCall(callId, { ok: true, data: null });
+          }
         }
         return;
       }
@@ -318,18 +343,23 @@ export class FoliaMobileBridge {
           }
         }
         const ok = this.hifi.load(req);
-        if (ok) await this.bgTask.startAudioPlayback();
+        if (ok && req.paused !== true) {
+          this.cancelBgStopTimer();
+          await this.bgTask.startAudioPlayback();
+        }
         this.resolveCall(callId, { ok, data: this.hifi.getSnapshot() as Object });
         return;
       }
       if (action === 'hifiPlay') {
         this.hifi.play();
+        this.cancelBgStopTimer();
         await this.bgTask.startAudioPlayback();
         this.resolveCall(callId, { ok: true, data: null });
         return;
       }
       if (action === 'hifiPause') {
         this.hifi.pause();
+        this.scheduleBgStopIfIdle();
         this.resolveCall(callId, { ok: true, data: null });
         return;
       }
@@ -341,6 +371,13 @@ export class FoliaMobileBridge {
       }
       if (action === 'hifiStop') {
         this.hifi.stop();
+        this.scheduleBgStopIfIdle();
+        this.resolveCall(callId, { ok: true, data: null });
+        return;
+      }
+      if (action === 'hifiSetLoopFile') {
+        const p = JSON.parse(payloadJson) as Record<string, Object>;
+        this.hifi.setLoopFile(p['loop'] === true);
         this.resolveCall(callId, { ok: true, data: null });
         return;
       }
@@ -432,6 +469,7 @@ export class FoliaMobileBridge {
   }
 
   async destroy(): Promise<void> {
+    this.cancelBgStopTimer();
     this.hifiProxy.destroy();
     this.hifi.destroy();
     await this.avSession.destroy();

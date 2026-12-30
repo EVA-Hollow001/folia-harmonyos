@@ -134,7 +134,8 @@ export class MobileHifiService {
     const db = this.config.replayGainDb ?? 0;
     if (this.config.replayGainMode && this.config.replayGainMode !== 'off' && Number.isFinite(db) && db !== 0) {
       const clampedDb = Math.max(-18, Math.min(12, db));
-      const factor = Math.pow(10, clampedDb / 20);
+      // mpv 的 volume 属性遵循立方缩放，与桌面端 mpvSession.cjs 保持完全一致
+      const factor = Math.cbrt(Math.pow(10, clampedDb / 20));
       return Math.max(0, Math.min(150, Math.round(base * factor * 10) / 10));
     }
     return base;
@@ -334,16 +335,15 @@ export class MobileHifiService {
     this.state.loopFile = req.loopFile === true;
     this.pushState();
 
+    const pairs: string[] = [];
     if (req.headers) {
-      const pairs: string[] = [];
       const keys = Object.keys(req.headers);
       for (let i = 0; i < keys.length; i++) {
         pairs.push(`${keys[i]}: ${req.headers[keys[i]]}`);
       }
-      if (pairs.length > 0) {
-        foliaNative.mpvSetPropAsync(this.handle, 'http-header-fields', pairs.join(','));
-      }
     }
+    // 无论本首是否带自定义头，都必须显式覆盖/清空，防止上一首 Cookie/Referer 污染后续曲目
+    foliaNative.mpvSetPropAsync(this.handle, 'http-header-fields', pairs.join(','));
 
     foliaNative.mpvSetPropAsync(this.handle, 'loop-file', req.loopFile ? 'inf' : 'no');
     if (req.startSec && req.startSec > 0) {
@@ -389,6 +389,20 @@ export class MobileHifiService {
     this.state.durationSec = null;
     this.state.paused = true;
     this.pushState();
+  }
+
+  setLoopFile(loop: boolean): void {
+    this.state.loopFile = loop;
+    if (this.handle) {
+      foliaNative.mpvSetPropAsync(this.handle, 'loop-file', loop ? 'inf' : 'no');
+    }
+    this.pushState();
+  }
+
+  isPlaying(): boolean {
+    return this.handle !== null
+      && !this.state.paused
+      && (this.state.status === 'playing' || this.state.status === 'loading');
   }
 
   getSnapshot(): MobileHifiEngineState {

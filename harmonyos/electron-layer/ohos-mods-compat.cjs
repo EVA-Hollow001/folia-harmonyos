@@ -75,14 +75,19 @@ function tryInstall() {
 function install() {
   app.whenReady().then(() => {
     let attempts = 0;
+    let timer = null;
     const tick = () => {
       attempts++;
-      if (tryInstall() || attempts > 30) {
-        if (attempts <= 30) clearInterval(t);
+      if (tryInstall() || attempts >= 30) {
+        if (timer) {
+          clearInterval(timer);
+          timer = null;
+        }
       }
     };
-    const t = setInterval(tick, 1000);
-    tick();
+    if (!tryInstall()) {
+      timer = setInterval(tick, 1000);
+    }
   });
 }
 
