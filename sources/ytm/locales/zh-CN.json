@@ -4,10 +4,10 @@
     },
     "login": {
         "title": "登录 YouTube Music",
-        "note": "会打开一个单独的浏览器窗口。在里面登录 Google，看到 YouTube Music 显示你的账号后，关掉那个窗口。",
+        "note": "已在浏览器（如海泰浏览器）打开 YouTube Music。登录 Google 后复制 Cookie（如 F12 网络请求右键「复制为 cURL」或复制 Cookie 请求头），切回 Folia 即可自动完成登录。",
         "noteMac": "会打开一个单独的浏览器窗口。在里面登录 Google，看到 YouTube Music 显示你的账号后，退出那个浏览器（⌘Q）。",
-        "noBrowser": "登录 YouTube Music 需要安装 Chrome（Beta、Dev、Canary 版也可以）、Edge、Chromium、Brave 或 Helium。Windows 上也可以把便携版 Chrome、Edge、Brave 设为默认浏览器（需是 chrome.exe、msedge.exe、brave.exe 本身，不是启动器）。",
-        "unfinished": "请登录后再关闭浏览器"
+        "noBrowser": "未检测到外部浏览器。请手动在海泰浏览器打开 https://music.youtube.com/ 登录并复制 Cookie（或 cURL）后重试登录。",
+        "unfinished": "请登录并复制含 SAPISID 的 Cookie 后再试"
     },
     "exploreSimilar": "与《{{name}}》相似",
     "pageLanguage": "简体"

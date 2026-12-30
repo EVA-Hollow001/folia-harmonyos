@@ -62,6 +62,7 @@ import { selectThemeSettingsSnapshot, useThemeSettingsStore } from '../../stores
 import { selectDesktopSettingsSnapshot, useDesktopSettingsStore } from '../../stores/useDesktopSettingsStore';
 import { useSettingsModalStore } from '../../stores/useSettingsModalStore';
 import { setNavidromeEnabledState, useLibraryStore } from '../../stores/useLibraryStore';
+import { isHarmonyMobile, mobileGetSettings, mobileSaveSettings } from '../../services/mobile/harmonyMobileHost';
 
 const DEFAULT_OPENAI_TEMPERATURE = '0.7';
 
@@ -294,6 +295,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
         initialSubview,
         hasInitialAnchor: initialAnchor !== null,
         isElectron: hasElectronBridge(),
+        isMobile: isHarmonyMobile(),
     }));
     const [searchQuery, setSearchQuery] = useState('');
     const isSearching = searchQuery.trim() !== '';
@@ -309,7 +311,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
         setSearchQuery('');
         setLandingTarget(null);
         setActiveSettingsSection(section);
-        writeLastSettingsSection(section, { isElectron: hasElectronBridge() });
+        writeLastSettingsSection(section, { isElectron: hasElectronBridge(), isMobile: isHarmonyMobile() });
     };
     const handleSelectHelp = () => {
         setActiveTab('help');
@@ -369,7 +371,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
             setActiveSettingsSection(targetSection);
             // 只有真正进入某个分区页才记忆；二级面板和调参台不算「进入」分区。
             if (isSettingsSectionSubview(initialSubview)) {
-                writeLastSettingsSection(targetSection, { isElectron: hasElectronBridge() });
+                writeLastSettingsSection(targetSection, { isElectron: hasElectronBridge(), isMobile: isHarmonyMobile() });
             }
         } else {
             setActiveSettingsSection(prev => prev || 'appearance');
@@ -442,10 +444,11 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
     const [cacheDirectoryIsDefault, setCacheDirectoryIsDefault] = useState(true);
     const [cacheDirectoryStatus, setCacheDirectoryStatus] = useState<'idle' | 'choosing'>('idle');
     const isElectronRuntime = typeof window !== 'undefined' && Boolean(window.electron);
+    const isMobileHost = isHarmonyMobile();
     const savedAiApiKey = savedElectronAiCredentials.AI_PROVIDER === 'openai'
         ? savedElectronAiCredentials.OPENAI_API_KEY
         : savedElectronAiCredentials.GEMINI_API_KEY;
-    const aiApiKeyStatus: 'loading' | 'configured' | 'missing' = !isElectronRuntime
+    const aiApiKeyStatus: 'loading' | 'configured' | 'missing' = !(isElectronRuntime || isMobileHost)
         ? 'configured'
         : !electronSettingsLoaded
             ? 'loading'
@@ -465,6 +468,26 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
     useEffect(() => {
         const electron = (window as any).electron;
         if (!electron) {
+            if (!isHarmonyMobile()) {
+                return;
+            }
+            void mobileGetSettings().then((settings) => {
+                startTransition(() => {
+                    const { AI_API_KEYS_CONFIGURED: configuredKeys, OPENAI_API_KEY_ENDPOINT: openaiKeyEndpoint, ...rest } = settings;
+                    setElectronSettings(prev => ({
+                        ...prev,
+                        ...rest,
+                        OPENAI_API_TEMPERATURE: String(rest.OPENAI_API_TEMPERATURE ?? '').trim() || DEFAULT_OPENAI_TEMPERATURE,
+                    }));
+                    setSavedElectronAiCredentials({
+                        AI_PROVIDER: settings.AI_PROVIDER === 'openai' ? 'openai' : 'gemini',
+                        GEMINI_API_KEY: configuredKeys?.GEMINI_API_KEY === true,
+                        OPENAI_API_KEY: configuredKeys?.OPENAI_API_KEY === true,
+                        OPENAI_API_KEY_ENDPOINT: typeof openaiKeyEndpoint === 'string' ? openaiKeyEndpoint : null,
+                    });
+                    setElectronSettingsLoaded(true);
+                });
+            });
             return;
         }
         setIsElectron(true);
@@ -554,7 +577,11 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
     };
 
     const saveElectronSettings = async () => {
-        if ((window as any).electron) {
+        const useMobile = !((window as any).electron) && isHarmonyMobile();
+        if ((window as any).electron || useMobile) {
+            const writeKey = useMobile
+                ? mobileSaveSettings
+                : (k: string, v: unknown) => (window as any).electron.saveSettings(k, v);
             // What is saved is the number that was typed, so "0,7" is kept as 0.7 and the main process
             // reads it as that; anything that is not a number from 0 to 2 falls back to the default.
             const configuredTemperature = parseNumberText(electronSettings.OPENAI_API_TEMPERATURE);
@@ -567,24 +594,24 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
             const geminiKeyDraft = electronSettings.GEMINI_API_KEY.trim();
             const openaiKeyDraft = electronSettings.OPENAI_API_KEY.trim();
             if (geminiKeyDraft) {
-                await (window as any).electron.saveSettings('GEMINI_API_KEY', geminiKeyDraft);
+                await writeKey('GEMINI_API_KEY', geminiKeyDraft);
             }
             // URL before key: a new OpenAI-compatible key is bound to the URL saved at that moment.
-            await (window as any).electron.saveSettings('OPENAI_API_URL', electronSettings.OPENAI_API_URL);
+            await writeKey('OPENAI_API_URL', electronSettings.OPENAI_API_URL);
             if (openaiKeyDraft) {
-                await (window as any).electron.saveSettings('OPENAI_API_KEY', openaiKeyDraft);
+                await writeKey('OPENAI_API_KEY', openaiKeyDraft);
             }
-            await (window as any).electron.saveSettings('OPENAI_API_MODEL', electronSettings.OPENAI_API_MODEL);
-            await (window as any).electron.saveSettings('OPENAI_API_TEMPERATURE', temperature);
-            await (window as any).electron.saveSettings('OPENAI_API_STREAM', electronSettings.OPENAI_API_STREAM === true);
-            await (window as any).electron.saveSettings('GEMINI_API_MODEL', electronSettings.GEMINI_API_MODEL);
-            await (window as any).electron.saveSettings('AI_PROVIDER_PRESET', electronSettings.AI_PROVIDER_PRESET);
-            await (window as any).electron.saveSettings('AI_PROVIDER', electronSettings.AI_PROVIDER);
-            await (window as any).electron.saveSettings('USE_SYSTEM_PROXY_FOR_AI', electronSettings.USE_SYSTEM_PROXY_FOR_AI);
-            await (window as any).electron.saveSettings('ENABLE_UPDATE_CHECK', electronSettings.ENABLE_UPDATE_CHECK);
-            await (window as any).electron.saveSettings('ENABLE_AUTO_UPDATE', electronSettings.ENABLE_AUTO_UPDATE);
-            await (window as any).electron.saveSettings('UPDATE_CHANNEL', electronSettings.UPDATE_CHANNEL);
-            const savedSettings = await (window as any).electron.saveSettings('DISCORD_RICH_PRESENCE_ENABLED', electronSettings.DISCORD_RICH_PRESENCE_ENABLED);
+            await writeKey('OPENAI_API_MODEL', electronSettings.OPENAI_API_MODEL);
+            await writeKey('OPENAI_API_TEMPERATURE', temperature);
+            await writeKey('OPENAI_API_STREAM', electronSettings.OPENAI_API_STREAM === true);
+            await writeKey('GEMINI_API_MODEL', electronSettings.GEMINI_API_MODEL);
+            await writeKey('AI_PROVIDER_PRESET', electronSettings.AI_PROVIDER_PRESET);
+            await writeKey('AI_PROVIDER', electronSettings.AI_PROVIDER);
+            await writeKey('USE_SYSTEM_PROXY_FOR_AI', electronSettings.USE_SYSTEM_PROXY_FOR_AI);
+            await writeKey('ENABLE_UPDATE_CHECK', electronSettings.ENABLE_UPDATE_CHECK);
+            await writeKey('ENABLE_AUTO_UPDATE', electronSettings.ENABLE_AUTO_UPDATE);
+            await writeKey('UPDATE_CHANNEL', electronSettings.UPDATE_CHANNEL);
+            const savedSettings = await writeKey('DISCORD_RICH_PRESENCE_ENABLED', electronSettings.DISCORD_RICH_PRESENCE_ENABLED);
             const configuredKeys = savedSettings?.AI_API_KEYS_CONFIGURED;
             setSavedElectronAiCredentials({
                 AI_PROVIDER: electronSettings.AI_PROVIDER === 'openai' ? 'openai' : 'gemini',
@@ -606,10 +633,14 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
     };
 
     const handleClearAiApiKey = async (key: 'GEMINI_API_KEY' | 'OPENAI_API_KEY') => {
-        if (!window.electron?.saveSettings) {
+        const settings = window.electron?.saveSettings
+            ? await window.electron.saveSettings(key, '')
+            : isHarmonyMobile()
+                ? await mobileSaveSettings(key, '')
+                : null;
+        if (!settings) {
             return;
         }
-        const settings = await window.electron.saveSettings(key, '');
         setSavedElectronAiCredentials(prev => ({
             ...prev,
             [key]: settings?.AI_API_KEYS_CONFIGURED?.[key] === true,
@@ -1015,8 +1046,8 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
     const canEnableAutoUpdate = Boolean(electronSettings.ENABLE_UPDATE_CHECK && updateStatus?.autoUpdateSupported);
 
     const settingsNavGroups = useMemo(
-        () => buildSettingsNavGroups(t, { isElectron }),
-        [t, isElectron],
+        () => buildSettingsNavGroups(t, { isElectron, isMobile: isMobileHost }),
+        [t, isElectron, isMobileHost],
     );
     const activeSettingsNavItem = findSettingsNavItem(settingsNavGroups, activeSettingsSection);
     // A category this build does not list (a desktop-only one on web) has no page to show.

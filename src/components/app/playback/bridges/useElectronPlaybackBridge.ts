@@ -418,18 +418,71 @@ export const useElectronPlaybackBridge = ({
         }
 
         const revealThreshold = 56;
-        const handleMouseMove = (event: MouseEvent) => {
-            const nextVisible = event.clientY <= revealThreshold;
-            setIsTitlebarRevealed(prev => (prev === nextVisible ? prev : nextVisible));
-        };
-        const handleMouseLeave = () => setIsTitlebarRevealed(false);
+        const autoHideDelayMs = 2500;
+        let autoHideTimer: number | null = null;
 
-        window.addEventListener('mousemove', handleMouseMove);
+        const clearAutoHideTimer = () => {
+            if (autoHideTimer !== null) {
+                window.clearTimeout(autoHideTimer);
+                autoHideTimer = null;
+            }
+        };
+
+        const hideTitlebar = () => {
+            clearAutoHideTimer();
+            setIsTitlebarRevealed(prev => (prev ? false : prev));
+        };
+
+        const revealTitlebarTemporarily = () => {
+            setIsTitlebarRevealed(prev => (prev ? prev : true));
+            clearAutoHideTimer();
+            autoHideTimer = window.setTimeout(() => {
+                autoHideTimer = null;
+                setIsTitlebarRevealed(false);
+            }, autoHideDelayMs);
+        };
+
+        const handlePointerMove = (event: MouseEvent | PointerEvent) => {
+            if (event.clientY <= revealThreshold) {
+                revealTitlebarTemporarily();
+            } else {
+                hideTitlebar();
+            }
+        };
+        const handlePointerDown = (event: PointerEvent) => {
+            if (event.clientY <= revealThreshold) {
+                revealTitlebarTemporarily();
+            } else {
+                hideTitlebar();
+            }
+        };
+        const handleTouchStart = (event: TouchEvent) => {
+            const touch = event.touches[0];
+            if (!touch) return;
+            if (touch.clientY <= revealThreshold) {
+                revealTitlebarTemporarily();
+            } else {
+                hideTitlebar();
+            }
+        };
+        const handleMouseLeave = () => hideTitlebar();
+        const handleWindowBlur = () => hideTitlebar();
+
+        window.addEventListener('pointermove', handlePointerMove, { passive: true });
+        window.addEventListener('mousemove', handlePointerMove, { passive: true });
+        window.addEventListener('pointerdown', handlePointerDown, { passive: true });
+        window.addEventListener('touchstart', handleTouchStart, { passive: true });
         window.addEventListener('mouseleave', handleMouseLeave);
+        window.addEventListener('blur', handleWindowBlur);
 
         return () => {
-            window.removeEventListener('mousemove', handleMouseMove);
+            clearAutoHideTimer();
+            window.removeEventListener('pointermove', handlePointerMove);
+            window.removeEventListener('mousemove', handlePointerMove);
+            window.removeEventListener('pointerdown', handlePointerDown);
+            window.removeEventListener('touchstart', handleTouchStart);
             window.removeEventListener('mouseleave', handleMouseLeave);
+            window.removeEventListener('blur', handleWindowBlur);
         };
     }, [isElectronWindow, mainWindowClickThroughEnabled, setIsTitlebarRevealed]);
 

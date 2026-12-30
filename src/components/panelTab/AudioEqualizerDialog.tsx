@@ -24,6 +24,7 @@ import HifiBypassNotice from '../hifi/HifiBypassNotice';
 import ExternalPlayerNotice, { useIsExternalPlayerRoute } from './ExternalPlayerNotice';
 import { useIsHifiRoute } from '../hifi/useHifiSignalPath';
 import { useAudioSettingsStore } from '../../stores/useAudioSettingsStore';
+import { useHifiSettingsStore } from '../../stores/useHifiSettingsStore';
 
 // src/components/panelTab/AudioEqualizerDialog.tsx
 // The audio effect window opened from the controls tab, on the app's sheet: the processing switch
@@ -51,11 +52,13 @@ const AudioEqualizerDialog: React.FC<AudioEqualizerDialogProps> = ({ isDaylight 
         [ownSettings, modCurve, modCurveSuspended],
     );
     const curveHeard = Boolean(modCurve) && !modCurveSuspended;
-    // On the HiFi route mpv plays the song and none of this is heard: the window only shows the settings, kept for the web engine.
+    // On the HiFi route mpv plays the song and none of this is heard while bypassEqualizer is on.
     const isHifiRoute = useIsHifiRoute();
+    const bypassEqualizer = useHifiSettingsStore(state => state.bypassEqualizer);
+    const hifiLocked = isHifiRoute && bypassEqualizer;
     // A platform's own player sounds the song on the external route: nothing here reaches it either.
     const isExternalRoute = useIsExternalPlayerRoute();
-    const readOnly = curveHeard || isHifiRoute || isExternalRoute;
+    const readOnly = curveHeard || hifiLocked || isExternalRoute;
     const [draft, setDraft] = useState<AudioEqualizerSettings>(settings);
     const draftRef = useRef(draft);
     const mountedRef = useRef(false);
@@ -197,7 +200,7 @@ const AudioEqualizerDialog: React.FC<AudioEqualizerDialogProps> = ({ isDaylight 
                     <span className="whitespace-nowrap text-xs text-[color:var(--st-t2)] max-sm:sr-only">
                         {t(draft.enabled ? 'ui.equalizerEnabled' : 'ui.equalizerDisabled')}
                     </span>
-                    <Toggle checked={draft.enabled} onChange={setEnabled} disabled={isHifiRoute} />
+                    <Toggle checked={draft.enabled} onChange={setEnabled} disabled={hifiLocked} />
                 </label>
             )}
         >
@@ -206,8 +209,8 @@ const AudioEqualizerDialog: React.FC<AudioEqualizerDialogProps> = ({ isDaylight 
                 <HifiBypassNotice />
                 <ExternalPlayerNotice />
                 <ModCurveNotice />
-                {isHifiRoute ? (
-                    // Out of reach on HiFi as well: a preset would write a sound that is not heard.
+                {hifiLocked ? (
+                    // Out of reach on HiFi while bypassed: a preset would write a sound that is not heard.
                     <div inert className="opacity-40">{presetChips}</div>
                 ) : presetChips}
                 {/* Dimmed while processing is off, and still in reach: an edit turns processing on. */}

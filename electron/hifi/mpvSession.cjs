@@ -47,6 +47,7 @@ const END_TOLERANCE_SEC = 2;
 const AT_END_TOLERANCE_SEC = 0.05;
 
 // 渲染端还没推设置时的取值：不独占，免得没人要求就把设备锁住。
+const REPLAY_GAIN_MODES = new Set(['off', 'auto', 'track', 'album']);
 const DEFAULT_CONFIG = Object.freeze({
     mpvPath: null,
     audioDevice: 'auto',
@@ -55,6 +56,8 @@ const DEFAULT_CONFIG = Object.freeze({
     softwareVolume: false,
     volume: 100,
     muted: false,
+    replayGainMode: 'off',
+    replayGainDb: 0,
 });
 
 const numberOrNull = value => (typeof value === 'number' && Number.isFinite(value) ? value : null);
@@ -169,6 +172,14 @@ const normalizeConfig = (config, previous) => {
     const volume = typeof source.volume === 'number' && Number.isFinite(source.volume)
         ? Math.min(100, Math.max(0, source.volume))
         : previous.volume;
+    const replayGainMode = typeof source.replayGainMode === 'string' && REPLAY_GAIN_MODES.has(source.replayGainMode)
+        ? source.replayGainMode
+        : 'off';
+    const replayGainDb = replayGainMode === 'off'
+        ? 0
+        : (typeof source.replayGainDb === 'number' && Number.isFinite(source.replayGainDb)
+            ? Math.round(Math.min(12, Math.max(-24, source.replayGainDb)) * 100) / 100
+            : 0);
     return {
         mpvPath: typeof source.mpvPath === 'string' && source.mpvPath.trim() !== '' ? source.mpvPath : null,
         audioDevice: sanitizeAudioDevice(source.audioDevice),
@@ -177,11 +188,23 @@ const normalizeConfig = (config, previous) => {
         softwareVolume: source.softwareVolume === true,
         volume,
         muted: source.muted === true,
+        replayGainMode,
+        replayGainDb,
     };
 };
 
 // 关掉软件音量时 mpv 固定 100：音量交给 DAC / 功放，数据不过乘法。
 const volumeFor = config => (config.softwareVolume ? config.volume : 100);
+// 回放增益回退到 mpv volume 属性时，将线性增益折算到 mpv 的三次方音量曲线（上限 150）。
+const computeEffectiveVolume = (config, applyRgViaVolume) => {
+    if (!applyRgViaVolume || config.replayGainMode === 'off' || Math.abs(config.replayGainDb) < 0.05) {
+        return volumeFor(config);
+    }
+    const baseLinear = config.softwareVolume ? Math.pow(Math.max(0, config.volume) / 100, 3) : 1;
+    const rgLinear = Math.pow(10, config.replayGainDb / 20);
+    const totalLinear = Math.max(0, baseLinear * rgLinear);
+    return Math.min(150, Math.max(0, Math.cbrt(totalLinear) * 100));
+};
 const spdifFor = config => (config.dsdMode === 'dop' ? 'dsd' : '');
 const isLoopFileOn = value => value !== undefined && value !== false && value !== 'no' && value !== 0;
 // 带码的错只留它的说明（码已经单独报了），别的错原样留着给说明。
@@ -272,6 +295,11 @@ const createMpvSession = ({
         spdif: spdifFor(config),
         volume: 100,
         mute: false,
+        replayGainMode: 'off',
+        replayGainDb: 0,
+        replayGainProp: 'no',
+        af: '',
+        replayGainBackend: 'off',
     };
     let loopFile = false;
     let errorCode = null;
@@ -342,6 +370,9 @@ const createMpvSession = ({
         exclusive: applied.exclusive,
         spdif: applied.spdif || null,
         volume: mpv.volume ?? applied.volume,
+        replayGainMode: config.replayGainMode,
+        replayGainDb: config.replayGainDb,
+        replayGainBackend: applied.replayGainBackend,
         track,
         next: next ? { trackKey: next.trackKey, songKey: next.songKey } : null,
         errorCode,
@@ -1053,6 +1084,11 @@ const createMpvSession = ({
             volume: 100,
             // 启动参数里没有 --mute：mpv 起来时不静音。
             mute: false,
+            replayGainMode: 'off',
+            replayGainDb: 0,
+            replayGainProp: 'no',
+            af: '',
+            replayGainBackend: 'off',
         };
         logInfo(`[HiFi] ${runtime.version ? `mpv ${runtime.version}` : 'mpv'} started (pid ${child.pid ?? '?'})`);
         // 设置里的设备、启动期间又变了的设置、软件音量和静音：补发和启动参数不同的那几项。等它们发完才交出进程，
@@ -1394,22 +1430,72 @@ const createMpvSession = ({
             audioDevice = await resolveDevice(record, requestedDevice);
             if (proc !== record || applied.requestedDevice !== requestedDevice) return;
         }
-        const target = {
+        const prevBackend = applied.replayGainBackend;
+        const baseTarget = {
             requestedDevice,
             audioDevice,
             exclusive: effectiveExclusive(platform, config.exclusive),
             spdif: spdifFor(config),
-            volume: volumeFor(config),
             mute: config.muted,
         };
         const commands = [];
-        if (target.audioDevice !== applied.audioDevice) commands.push(['set_property', 'audio-device', target.audioDevice]);
-        if (target.exclusive !== applied.exclusive) commands.push(['set_property', 'audio-exclusive', target.exclusive]);
-        if (target.spdif !== applied.spdif) commands.push(['set_property', 'audio-spdif', target.spdif]);
-        if (target.volume !== applied.volume) commands.push(['set_property', 'volume', target.volume]);
-        if (target.mute !== applied.mute) commands.push(['set_property', 'mute', target.mute]);
-        applied = target;
+        if (baseTarget.audioDevice !== applied.audioDevice) commands.push(['set_property', 'audio-device', baseTarget.audioDevice]);
+        if (baseTarget.exclusive !== applied.exclusive) commands.push(['set_property', 'audio-exclusive', baseTarget.exclusive]);
+        if (baseTarget.spdif !== applied.spdif) commands.push(['set_property', 'audio-spdif', baseTarget.spdif]);
+        if (baseTarget.mute !== applied.mute) commands.push(['set_property', 'mute', baseTarget.mute]);
+
+        let targetRgProp = 'no';
+        const targetAf = '';
+        let targetBackend = 'off';
+        let targetVolume = volumeFor(config);
+
+        if (config.replayGainMode === 'off') {
+            targetRgProp = 'no';
+            targetBackend = 'off';
+            targetVolume = volumeFor(config);
+        } else if (Math.abs(config.replayGainDb) >= 0.05) {
+            // 直接走 mpv 原生浮点 volume 属性（--volume-max=150，覆盖 -24 ~ +10.5 dB），
+            // 避免 lavfi 滤镜在鸿蒙 libmpv 上触发 AVFilterGraph 语法错误阻塞歌曲载入。
+            targetRgProp = 'no';
+            targetBackend = 'mpv-volume';
+            targetVolume = computeEffectiveVolume(config, true);
+        } else if (config.replayGainMode === 'track' || config.replayGainMode === 'album') {
+            targetRgProp = config.replayGainMode;
+            targetBackend = 'mpv-tags';
+            targetVolume = volumeFor(config);
+        } else {
+            // auto 且当前暂无精确 dB（等待测量或标签）
+            targetRgProp = 'no';
+            targetBackend = 'off';
+            targetVolume = volumeFor(config);
+        }
+
+        if (targetAf !== applied.af) {
+            commands.push(['set_property', 'af', targetAf]);
+        }
+        if (targetRgProp !== applied.replayGainProp) {
+            commands.push(['set_property', 'replaygain', targetRgProp]);
+            if (targetRgProp === 'track' || targetRgProp === 'album') {
+                commands.push(['set_property', 'replaygain-clip', 'no']);
+            }
+        }
+        if (targetVolume !== applied.volume) {
+            commands.push(['set_property', 'volume', targetVolume]);
+        }
+
+        applied = {
+            ...baseTarget,
+            volume: targetVolume,
+            replayGainMode: config.replayGainMode,
+            replayGainDb: config.replayGainDb,
+            replayGainProp: targetRgProp,
+            af: targetAf,
+            replayGainBackend: targetBackend,
+        };
         await Promise.all(commands.map(command => runCommand(record, command)));
+        if (prevBackend !== targetBackend) {
+            scheduleState();
+        }
     };
 
     // 设置里的设备当时不在设备表里（比如 DAC 还没插上）、留在了 auto：载入前再核对一次，插上了就换过去。

@@ -19,13 +19,14 @@ export type SettingsSectionStorage = Pick<Storage, 'getItem' | 'setItem'>;
 
 export interface SettingsSectionAvailability {
     isElectron: boolean;
+    isMobile?: boolean;
 }
 
 /** Section ids the sidebar actually shows on this runtime, in sidebar order. */
-export const getAvailableSettingsSectionIds = ({ isElectron }: SettingsSectionAvailability): SettingsSectionId[] => (
+export const getAvailableSettingsSectionIds = ({ isElectron, isMobile }: SettingsSectionAvailability): SettingsSectionId[] => (
     SETTINGS_NAV_GROUP_SPECS
         .flatMap(group => group.sections)
-        .filter(section => !section.electronOnly || isElectron)
+        .filter(section => !section.electronOnly || isElectron || (isMobile === true && section.mobileAllowed === true))
         .map(section => section.id)
 );
 

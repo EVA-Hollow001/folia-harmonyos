@@ -1,6 +1,7 @@
 import type { HifiEngineState } from '../../types/hifi';
 import { setPlaybackRoute, usePlaybackStore } from '../../stores/usePlaybackStore';
 import { hifiEngine, useHifiEngineStore } from './hifiEngine';
+import { clearHifiSpectrumSource } from './hifiSpectrumTap';
 import { clearHifiTrack, isCurrentHifiTrackKey, nextHifiAttempt, useHifiTrackStore } from './hifiTrackStore';
 
 // src/services/hifi/hifiRouteGuard.ts
@@ -26,6 +27,7 @@ const releaseHifi = (reason: string) => {
     nextHifiAttempt();
     const trackKey = useHifiTrackStore.getState().current?.trackKey ?? null;
     clearHifiTrack();
+    clearHifiSpectrumSource();
     hifiEngine.responder.clear();
     void hifiEngine.stop();
     console.info('[HiFi] left the HiFi route', { reason, trackKey });

@@ -111,6 +111,7 @@ import { useHifiWebRouteNotice } from './components/hifi/useHifiWebRouteNotice';
 import { isHifiRoute, useHifiTrackStore } from './services/hifi/hifiPlayback';
 import { useStemMixer } from './services/stemMixer/useStemMixer';
 import { hifiEngine } from './services/hifi/hifiEngine';
+import { installFoliumBodyOverlayMotion, installFoliumPointerOriginTracker } from './mods/runtime/foliumPanelMotion';
 import { selectHifiEngineConfig, useHifiSettingsStore } from './stores/useHifiSettingsStore';
 import { useElectronDisplaySleepBlocker } from './hooks/useElectronDisplaySleepBlocker';
 import { useBackgroundLyricHold } from './components/app/backgroundThrottling/useBackgroundLyricHold';
@@ -217,6 +218,16 @@ const LOCAL_TAIL_DECODE_ERROR_TOLERANCE_SEC = 3;
 export default function App() {
     countRender('App');
     const { t } = useTranslation();
+
+    // 全局安装插件点击原点追踪与 body 浮层音源级转场观察器（豁免场景插件与宿主 Portal）。
+    useEffect(() => {
+        const offOrigin = installFoliumPointerOriginTracker();
+        const offOverlay = installFoliumBodyOverlayMotion();
+        return () => {
+            offOrigin();
+            offOverlay();
+        };
+    }, []);
     const {
         navidromeEnabled, setNavidromeEnabledState,
         starredNavidromeSongIds, setStarredNavidromeSongIds,
@@ -629,7 +640,8 @@ export default function App() {
                 // On HiFi with software volume the drag is heard from mpv; the engine skips a config it already has.
                 const hifiSettings = useHifiSettingsStore.getState();
                 if (isHifiRoute() && hifiSettings.softwareVolume) {
-                    void hifiEngine.configure(selectHifiEngineConfig(hifiSettings, nextVolume, isMuted));
+                    const { replayGainMode, replayGainAppliedDb } = usePlaybackStore.getState();
+                    void hifiEngine.configure(selectHifiEngineConfig(hifiSettings, nextVolume, isMuted, replayGainMode, replayGainAppliedDb));
                 }
                 previewExternalPlaybackVolume(nextVolume);
             }
@@ -745,6 +757,22 @@ export default function App() {
 
     usePlayerBottomBarOffset(playerBottomBarOffset);
     usePlayerBottomBarPositioningEntry(navigateToPlayer);
+
+    // 启动默认首页设为「播放页」时，首次挂载后自动进入播放页。
+    const appliedStartupPlayerRef = useRef(false);
+    useEffect(() => {
+        if (appliedStartupPlayerRef.current) return;
+        appliedStartupPlayerRef.current = true;
+        try {
+            if (localStorage.getItem('folia_startup_home_tab') !== 'player') return;
+        } catch {
+            return;
+        }
+        const timer = window.setTimeout(() => {
+            navigateToPlayer();
+        }, 600);
+        return () => window.clearTimeout(timer);
+    }, [navigateToPlayer]);
 
     // Auto-close the player panel when leaving the player view
     useEffect(() => {

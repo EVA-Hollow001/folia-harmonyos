@@ -1,4 +1,5 @@
 import React, { useMemo } from 'react';
+import { AnimatePresence } from 'framer-motion';
 import GridViewOverlayHost from '../../library/app/GridViewOverlayHost';
 import LibraryAccountHost from '../../library/app/LibraryAccountHost';
 import { resolveLibrarySurface } from '../../library/registry';
@@ -10,6 +11,7 @@ import type { HomeViewModel } from './home/buildHomeModel';
 import { useFoliumHomeNavigation } from './home/useFoliumHomeNavigation';
 import { closeFoliumHomeTab } from '../../mods/folium/registries/homeTabs';
 import { FoliumHomePage } from './home/FoliumHomePage';
+import { isFoliumSceneMod } from '../../mods/runtime/foliumPanelMotion';
 import { countRender } from '../../dev/renderCount';
 
 // App-level entry for the home surface backed by a view model.
@@ -38,6 +40,12 @@ const Home: React.FC<AppHomeProps> = ({ model, isHomeFullyHidden, isInteractive 
         return null;
     }
 
+    // Bravais 墙首页下，所有非场景带面板插件直接融入 Bravais 宽信息条（缝）内展开并执行 3D 翻牌转场；
+    // 只有场景插件（3D 专辑墙 / 莱茵生命 / 动态壁纸等）或非 Bravais 首页才走全屏 FoliumHomePage。
+    const opensFullscreenModPage = Boolean(
+        activeEntry && (suiteId !== 'bravais' || isFoliumSceneMod(activeEntry.modId, activeEntry.id)),
+    );
+
     const homeSurface = resolveLibrarySurface('home', suiteId);
     const HomeSurface = homeSurface.component;
 
@@ -46,14 +54,14 @@ const Home: React.FC<AppHomeProps> = ({ model, isHomeFullyHidden, isInteractive 
             {/* 模组页面开着时原生首页整层 inert，并且自成层叠上下文（isolate）：集合层（GridView / GridMap / TUI 的
                 z-[110]）、宿主对话框（z-[120]/[140]）、开发版 suite 切换浮层只在这一层里比高低，整层压在页面（z-[60]）
                 下面——集合开着时 openHomeTab 打开的页面不会被它盖住。就地渲染的登录弹窗不在这一层里，仍在页面之上。 */}
-            <div className={activeEntry ? 'absolute inset-0 isolate' : 'absolute inset-0'} inert={Boolean(activeEntry)}>
+            <div className={opensFullscreenModPage ? 'absolute inset-0 isolate' : 'absolute inset-0'} inert={opensFullscreenModPage}>
                 <GridViewOverlayHost
                     surfaceProps={model.surfaceProps}
                     onOpenCollection={model.onOpenCollection}
                     onPushCollection={model.onPushCollection}
                     onPopCollectionTo={model.onPopCollectionTo}
                     onBackCollection={model.onBackCollection}
-                    isInteractive={isInteractive && !activeEntry}
+                    isInteractive={isInteractive && !opensFullscreenModPage}
                 >
                     {(openGridView, isHomeGridInteractive) => (
                         <React.Suspense fallback={null}>
@@ -73,10 +81,12 @@ const Home: React.FC<AppHomeProps> = ({ model, isHomeFullyHidden, isInteractive 
                     )}
                 </GridViewOverlayHost>
             </div>
-            {activeEntry && (
-                <FoliumHomePage entry={activeEntry} extraTabs={extraTabs}
-                    account={model.account} surfaceProps={model.surfaceProps} />
-            )}
+            <AnimatePresence>
+                {opensFullscreenModPage && activeEntry && (
+                    <FoliumHomePage key="folium-home-page" entry={activeEntry} extraTabs={extraTabs}
+                        account={model.account} surfaceProps={model.surfaceProps} />
+                )}
+            </AnimatePresence>
             {/* 登录弹窗与切换确认框：寿命与首页 surface 相同（首页整个藏起时卸载），换 suite 不卸载。 */}
             <LibraryAccountHost
                 account={model.account}

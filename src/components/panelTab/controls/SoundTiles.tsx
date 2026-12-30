@@ -45,8 +45,7 @@ const SoundTiles: React.FC<SoundTilesProps> = ({ loopMode, onToggleLoop, loopTog
                 }}
             />
             {hifiSignalPath ? (
-                // QuickTile 不收 className：外面包一层占两列，grid 让里面那层撑满。
-                <div className="col-span-2 grid min-w-0">
+                <>
                     <QuickTile
                         kind="open"
                         icon={<Route size={18} />}
@@ -55,7 +54,15 @@ const SoundTiles: React.FC<SoundTilesProps> = ({ loopMode, onToggleLoop, loopTog
                         aria-haspopup="dialog"
                         onClick={openHifiSignalPath}
                     />
-                </div>
+                    <QuickTile
+                        kind="open"
+                        icon={<SlidersHorizontal size={18} />}
+                        label={t('ui.equalizerTitle')}
+                        lit={false}
+                        data-ponder="audio-equalizer"
+                        onClick={openAudioEqualizer}
+                    />
+                </>
             ) : (
                 <>
                     <QuickTile

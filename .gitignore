@@ -113,3 +113,16 @@ public/nebbia-strokes.json
 .coven/
 # ignore workbuddy
 .workbuddy/
+
+# HarmonyOS 定制层构建产物与签名材料（绝不提交）
+harmonyos/**/.hvigor/
+harmonyos/**/oh_modules/
+harmonyos/**/build/
+harmonyos/**/out/
+harmonyos/**/libs/
+harmonyos/**/rawfile/web/
+*.hap
+*.p12
+*.p7b
+*.cer
+*.bak

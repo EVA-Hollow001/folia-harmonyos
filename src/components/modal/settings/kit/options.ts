@@ -29,10 +29,27 @@ export type SettingsOptionDef = {
 };
 
 /** Whether the page draws a group or a row here: what the search asks before it lists one. */
+import { isHarmonyMobile } from '../../../../services/mobile/harmonyMobileHost';
+
+const MOBILE_ALLOWED_GROUPS = new Set([
+    'electronSettings',
+    'aiThemeDecorations',
+    'sourceList',
+    'sourceOther',
+    'hifiEngine',
+    'hifiOutput',
+    'modSystem',
+    'modList',
+]);
+
 export const isDrawnHere = (
-    def: Pick<SettingsGroupDef, 'electronOnly' | 'available'>,
+    def: Pick<SettingsGroupDef, 'electronOnly' | 'available'> & { id?: string },
     machine: { isElectron: boolean },
-): boolean => (machine.isElectron || !def.electronOnly) && def.available?.() !== false;
+): boolean => (
+    machine.isElectron
+    || !def.electronOnly
+    || (isHarmonyMobile() && Boolean(def.id && MOBILE_ALLOWED_GROUPS.has(def.id)))
+) && def.available?.() !== false;
 
 export const option = (group: SettingsGroupDef, id: string, labelKey: string, marks?: Pick<SettingsOptionDef, 'electronOnly' | 'available'>): SettingsOptionDef => ({
     id,

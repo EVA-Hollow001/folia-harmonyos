@@ -1,6 +1,8 @@
 import type { LibraryDirectoryVisibilityMode } from '../../core/directory/directory.contract';
 import type { BravaisSeamForm, BravaisSeamMenuItem, BravaisSeamNotice } from './bravaisSeamModels';
 import type { LibraryHomeSpecialKind } from '../../core/home/homeSpecialCards';
+import type { Theme } from '../../../types';
+import type { FoliumMount, FoliumPanelContext } from '../../../mods/folium/contract';
 import type { LucideIcon } from 'lucide-react';
 
 // src/library/suites/bravais/bravaisHomeModels.ts
@@ -140,6 +142,18 @@ export type BravaisHomeAccount = {
     onOpen: (pressed: Element | null) => void;
 };
 
+/** 首页缝内直接展开的非场景插件面板描述（保留两侧海报墙与 76px 竖排书背，随 Bravais 缝 3D 翻牌切换）。 */
+export type BravaisHomeModPanel = {
+    id: string;
+    modId: string;
+    label: string;
+    mount: FoliumMount<FoliumPanelContext>;
+    theme: Theme;
+    isDaylight: boolean;
+    locale: string;
+    onClose: () => void;
+};
+
 /** 首页层在缝里的那一部分（BravaisSeamModel.home）。 */
 export type BravaisHomeSeam = {
     /** 二级切换（在线页签没有）。 */
@@ -169,6 +183,8 @@ export type BravaisHomeSeam = {
      * 头像按钮（2026-12-13 用户），窄缝与横条不画（不再给窄缝加一段）。有 account 时用 account。
      */
     wideAccount?: BravaisHomeAccount | null;
+    /** 非场景带面板插件在 Bravais 缝内展开时提供。 */
+    modPanel?: BravaisHomeModPanel;
 };
 
 /** 目录树面板里的一行（本地文件夹是树；专辑 / 歌手是平铺的条目）。 */

@@ -74,7 +74,20 @@ const sendEscape = (target: Element): boolean => {
 const pressEscape = (): boolean => {
     const top = topKeyboardWindow();
     const focused = document.activeElement ?? document.body;
-    if (!top && focused.closest(MOD_HOME_PAGE_SELECTOR)) return false;
+    if (!top) {
+        const modPage = document.querySelector(MOD_HOME_PAGE_SELECTOR);
+        if (modPage) {
+            // 穿透插件页内部 ShadowRoot 派发 Escape，让插件自身多层返回（如详情页/全屏）优先响应；
+            // 若插件未消费，则返回 false 交给 stepPageBack() 关闭插件页退回主页。
+            const entryHost = modPage.querySelector<HTMLElement>('[data-folium-entry]');
+            const shadow = entryHost?.shadowRoot;
+            if (shadow) {
+                const shadowTarget = (shadow.activeElement as Element | null) ?? shadow.firstElementChild;
+                if (shadowTarget && sendEscape(shadowTarget)) return true;
+            }
+            return false;
+        }
+    }
     if (sendEscape(focused)) return true;
     const surface = top ?? (useAppViewStore.getState().view === 'lattice' ? document.querySelector(WALL_FIELD_SELECTOR) : null);
     if (surface && !surface.contains(focused) && sendEscape(surface)) return true;

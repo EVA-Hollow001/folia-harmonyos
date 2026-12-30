@@ -1,0 +1,6 @@
+{
+  "name": "libfolia_native.so",
+  "types": "./index.d.ts",
+  "version": "1.0.0",
+  "description": "Folia Mobile native libmpv & libmnn NAPI bridge"
+}

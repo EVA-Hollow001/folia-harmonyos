@@ -6,5 +6,6 @@ import { useNativeTrafficLights } from './useNativeTrafficLights';
 export const useWindowButtonsAtTopLeft = (): boolean => {
     const side = usePlayerChromeSettingsStore(state => state.titlebarSide);
     const nativeTrafficLights = useNativeTrafficLights();
-    return typeof window !== 'undefined' && Boolean(window.electron) && (side === 'left' || nativeTrafficLights);
+    // 未知（null）当作 false：原生红绿灯确认存在后下一帧再让出按钮位。
+    return typeof window !== 'undefined' && Boolean(window.electron) && (side === 'left' || nativeTrafficLights === true);
 };

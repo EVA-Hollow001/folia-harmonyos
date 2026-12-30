@@ -124,12 +124,13 @@ type CompactCollapsedViewProps = {
     /** 左半边的进度条：信息态是 'line'（歌名下的细条），进度态是带时间的那条。 */
     renderProgress: (variant: 'line' | 'full') => ReactNode;
     playButton: ReactNode;
+    trailingExtra?: ReactNode;
     hasCompanion: boolean;
     primaryColor: string;
 };
 
 /** 收起的紧凑胶囊：56 高，左半边在信息态和进度态之间交叉淡入，右半边（播放、挂件位）不动。 */
-export const CompactCollapsedView: React.FC<CompactCollapsedViewProps> = ({ info, cover, progressLeading, renderProgress, playButton, hasCompanion, primaryColor }) => (
+export const CompactCollapsedView: React.FC<CompactCollapsedViewProps> = ({ info, cover, progressLeading, renderProgress, playButton, trailingExtra, hasCompanion, primaryColor }) => (
     <div className="flex h-14 w-full items-center gap-2 px-2" data-compact-capsule="rest">
         {/* compact-swap：从展开收回来时这一块淡入（bottomDock.css），不瞬间替换。 */}
         <div className="compact-swap relative h-full min-w-0 flex-1">
@@ -174,6 +175,7 @@ export const CompactCollapsedView: React.FC<CompactCollapsedViewProps> = ({ info
                 )}
             </AnimatePresence>
         </div>
+        {trailingExtra}
         {playButton}
         {hasCompanion && (
             <>
@@ -199,6 +201,7 @@ type CompactExpandedViewProps = {
     slotPrimary: ReactNode;
     slotSecondary: ReactNode;
     playButton: ReactNode;
+    trailingExtra?: ReactNode;
     hasCompanion: boolean;
 };
 
@@ -218,6 +221,7 @@ export const CompactExpandedView: React.FC<CompactExpandedViewProps> = ({
     slotPrimary,
     slotSecondary,
     playButton,
+    trailingExtra,
     hasCompanion,
 }) => (
     <div className={`flex w-full flex-col gap-3 px-1 pb-1 ${quickRow ? 'pt-2' : 'pt-3.5'}`} data-compact-capsule="expanded">
@@ -245,6 +249,7 @@ export const CompactExpandedView: React.FC<CompactExpandedViewProps> = ({
                     {slotSecondary}
                 </div>
             </div>
+            {trailingExtra}
             {playButton}
             {hasCompanion && (
                 <>

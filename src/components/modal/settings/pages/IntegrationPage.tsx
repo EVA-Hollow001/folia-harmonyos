@@ -4,12 +4,15 @@ import { usePlaybackReportOffered, usePlaybackReportReady, getPlaybackReportSett
 import { useAudioSettingsStore, isPlaybackReportEnabled } from '../../../../stores/useAudioSettingsStore';
 import { usePlayerChromeSettingsStore } from '../../../../stores/usePlayerChromeSettingsStore';
 import { useStageSettingsStore } from '../../../../stores/useStageSettingsStore';
-import { Button, CopyValue, Group, Reveal, Row, Status, Toggle, Value, type SettingsOptionDef } from '../kit';
+import { Button, CopyValue, FoldedGroup, Group, Reveal, Row, Status, Toggle, Value, type SettingsGroupDef, type SettingsOptionDef } from '../kit';
 import NavidromeRows from './integration/NavidromeRows';
 import { O, SERVICES, STREAMING } from './integration/options';
 import { DesktopStageRows, WebStageRows } from './integration/StageModeRows';
 import SyncServerRows from './integration/SyncServerRows';
+import CloudSyncGroup from './storage/CloudSyncGroup';
 import { useSettingsPage } from './settingsPageContext';
+
+const LEGACY_R2_GROUP: SettingsGroupDef = { id: 'legacyR2Sync', titleKey: 'options.legacyR2Sync' };
 
 // src/components/modal/settings/pages/IntegrationPage.tsx
 // The 连接与集成 page: what Folia connects to and what it shows to other programs. Services first
@@ -45,9 +48,10 @@ const IntegrationPage: React.FC = () => {
 
     return (
         <>
+            <CloudSyncGroup />
+
             <Group def={SERVICES}>
                 <NavidromeRows />
-                <SyncServerRows />
                 {isElectron && (
                     <>
                         <Row option={O.discord} hint={t('options.discordRichPresenceDesc')}>
@@ -134,6 +138,10 @@ const IntegrationPage: React.FC = () => {
                 )}
                 {isElectron ? <DesktopStageRows /> : <WebStageRows />}
             </Group>
+
+            <FoldedGroup def={LEGACY_R2_GROUP}>
+                <SyncServerRows />
+            </FoldedGroup>
         </>
     );
 };

@@ -21,7 +21,7 @@ import { buildSystemFindings } from './signalPathSystem';
 
 export type SignalPathEngineState = Pick<
     HifiEngineState,
-    'sourceKind' | 'audioParams' | 'audioOutParams' | 'currentAo' | 'audioDevice' | 'exclusive' | 'spdif' | 'volume' | 'track'
+    'sourceKind' | 'audioParams' | 'audioOutParams' | 'currentAo' | 'audioDevice' | 'exclusive' | 'spdif' | 'volume' | 'track' | 'replayGainMode' | 'replayGainDb' | 'replayGainBackend'
 >;
 
 export type SignalPathSettings = {
@@ -29,6 +29,7 @@ export type SignalPathSettings = {
     dsdMode: HifiDsdMode;
     softwareVolume: boolean;
     volume: number;
+    bypassReplayGain?: boolean;
 };
 
 type SampleFormatKind = 'int' | 'float' | 'spdif' | 'other';
@@ -149,8 +150,8 @@ const isExactToFloat = (input: HifiMpvAudioParams, out: HifiMpvAudioParams, spec
     return effectiveWidth <= exactBits;
 };
 
-/** 认 --audio-exclusive 的驱动：开了独占就绕过系统混音器。Core Audio 开独占时 mpv 会改用 coreaudio_exclusive。 */
-const EXCLUSIVE_CAPABLE_DRIVERS = new Set(['wasapi', 'coreaudio']);
+/** 认 --audio-exclusive 的驱动：开了独占就绕过系统混音器。Core Audio 开独占时 mpv 会改用 coreaudio_exclusive。鸿蒙 ohaudio 由原生 OH_AudioDeviceEnhanceManager + OH_AudioSessionManager 接管定向路由与独占会话。 */
+const EXCLUSIVE_CAPABLE_DRIVERS = new Set(['wasapi', 'coreaudio', 'ohaudio']);
 
 /**
  * 输出会不会经过系统混音器。Linux 上只有 ALSA 的 hw: 直连不经过：PulseAudio、PipeWire、JACK 不管独占与否都混音
@@ -246,15 +247,27 @@ export const buildSignalPath = (
         detail: mpvState.track?.decoder ?? mpvState.track?.codec ?? null,
     };
 
-    // DoP 是透传码流，mpv 不对它做软件音量；别的情况下 mpv 音量不是 100 也一样改了采样值。
-    const volumeApplied = !dop && (settings.softwareVolume || (Number.isFinite(mpvState.volume) && mpvState.volume !== 100));
-    const processConversions: HifiSignalConversion[] = volumeApplied ? ['volume'] : [];
+    // DoP 是透传码流，mpv 不对它做软件音量或 ReplayGain；别的情况下按实际开关与后端区分显示。
+    const rgActive = !dop
+        && !settings.bypassReplayGain
+        && mpvState.replayGainBackend !== undefined
+        && mpvState.replayGainBackend !== 'off';
+    const rgLabel = rgActive
+        ? (mpvState.replayGainBackend === 'mpv-tags'
+            ? 'ReplayGain（文件标签）'
+            : `ReplayGain ${(mpvState.replayGainDb ?? 0) > 0 ? '+' : ''}${(mpvState.replayGainDb ?? 0).toFixed(1)} dB`)
+        : null;
+    const volumeApplied = !dop && (settings.softwareVolume || (!rgActive && Number.isFinite(mpvState.volume) && mpvState.volume !== 100));
+    const processConversions: HifiSignalConversion[] = volumeApplied || rgActive ? ['volume'] : [];
+    const processDetail = rgLabel && settings.softwareVolume
+        ? `${rgLabel} · 软件音量 ${appVolumePercent(mpvState.volume)}%`
+        : rgLabel ?? (volumeApplied ? `${appVolumePercent(mpvState.volume)}%` : null);
     const processStage: HifiSignalStage = {
         id: 'process',
-        status: volumeApplied ? 'converted' : 'bypassed',
+        status: volumeApplied || rgActive ? 'converted' : 'bypassed',
         conversions: processConversions,
         format: null,
-        detail: volumeApplied ? `${appVolumePercent(mpvState.volume)}%` : null,
+        detail: processDetail,
     };
 
     const outputConversions: HifiSignalConversion[] = [];

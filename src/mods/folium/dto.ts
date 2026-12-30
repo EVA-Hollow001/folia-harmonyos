@@ -203,6 +203,11 @@ export const resolveFoliumSongRef = (ref: unknown): SongResult | null => (
     typeof ref === 'string' ? songByRef.get(ref) ?? null : null
 );
 
+// 稳定暴露只读 ref 解析器到 window，避免前端重新分包后模组写死 minify 导出名失效。
+if (typeof window !== 'undefined') {
+    (window as unknown as { __foliaResolveSongRef?: typeof resolveFoliumSongRef }).__foliaResolveSongRef = resolveFoliumSongRef;
+}
+
 export const toFoliumSong = (song: SongResult | null | undefined): FoliumSong | null => {
     if (!song) return null;
     const album = song.album as (typeof song.album) | null | undefined;

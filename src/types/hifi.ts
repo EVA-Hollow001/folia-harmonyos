@@ -90,6 +90,10 @@ export type HifiDevice = {
 
 export type HifiDsdMode = 'pcm' | 'dop';
 
+export type HifiReplayGainMode = 'off' | 'auto' | 'track' | 'album';
+
+export type HifiReplayGainBackend = 'off' | 'mpv-volume' | 'lavfi-float' | 'mpv-tags' | 'volume-fallback';
+
 /** 渲染端设置推给主进程的那部分；主进程只在内存里保存，变化时对运行中的 mpv 直接 set_property。 */
 export type HifiEngineConfig = {
     /** 手动指定的 mpv 路径，null 表示自动检测。 */
@@ -105,6 +109,10 @@ export type HifiEngineConfig = {
     volume: number;
     /** 应用里的静音：不论软件音量开没开都下发给 mpv 的 mute；不静音时不碰样本，比特完美不受影响。 */
     muted: boolean;
+    /** HiFi 直通模式下的回放增益模式；'off' 保持位精确直通。 */
+    replayGainMode?: HifiReplayGainMode;
+    /** 前端计算出的回放增益（dB），钳位到 [-24, 12]。 */
+    replayGainDb?: number;
 };
 
 export type HifiSourceRequest =
@@ -185,6 +193,9 @@ export type HifiEngineState = {
     /** mpv 的 audio-spdif，DoP 时为 'dsd'。 */
     spdif: string | null;
     volume: number;
+    replayGainMode?: HifiReplayGainMode;
+    replayGainDb?: number;
+    replayGainBackend?: HifiReplayGainBackend;
     track: HifiMpvTrackInfo | null;
     /** 已用 loadfile append 预载、等着无缝接上的下一首。 */
     next: HifiQueuedTrack | null;

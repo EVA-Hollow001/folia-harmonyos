@@ -20,6 +20,8 @@ export type HifiRouteContext = {
     circuitOpen: boolean;
     /** 这首歌在本次会话里 HiFi 起播失败过，已回落 Web。 */
     forcedWeb: boolean;
+    /** 已关闭“HiFi 绕过均衡器”且均衡器总开关处于开启状态：需走 32-bit 浮点 Web Audio EQ 链路。 */
+    equalizerActive?: boolean;
 };
 
 /** Stage 先判：Stage 推来的歌可能也带着 isLocal 之类的字段，但它的声音不归播放器管。 */
@@ -32,7 +34,7 @@ export const playbackKindOfSong = (song: SongResult): PlaybackKind => {
 
 export const resolvePlaybackRoute = (kind: PlaybackKind, context: HifiRouteContext): PlaybackRoute => {
     if (!context.supported || !context.enabled || !context.runtimeAvailable) return 'web';
-    if (context.circuitOpen || context.forcedWeb) return 'web';
+    if (context.circuitOpen || context.forcedWeb || context.equalizerActive) return 'web';
     if (kind === 'local') return 'hifi';
     if (kind === 'navidrome') return context.navidromeEnabled ? 'hifi' : 'web';
     return 'web';

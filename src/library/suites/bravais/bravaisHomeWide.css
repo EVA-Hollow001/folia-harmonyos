@@ -233,3 +233,48 @@
     .bravais-seam .bravais-wide-account-button { width: 34px; height: 34px; padding: 2px; }
     .bravais-wide-account-button > * { width: 28px; height: 28px; }
 }
+
+/* 缝内非场景插件面板：保留左侧 76px 竖排书背与两侧海报墙，右侧直接展开插件内容区。 */
+.bravais-seam .bravais-seam-home.bravais-seam-home-wide.bravais-seam-home-mod {
+    grid-template-rows: minmax(0, 1fr) auto;
+}
+.bravais-seam-home-mod .bravais-mod-page {
+    grid-row: 1 / -1;
+    padding: 20px 18px 0 18px;
+    gap: 12px;
+    overflow: hidden;
+}
+.bravais-seam-home-mod .bravais-mod-heading {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 0 4px 10px;
+    flex-shrink: 0;
+}
+.bravais-seam-home-mod .bravais-mod-close {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    border: 0;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--bravais-seam-ink-soft);
+    cursor: pointer;
+    flex: none;
+}
+.bravais-seam-home-mod .bravais-mod-close:hover {
+    color: var(--text-primary, #f7f4ee);
+    background: color-mix(in srgb, currentColor 12%, transparent);
+}
+.bravais-seam-home-mod .bravais-mod-mount-wrap {
+    flex: 1 1 0;
+    min-height: 0;
+    min-width: 0;
+    overflow-y: auto;
+    overflow-x: hidden;
+    padding-bottom: 56px;
+    scrollbar-width: thin;
+}

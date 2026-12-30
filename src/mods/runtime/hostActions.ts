@@ -90,6 +90,13 @@ export const useFoliumHostActions = (actions: FoliumAppActions) => {
     ).disabled;
 
     useEffect(() => {
+        const stepBack = () => stepFoliumHostBack({
+            backFromPlayer: () => actionsRef.current.navigateBackFromPlayer(),
+            backFromWall: () => actionsRef.current.navigateBackFromLattice(),
+            backCollection: () => actionsRef.current.backCollection(),
+            closeSearch: () => actionsRef.current.closeSearchView(),
+        });
+        (window as unknown as { __foliaStepHostBack?: () => boolean }).__foliaStepHostBack = stepBack;
         registerFoliumHostActions({
             getPlaybackState: () => {
                 const state = usePlaybackStore.getState();
@@ -161,12 +168,7 @@ export const useFoliumHostActions = (actions: FoliumAppActions) => {
             },
             navigate: (target) => (target === 'player' ? actionsRef.current.navigateToPlayer() : actionsRef.current.navigateToHome()),
             openVolume: () => actionsRef.current.openVolume(),
-            back: () => stepFoliumHostBack({
-                backFromPlayer: () => actionsRef.current.navigateBackFromPlayer(),
-                backFromWall: () => actionsRef.current.navigateBackFromLattice(),
-                backCollection: () => actionsRef.current.backCollection(),
-                closeSearch: () => actionsRef.current.closeSearchView(),
-            }),
+            back: stepBack,
             getLyricLines: () => toFoliumLines(selectDisplayLyrics(usePlaybackStore.getState())?.lines),
             refreshLyrics: () => {
                 // While the song's lyrics are still loading there is nothing finished to run on.
@@ -181,6 +183,7 @@ export const useFoliumHostActions = (actions: FoliumAppActions) => {
             refreshPrefetch: (song, previous, next) => actionsRef.current.refreshQueuePrefetch(song, previous, next),
         });
         return () => {
+            delete (window as unknown as { __foliaStepHostBack?: () => boolean }).__foliaStepHostBack;
             registerFoliumHostActions(null);
             registerFoliumQueueWriter(null);
         };

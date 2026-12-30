@@ -9,19 +9,21 @@ import {
     useDesktopSettingsStore,
     type NativeSmtcCoverSize,
 } from '../../../../../stores/useDesktopSettingsStore';
-import { Group, Reveal, Row, Segmented, Status, Toggle, option, type SettingsGroupDef } from '../../kit';
+import { Button, Group, Reveal, Row, Segmented, Status, Toggle, option, type SettingsGroupDef } from '../../kit';
+import { invokeOhosHarmony, isOpenHarmonyRuntime } from '../../../../ohos/OhosHarmonyCastButton';
 
 // src/components/modal/settings/pages/desktop/SystemMediaControlsGroup.tsx
 // 桌面页的「系统媒体控制」一组（Windows 桌面版才有，#1506）：由 Folia 自己登记 SMTC 的开关（替代 Chromium 的，
 // 重启后生效），和交给 SMTC 的封面尺寸。这次运行实际用的是哪一份由主进程报来（useNativeSmtcStatusStore）。
 
 const IS_WINDOWS_DESKTOP = typeof window !== 'undefined' && window.electron?.platform === 'win32';
+const IS_OHOS_DESKTOP = typeof window !== 'undefined' && window.electron?.platform === 'openharmony';
 
 export const SYSTEM_MEDIA_CONTROLS: SettingsGroupDef = {
     id: 'systemMediaControls',
     titleKey: 'options.systemMediaControls',
     electronOnly: true,
-    available: () => IS_WINDOWS_DESKTOP,
+    available: () => IS_WINDOWS_DESKTOP || IS_OHOS_DESKTOP,
 };
 
 export const SYSTEM_MEDIA_CONTROLS_OPTIONS = {
@@ -48,6 +50,25 @@ export const SystemMediaControlsGroup: React.FC = () => {
     useEffect(() => {
         void loadNativeSmtcStatus();
     }, []);
+
+    if (IS_OHOS_DESKTOP || isOpenHarmonyRuntime()) {
+        return (
+            <Group def={SYSTEM_MEDIA_CONTROLS}>
+                <Row label="AVSession 媒体播控卡片" hint="锁屏、控制中心与蓝牙耳机实时同步当前曲目、喜欢与循环状态">
+                    <Status tone="ok">已同步</Status>
+                </Row>
+                <Row label="AVCastPicker 官方音频投放" hint="弹出鸿蒙原生「投播至」设备卡片，直切音箱 / 耳机 / 大屏">
+                    <Button onClick={() => void invokeOhosHarmony('openCastPicker')}>打开投放卡片</Button>
+                </Row>
+                <Row label="Continuable 跨设备接续" hint="已启用应用接续，携带当前曲目与进度跨设备流转">
+                    <Status tone="ok">已就绪</Status>
+                </Row>
+                <Row label="屏幕高刷与 LTPO 帧率" hint="打开系统刷新率设置页（支持最高 144Hz）">
+                    <Button onClick={() => void invokeOhosHarmony('openRefreshRateSettings')}>高刷设置</Button>
+                </Row>
+            </Group>
+        );
+    }
 
     if (!IS_WINDOWS_DESKTOP) return null;
     // 这次启动时存着的和现在的不一样：要重启。

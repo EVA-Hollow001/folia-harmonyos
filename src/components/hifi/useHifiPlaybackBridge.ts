@@ -11,8 +11,10 @@ import { selectHifiEngineConfig, useHifiSettingsStore } from '../../stores/useHi
 import { setDuration, setPlayerState, usePlaybackStore } from '../../stores/usePlaybackStore';
 import { setStatusMessage } from '../../stores/useStatusMessageStore';
 import { hifiEngine, useHifiEngineStore } from '../../services/hifi/hifiEngine';
+import { playbackKindOfSong } from '../../services/hifi/hifiEligibility';
 import {
     hifiPlaybackClock,
+    hifiRouteFor,
     hifiTransport,
     installHifiPlayback,
     isHifiRoute,
@@ -21,6 +23,7 @@ import {
     useHifiTrackStore,
     type HifiTrack,
 } from '../../services/hifi/hifiPlayback';
+import { getPlaybackSongKey } from '../../utils/appPlaybackGuards';
 import {
     armQueueEndReplay,
     bindHifiPlayIntent,
@@ -29,6 +32,7 @@ import {
     isHifiTrackStarted,
     markHifiTrackStarted,
     moveHifiTrackToWeb,
+    moveWebTrackToHifi,
     spendHifiPlayIntent,
     type HifiPlaySong,
 } from './hifiRouteTransport';
@@ -91,6 +95,9 @@ export function useHifiPlaybackBridge({
     const exclusive = useHifiSettingsStore(state => state.exclusive);
     const dsdMode = useHifiSettingsStore(state => state.dsdMode);
     const softwareVolume = useHifiSettingsStore(state => state.softwareVolume);
+    const bypassReplayGain = useHifiSettingsStore(state => state.bypassReplayGain);
+    const replayGainMode = usePlaybackStore(state => state.replayGainMode);
+    const replayGainAppliedDb = usePlaybackStore(state => state.replayGainAppliedDb);
     const loopFile = effectiveLoopMode === 'one';
 
     // 推送回调里用的最新版本；渲染期不写 ref，放进 effect。
@@ -108,12 +115,12 @@ export function useHifiPlaybackBridge({
 
     useHifiGaplessPreload({ handleNextTrack, playSong, loopMode: effectiveLoopMode, isFmMode });
 
-    // 应用音量原样交给选择器（它换成 mpv 的音量曲线），静音单独下发。和上一次一样的配置 hifiEngine.configure 自己会跳过，
-    // 音量拖动时不会每一下都走 IPC。
+    // 应用音量原样交给选择器（它换成 mpv 的音量曲线），静音单独下发，回放增益模式与计算后的 dB 一并下发。
+    // 和上一次一样的配置 hifiEngine.configure 自己会跳过，音量拖动时不会每一下都走 IPC。
     useEffect(() => {
-        const settings = { mpvPath, audioDevice, exclusive, dsdMode, softwareVolume };
-        void hifiEngine.configure(selectHifiEngineConfig(settings, volume, isMuted));
-    }, [audioDevice, dsdMode, exclusive, isMuted, mpvPath, softwareVolume, volume]);
+        const settings = { mpvPath, audioDevice, exclusive, dsdMode, softwareVolume, bypassReplayGain };
+        void hifiEngine.configure(selectHifiEngineConfig(settings, volume, isMuted, replayGainMode, replayGainAppliedDb));
+    }, [audioDevice, bypassReplayGain, dsdMode, exclusive, isMuted, mpvPath, replayGainAppliedDb, replayGainMode, softwareVolume, volume]);
 
     // 换到 HiFi 的那一首随载入带上了 loop-file；这里只管在 HiFi 上改了循环（含进出私人 FM），以及接管时对齐一次。
     useEffect(() => {
@@ -171,9 +178,37 @@ export function useHifiPlaybackBridge({
         // 已经换过下一首的那一首：同一次放完只换一次。它又放起来或停在中途（下一首没起播，听的人按了播放、跳了一下）就放开，
         // 再放完时照样换。
         let endedTrackKey: string | null = null;
+        let lastEqRouteSwitch: { sig: string; at: number } | null = null;
 
         // 挪到 Web 引擎时用的是那一刻最新的 playSong。
         const moveToWeb = (track: HifiTrack, label: string) => moveHifiTrackToWeb(latestRef.current.playSong, track, label);
+
+        const reconcileEqualizerRoute = () => {
+            if (isHifiRoute()) {
+                const track = useHifiTrackStore.getState().current;
+                if (!track || handedOverTrackKey === track.trackKey || track.stillWanted?.() === false) return;
+                if (hifiRouteFor(track.origin, track.songKey) === 'web') {
+                    handedOverTrackKey = track.trackKey;
+                    console.info('[HiFi] equalizer enabled for HiFi, moving track to Web Audio EQ route', { trackKey: track.trackKey });
+                    moveToWeb(track, 'move to Web Audio for equalizer');
+                }
+                return;
+            }
+            const playback = usePlaybackStore.getState();
+            if (playback.playbackRoute !== 'web') return;
+            const song = playback.currentSong;
+            if (!song || (playback.audioSrc === null && playback.playerState === PlayerState.IDLE)) return;
+            const kind = playbackKindOfSong(song);
+            if (kind !== 'local' && kind !== 'navidrome') return;
+            const songKey = getPlaybackSongKey(song);
+            if (hifiRouteFor(kind, songKey) !== 'hifi') return;
+            const sig = `${songKey}:hifi`;
+            const now = Date.now();
+            if (lastEqRouteSwitch && lastEqRouteSwitch.sig === sig && now - lastEqRouteSwitch.at < 300) return;
+            lastEqRouteSwitch = { sig, at: now };
+            console.info('[HiFi] equalizer bypassed or disabled, moving track back to HiFi mpv route', { songKey });
+            moveWebTrackToHifi(latestRef.current.playSong, song, 'move back to HiFi engine');
+        };
 
         /**
          * 回落：提示一次、记下这首本次会话走 Web，再让它在 Web 引擎上接着放。那之后又开始了一次播放（点了别的歌、换了下一首）
@@ -261,6 +296,10 @@ export function useHifiPlaybackBridge({
         // 关掉 HiFi（或 Navidrome 不再走 HiFi）当场生效：这一首挪到 Web 引擎上接着放，路由守卫随之停掉 mpv、放开设备。
         // 不记 forcedWeb：再打开 HiFi，这首歌下次照样走 mpv。
         const unsubscribeSettings = useHifiSettingsStore.subscribe((state, previous) => {
+            if (state.bypassEqualizer !== previous.bypassEqualizer) {
+                reconcileEqualizerRoute();
+                return;
+            }
             const track = useHifiTrackStore.getState().current;
             if (!track || !isHifiRoute() || handedOverTrackKey === track.trackKey) return;
             const switchedOff = (previous.enabled && !state.enabled)
@@ -270,11 +309,17 @@ export function useHifiPlaybackBridge({
             console.info('[HiFi] HiFi was switched off, the song moves to the Web engine', { trackKey: track.trackKey });
             moveToWeb(track, 'move to the Web engine');
         });
+        const unsubscribeAudioEq = useAudioSettingsStore.subscribe((state, previous) => {
+            if (state.audioEqualizerSettings.enabled !== previous.audioEqualizerSettings.enabled) {
+                reconcileEqualizerRoute();
+            }
+        });
         return () => {
             unsubscribeEngine();
             unsubscribeTrack();
             unsubscribeError();
             unsubscribeSettings();
+            unsubscribeAudioEq();
             clearQueueEndReplay();
         };
     }, []);

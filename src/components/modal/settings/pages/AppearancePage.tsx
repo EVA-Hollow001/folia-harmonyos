@@ -42,6 +42,8 @@ export const OPTIONS: SettingsOptionDef[] = Object.values(O);
 
 type DaylightChoice = 'light' | 'dark' | 'system';
 
+const IS_OPENHARMONY = typeof window !== 'undefined' && window.electron?.platform === 'openharmony';
+
 const AppearancePage: React.FC = () => {
     const { t } = useTranslation();
     const { themeControls, onOpenVisPlayground, onOpenThemePark, onOpenSceneWindow } = useSettingsPage();
@@ -58,7 +60,13 @@ const AppearancePage: React.FC = () => {
     return (
         <>
             <Group def={LYRICS} bare>
-                {nativeBlurEnabled && <Row notice={t('options.nativeBlurBackgroundNotice')} />}
+                {nativeBlurEnabled && (
+                    <Row
+                        notice={IS_OPENHARMONY
+                            ? '当前已开启鸿蒙「封面柔焦磨砂」背景（Electron 窗口暂不支持透出桌面轮廓），普通背景调整暂不生效'
+                            : t('options.nativeBlurBackgroundNotice')}
+                    />
+                )}
                 <Row option={O.lyricsAnimation} hint={t('options.lyricsRendererDesc')} onClick={onOpenVisPlayground}>
                     <Value>{randomEnabled ? t('ui.visualizerRandom') : getVisualizerModeLabel(visualizerMode, t)}</Value>
                 </Row>

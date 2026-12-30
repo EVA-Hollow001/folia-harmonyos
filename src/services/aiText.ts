@@ -2,6 +2,13 @@ import { DualTheme } from "../types";
 import { applyStoredAnimationIntensityToDualTheme } from "./themePreferences";
 import { sanitizeDualTheme } from "./themeSanitizer";
 import { getWebAiProvider, type WebAiProvider } from "./runtimeConfig";
+import {
+  isHarmonyMobile,
+  mobileGenerateThemeFromLyrics,
+  mobileListAiModels,
+  mobileSegmentLyrics,
+  mobileTestAiConnection,
+} from "./mobile/harmonyMobileHost";
 export {
   AI_PROVIDER_PRESETS,
   inferAiProviderFromUrl,
@@ -74,6 +81,11 @@ export const generateThemeFromLyrics = async (
     if ((window as any).electron && typeof (window as any).electron.generateTheme === 'function') {
       const dualTheme = await (window as any).electron.generateTheme(lyricsText, options);
       return sanitizeDualTheme(dualTheme);
+    }
+
+    if (isHarmonyMobile()) {
+      const dualTheme = await mobileGenerateThemeFromLyrics(lyricsText, options);
+      return applyStoredAnimationIntensityToDualTheme(sanitizeDualTheme(dualTheme));
     }
 
     const response = await fetch(themeRoute(getWebAiProvider()), {
@@ -156,6 +168,9 @@ export const requestLyricSegmentation = async (lines: string[], signal?: AbortSi
   if (bridge?.segmentLyrics) {
     return bridge.segmentLyrics(lines);
   }
+  if (isHarmonyMobile()) {
+    return mobileSegmentLyrics(lines);
+  }
 
   const response = await fetch(SEGMENTATION_ROUTE, {
     method: 'POST',
@@ -173,22 +188,26 @@ export const requestLyricSegmentation = async (lines: string[], signal?: AbortSi
 };
 
 /** Whether model discovery can run here; saved credentials stay in the desktop main process. */
-export const canListAiModels = (): boolean => Boolean(window.electron?.listAiModels);
+export const canListAiModels = (): boolean => Boolean(window.electron?.listAiModels) || isHarmonyMobile();
 
 /** Loads the current connection's models without exposing its saved key to the renderer. */
 export const fetchAiModels = (payload: AiConnectionTestPayload): Promise<AiModelListResult> => (
   window.electron?.listAiModels
     ? window.electron.listAiModels(payload)
-    : Promise.resolve({ ok: false, errorKind: 'config' })
+    : isHarmonyMobile()
+      ? mobileListAiModels(payload)
+      : Promise.resolve({ ok: false, errorKind: 'config' })
 );
 
-/** Whether the connection test can run here. It is desktop only: there is no web route for it. */
-export const canRunAiConnectionTest = (): boolean => Boolean(window.electron?.testAiConnection);
+/** Whether the connection test can run here. */
+export const canRunAiConnectionTest = (): boolean => Boolean(window.electron?.testAiConnection) || isHarmonyMobile();
 
 /**
- * Hands the unsaved values of the settings form to the main process, which sends one "hello" with
- * them and answers with what came back. Only where canRunAiConnectionTest() says yes.
+ * Hands the unsaved values of the settings form to the main process (or HarmonyOS mobile bridge),
+ * which sends one "hello" with them and answers with what came back.
  */
 export const runAiConnectionTest = (payload: AiConnectionTestPayload): Promise<AiConnectionTestResult> => (
-  window.electron!.testAiConnection(payload)
+  window.electron?.testAiConnection
+    ? window.electron.testAiConnection(payload)
+    : mobileTestAiConnection(payload)
 );

@@ -6,6 +6,16 @@ contextBridge.exposeInMainWorld('electron', {
       // resolve the OS path of a dropped file from the renderer.
       getPathForFile: (file) => webUtils.getPathForFile(file),
     },
+    // 鸿蒙 X 引擎逐帧超分（底座 ohos-xengine-sr.cjs 的 ohos-sr-frame 通道）：输入一帧 RGBA，返回超分后的 RGBA。
+    // 非鸿蒙环境没有这个 handler，调用会 reject；调用方要按「不可用」处理。
+    ohosSr: {
+      upscaleFrame: (buf, width, height, outWidth, outHeight, mode, sharp) =>
+        ipcRenderer.invoke('ohos-sr-frame', buf, width, height, outWidth, outHeight, mode, sharp),
+    },
+    // 鸿蒙 7 全量原生系统特性统一通道（底座 ohos-system-features.cjs 的 ohos-harmony-action）。
+    ohosHarmony: {
+      invoke: (action, payload) => ipcRenderer.invoke('ohos-harmony-action', action, payload),
+    },
     // Beat This! on the CPU, automix's fallback when the renderer's GPU path cannot run. Returns null
     // whenever the weights are not there, which is the browser build's permanent answer.
     runBeatThis: (chunks) => ipcRenderer.invoke('automix-beat-this', chunks),
@@ -351,6 +361,11 @@ contextBridge.exposeInMainWorld('electron', {
         const listener = (_event, snapshot) => callback(snapshot);
         ipcRenderer.on('remote-control-snapshot', listener);
         return () => ipcRenderer.removeListener('remote-control-snapshot', listener);
+    },
+    onOhosRemoteOverlayChanged: (callback) => {
+        const listener = (_event, payload) => callback(payload);
+        ipcRenderer.on('ohos-remote-overlay-changed', listener);
+        return () => ipcRenderer.removeListener('ohos-remote-overlay-changed', listener);
     },
     chooseVideoExportPath: (defaultName, extension, displayName) => ipcRenderer.invoke('video-export-choose-path', defaultName, extension, displayName),
     reportDevicePixelRatio: (ratio) => ipcRenderer.invoke('report-device-pixel-ratio', ratio),

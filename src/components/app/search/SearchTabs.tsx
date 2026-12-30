@@ -3,6 +3,7 @@ import { motion } from 'framer-motion';
 import { useTranslation } from 'react-i18next';
 import type { SearchKind, SearchSource } from '../../../stores/useSearchNavigationStore';
 import { useReducedMotionFor } from '../../../hooks/useReducedMotionFor';
+import { useOhosSwipeSelect } from '../../../hooks/useOhosSwipeSelect';
 import { omni } from '../../../services/onlineMusic/omni';
 
 // src/components/app/search/SearchTabs.tsx
@@ -39,18 +40,40 @@ const SearchTabs: React.FC<SearchTabsProps> = ({ sources, source, kinds, kind, o
     const getSourceLabel = useSearchSourceLabel();
     const calm = useReducedMotionFor('uiMicroMotion');
     const transition = calm ? { duration: 0 } : MARK_SPRING;
+    const { ref: sourceSwipeRef, handlers: sourceSwipeHandlers } = useOhosSwipeSelect<HTMLElement>({
+        axis: 'x',
+        itemSelector: 'button[data-search-source]',
+        onSelectByEl: (el) => {
+            const next = el.dataset.searchSource as SearchSource | undefined;
+            if (next && next !== source) onSelectSource(next);
+        },
+    });
+    const { ref: kindSwipeRef, handlers: kindSwipeHandlers } = useOhosSwipeSelect<HTMLDivElement>({
+        axis: 'x',
+        itemSelector: 'button[data-search-kind]',
+        onSelectByEl: (el) => {
+            const next = el.dataset.searchKind as SearchKind | undefined;
+            if (next && next !== kind) onSelectKind(next);
+        },
+    });
 
     return (
         <>
-            <nav className="search-sources" aria-label={t('search.sources')}>
+            <nav
+                ref={sourceSwipeRef}
+                {...sourceSwipeHandlers}
+                className="search-sources ohos-immersive-strip touch-pan-y"
+                aria-label={t('search.sources')}
+            >
                 {sources.map(item => (
                     <button
                         type="button"
                         key={item}
+                        data-search-source={item}
                         onClick={() => {
                             if (item !== source) onSelectSource(item);
                         }}
-                        className={`search-source ${item === source ? 'is-active' : ''}`}
+                        className={`search-source relative z-10 ${item === source ? 'is-active' : ''}`}
                         aria-current={item === source ? 'true' : undefined}
                     >
                         {getSourceLabel(item)}
@@ -62,17 +85,24 @@ const SearchTabs: React.FC<SearchTabsProps> = ({ sources, source, kinds, kind, o
             </nav>
 
             {kinds.length > 1 && (
-                <div className="search-kinds" role="tablist" aria-label={t('search.kinds')}>
+                <div
+                    ref={kindSwipeRef}
+                    {...kindSwipeHandlers}
+                    className="search-kinds ohos-immersive-strip touch-pan-y"
+                    role="tablist"
+                    aria-label={t('search.kinds')}
+                >
                     {kinds.map((item, index) => (
                         <button
                             type="button"
                             role="tab"
                             key={item}
+                            data-search-kind={item}
                             aria-selected={item === kind}
                             onClick={() => {
                                 if (item !== kind) onSelectKind(item);
                             }}
-                            className={`search-kind ${item === kind ? 'is-active' : ''}`}
+                            className={`search-kind relative z-10 ${item === kind ? 'is-active' : ''}`}
                         >
                             {item === kind && (
                                 <motion.span layoutId="search-kind-mark" className="search-kind-mark" transition={transition} />

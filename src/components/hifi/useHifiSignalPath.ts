@@ -1,6 +1,7 @@
 import { useMemo } from 'react';
 import type { HifiSignalPath } from '../../types/hifi';
 import { useHifiEngineStore } from '../../services/hifi/hifiEngineStore';
+import { playbackKindOfSong } from '../../services/hifi/hifiEligibility';
 import { useHifiTrackStore } from '../../services/hifi/hifiTrackStore';
 import { buildSignalPath } from '../../services/hifi/signalPath';
 import { useAudioSettingsStore } from '../../stores/useAudioSettingsStore';
@@ -13,6 +14,26 @@ import { usePlaybackStore } from '../../stores/usePlaybackStore';
 
 /** 当前这首歌由 mpv 发声。 */
 export const useIsHifiRoute = () => usePlaybackStore(state => state.playbackRoute === 'hifi');
+
+/** 当前这首本地 / Navidrome 歌曲是否因“允许 HiFi 启用 EQ + 均衡器开启”而自动走在 32-bit 浮点 Web Audio 链路上。 */
+export const useIsHifiEqualizerWebFallback = (): boolean => {
+    const playbackRoute = usePlaybackStore(state => state.playbackRoute);
+    const currentSong = usePlaybackStore(state => state.currentSong);
+    const hifiEnabled = useHifiSettingsStore(state => state.enabled);
+    const hifiNavidrome = useHifiSettingsStore(state => state.navidrome);
+    const bypassEqualizer = useHifiSettingsStore(state => state.bypassEqualizer);
+    const eqEnabled = useAudioSettingsStore(state => state.audioEqualizerSettings.enabled);
+    const supported = useHifiEngineStore(state => state.supported);
+    const runtimeAvailable = useHifiEngineStore(state => state.runtime?.available === true);
+    const circuitOpen = useHifiEngineStore(state => state.circuitOpen);
+
+    if (playbackRoute !== 'web' || !currentSong) return false;
+    if (!hifiEnabled || !supported || !runtimeAvailable || circuitOpen) return false;
+    if (bypassEqualizer || !eqEnabled) return false;
+    const kind = playbackKindOfSong(currentSong);
+    if (kind === 'local') return true;
+    return kind === 'navidrome' && hifiNavidrome;
+};
 
 /** 当前曲目是恢复出来、暂停着、还没交给 mpv 载入的（loadState 'deferred'）：按下播放才载入，在那之前没有输出格式可比。 */
 export const useHifiTrackDeferred = () => useHifiTrackStore(state => state.loadState === 'deferred');
@@ -37,6 +58,7 @@ export const useHifiSignalPath = (): HifiSignalPath | null => {
     const exclusive = useHifiSettingsStore(state => state.exclusive);
     const dsdMode = useHifiSettingsStore(state => state.dsdMode);
     const softwareVolume = useHifiSettingsStore(state => state.softwareVolume);
+    const bypassReplayGain = useHifiSettingsStore(state => state.bypassReplayGain);
     // 0–100 的整数。静音单独下发给 mpv 的 mute，不算改了采样值，这里不折算进音量。
     const volume = useAudioSettingsStore(state => Math.round(state.volume * 100));
 
@@ -46,6 +68,6 @@ export const useHifiSignalPath = (): HifiSignalPath | null => {
         const probe = engineForTrack && outputProbe?.trackKey === trackKey && readHifiPlatform() === 'linux'
             ? outputProbe.probe
             : null;
-        return buildSignalPath(sourceSpec, engineForTrack, { exclusive, dsdMode, softwareVolume, volume }, probe);
-    }, [isHifiRoute, trackKey, sourceSpec, deferred, engine, outputProbe, exclusive, dsdMode, softwareVolume, volume]);
+        return buildSignalPath(sourceSpec, engineForTrack, { exclusive, dsdMode, softwareVolume, volume, bypassReplayGain }, probe);
+    }, [isHifiRoute, trackKey, sourceSpec, deferred, engine, outputProbe, exclusive, dsdMode, softwareVolume, volume, bypassReplayGain]);
 };

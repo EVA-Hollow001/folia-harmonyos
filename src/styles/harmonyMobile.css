@@ -1,0 +1,60 @@
+/* src/styles/harmonyMobile.css
+ * 鸿蒙手机版与 Pura X 阔折叠专属体验优化（仅 html[data-harmony-mobile="1"] 生效，零影响平板桌面端）
+ */
+
+html[data-harmony-mobile="1"] {
+  --mobile-tap-min: 40px;
+  touch-action: manipulation;
+  -webkit-font-smoothing: antialiased;
+}
+
+html[data-harmony-mobile="1"] body {
+  overscroll-behavior-y: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+html[data-harmony-mobile="1"] input,
+html[data-harmony-mobile="1"] textarea {
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+/* 增强移动窄屏/阔折叠弹窗内边距与顺滑滚动 */
+html[data-harmony-mobile="1"] [role="dialog"] {
+  max-width: 100vw !important;
+  max-height: 100% !important;
+}
+
+/* 保持开关 Toggle 原生精致尺寸（24×40），仅用透明伪元素扩大触控热区 */
+html[data-harmony-mobile="1"] button[role="switch"] {
+  position: relative;
+}
+
+html[data-harmony-mobile="1"] button[role="switch"]::after {
+  content: '';
+  position: absolute;
+  inset: -8px -6px;
+}
+
+/* 窄屏设置行与表单控件排版优化：避免输入框挤压按钮、避免换行紧贴 */
+html[data-harmony-mobile="1"] .st-row {
+  gap: 8px 12px;
+  padding-top: 10px;
+  padding-bottom: 10px;
+}
+
+html[data-harmony-mobile="1"] .st-row input,
+html[data-harmony-mobile="1"] .st-row textarea {
+  max-width: 100%;
+  min-width: 0;
+}
+
+html[data-harmony-mobile="1"] .st-row button {
+  touch-action: manipulation;
+}
+
+/* 平滑动量滚动 */
+html[data-harmony-mobile="1"] * {
+  -webkit-overflow-scrolling: touch;
+}

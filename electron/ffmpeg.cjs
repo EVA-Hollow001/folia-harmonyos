@@ -115,6 +115,12 @@ const probeVersion = (ffmpegPath) => new Promise((resolve) => {
  * never re-probe or re-stat the filesystem.
  */
 const resolveFfmpeg = async ({ appGetAppPath, packagedDirName = MODS_RUNTIME_DIR }) => {
+    if (process.platform === 'openharmony' && global.__ohosFfmpegBridge?.isAvailable?.()) {
+        const st = global.__ohosFfmpegBridge.getStatus();
+        if (st && st.available) {
+            return { available: true, path: st.path, version: st.version, probed: true, candidates: [st.path] };
+        }
+    }
     const candidates = buildCandidates(appGetAppPath, packagedDirName);
     const directHit = firstResolvable(candidates);
 

@@ -9,6 +9,7 @@ import { closeSettings } from '../../../../stores/useSettingsModalStore';
 import { Button, CopyValue, FoldedGroup, Group, Row, Select, Toggle, Value, useSettingsKitTheme, type SettingsOptionDef } from '../kit';
 import { useSettingsPage } from './settingsPageContext';
 import AllSettingsTransferRows from './storage/AllSettingsTransferRows';
+import CloudSyncGroup from './storage/CloudSyncGroup';
 import ConfigTransferRows from './storage/ConfigTransferRows';
 import SongNotesTransferRows from './storage/SongNotesTransferRows';
 import { ALL_SETTINGS, BACKUP, CACHE_ROWS, CACHES, MEDIA, O } from './storage/options';
@@ -110,6 +111,8 @@ const StoragePage: React.FC = () => {
                     </Row>
                 ))}
             </Group>
+
+            <CloudSyncGroup />
 
             <FoldedGroup def={BACKUP}>
                 <ConfigTransferRows />

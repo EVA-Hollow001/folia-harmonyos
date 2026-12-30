@@ -50,7 +50,12 @@ export const resolvePosterWidth = (viewportWidth: number) => Math.round(Math.max
     Math.min(BRAVAIS_SEAM_POSTER_MAX_WIDTH, viewportWidth * BRAVAIS_SEAM_POSTER_VIEWPORT_RATIO),
 ));
 
-export type BravaisSeamContentVariant = BravaisSeamVariant | 'home-wide' | 'panel' | 'form' | 'search' | 'poster';
+/** 首页缝内非场景插件面板的开口宽度：保留左栏书背 + 右栏宽面板，并尽量在两侧露出 Bravais 海报墙。 */
+export const resolveModSeamWidth = (viewportWidth: number) => Math.round(
+    Math.max(420, Math.min(820, Math.min(viewportWidth - 64, viewportWidth * 0.62))),
+);
+
+export type BravaisSeamContentVariant = BravaisSeamVariant | 'home-wide' | 'home-mod' | 'panel' | 'form' | 'search' | 'poster';
 
 /** 这个视口下首页窄缝用不用宽版（书背 + 目录页）；enabled 是设置「首页宽信息条」，关掉时始终用窄缝。 */
 export const usesWideHomeSeam = (viewportWidth: number, enabled = true) => (
@@ -79,6 +84,8 @@ export type BravaisSeamTargetInput = {
     filterOpen?: boolean;
     /** B9：首页的全局搜索框开着。 */
     searchOpen?: boolean;
+    /** 首页缝内非场景插件面板开着。 */
+    modPanelOpen?: boolean;
     /** 这一层可以画海报（歌手页、专辑页，无限拼贴；过滤生效的有限拼贴不行）。由 stage 判定，这里不看 surface。 */
     poster?: boolean;
     /** 信息条此刻横着开（useLibraryWallLookStore 的 seamDirection 按视口解析后的结果）。 */
@@ -105,6 +112,9 @@ export const resolveSeamTarget = (input: BravaisSeamTargetInput): { width: numbe
     if (input.surface === 'home' && input.searchOpen && input.level !== 'hidden') {
         return { width: row ? BRAVAIS_SEAM_ROW_FULL_HEIGHT : BRAVAIS_SEAM_FULL_WIDTH, variant: 'search' };
     }
+    if (input.surface === 'home' && input.modPanelOpen && input.level !== 'hidden') {
+        return { width: resolveModSeamWidth(input.viewportWidth), variant: 'home-mod' };
+    }
     const level = resolveEffectiveSeamLevel(input);
     // 歌手海报只在用户选的完整等级上：过滤框的临时展开、面板、表单都回到普通的缝（它们排在前面或改写了等级）。
     if (input.poster && input.level === 'full' && !input.filterOpen) {
@@ -122,6 +132,7 @@ export const resolveVariantWidth = (variant: BravaisSeamContentVariant, viewport
     if (variant === 'search') return axis === 'y' ? BRAVAIS_SEAM_ROW_FULL_HEIGHT : BRAVAIS_SEAM_FULL_WIDTH;
     if (variant === 'form') return BRAVAIS_SEAM_FULL_WIDTH;
     if (variant === 'home-wide') return BRAVAIS_SEAM_HOME_WIDE_WIDTH;
+    if (variant === 'home-mod') return resolveModSeamWidth(viewportWidth);
     if (variant === 'panel') return resolvePanelWidth(viewportWidth);
     if (variant === 'poster') return resolvePosterWidth(viewportWidth);
     return seamVariantWidth(variant, axis ?? 'x');

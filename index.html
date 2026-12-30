@@ -53,14 +53,47 @@
         pointer-events: none;
       }
 
+      #app-splash .app-splash-bg {
+        position: absolute;
+        inset: 0;
+        background-size: cover;
+        background-position: center;
+        pointer-events: none;
+      }
+
+      #app-splash .app-splash-scrim {
+        position: absolute;
+        inset: 0;
+        background: radial-gradient(circle at center, rgba(9, 9, 11, 0.2), rgba(9, 9, 11, 0.72));
+        pointer-events: none;
+      }
+
       #app-splash .app-splash-inner {
+        position: relative;
+        z-index: 1;
         display: flex;
         flex-direction: column;
         align-items: center;
-        gap: 28px;
+        gap: 24px;
         opacity: 0;
         /* 延迟淡入：命中缓存的秒开不会闪一下遮罩内容。 */
         animation: app-splash-in 420ms ease 180ms forwards;
+      }
+
+      #app-splash .app-splash-title {
+        font-size: clamp(24px, 4vw, 36px);
+        font-weight: 700;
+        letter-spacing: 0.06em;
+        color: #fafafa;
+        text-shadow: 0 2px 18px rgba(0, 0, 0, 0.45);
+      }
+
+      #app-splash .app-splash-subtitle {
+        margin-top: -14px;
+        font-size: clamp(12px, 1.5vw, 15px);
+        letter-spacing: 0.14em;
+        color: rgba(244, 244, 245, 0.78);
+        text-shadow: 0 1px 10px rgba(0, 0, 0, 0.4);
       }
 
       /* 四块色块拼成的 F（版型同 public/icon.svg，配色同 build/icon-color.svg）。
@@ -328,13 +361,119 @@
           // 需要透明背景的入口不能盖遮罩：OBS 浏览器源会被直接推流捕获，
           // Electron 的透明播放背景 / 壁纸窗口（main.cjs 传 splash=0）会在桌面上闪一个黑块。
           var params = new URLSearchParams(window.location.search);
+          var splash = document.getElementById('app-splash');
           if (params.get('obs') === '1' || window.location.pathname === '/obs' || params.get('splash') === '0') {
-            var splash = document.getElementById('app-splash');
-            if (splash) {
-              splash.remove();
-            }
+            if (splash) splash.remove();
             return;
           }
+          if (!splash) return;
+
+          // 读取自定义开屏配置（folia_splash_custom_v1）
+          try {
+            var customRaw = window.localStorage && window.localStorage.getItem('folia_splash_custom_v1');
+            if (customRaw) {
+              var custom = JSON.parse(customRaw);
+              if (custom && custom.mode === 'skip') {
+                splash.remove();
+                window.__foliaSplashMeta = { rounds: 0, elapsedMs: 0, reason: 'skip' };
+                window.__foliaSplashRequestClose = function () {};
+                return;
+              }
+              if (custom && custom.mode === 'custom') {
+                if (typeof custom.bgImage === 'string' && custom.bgImage.trim()) {
+                  var bgEl = document.createElement('div');
+                  bgEl.className = 'app-splash-bg';
+                  bgEl.style.backgroundImage = 'url("' + custom.bgImage.replace(/"/g, '\\"') + '")';
+                  var op = typeof custom.bgOpacity === 'number' && isFinite(custom.bgOpacity) ? Math.max(0, Math.min(1, custom.bgOpacity)) : 0.45;
+                  bgEl.style.opacity = String(op);
+                  splash.insertBefore(bgEl, splash.firstChild);
+                  var scrimEl = document.createElement('div');
+                  scrimEl.className = 'app-splash-scrim';
+                  splash.insertBefore(scrimEl, bgEl.nextSibling);
+                }
+                var innerEl = splash.querySelector('.app-splash-inner');
+                var blocksEl = splash.querySelector('.app-splash-blocks');
+                if (custom.showLogoBlocks === false && blocksEl) {
+                  blocksEl.style.display = 'none';
+                }
+                if (innerEl && typeof custom.title === 'string' && custom.title.trim()) {
+                  var tEl = document.createElement('div');
+                  tEl.className = 'app-splash-title';
+                  tEl.textContent = custom.title.trim();
+                  innerEl.appendChild(tEl);
+                }
+                if (innerEl && typeof custom.subtitle === 'string' && custom.subtitle.trim()) {
+                  var sEl = document.createElement('div');
+                  sEl.className = 'app-splash-subtitle';
+                  sEl.textContent = custom.subtitle.trim();
+                  innerEl.appendChild(sEl);
+                }
+              }
+            }
+          } catch (e) {}
+
+          // 启动动画精准卡满一轮（app-splash-drift 单轮 2400ms）：
+          // 在整轮首尾相接的精确 iteration 帧 pause 所有子动画并立即淡出移除。
+          var blocks = splash.querySelector('.app-splash-blocks');
+          var spans = splash.querySelectorAll('.app-splash-blocks span');
+          var reduced = false;
+          try {
+            reduced = Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+          } catch (e) {}
+
+          var startMs = performance.now ? performance.now() : Date.now();
+          var rounds = 0;
+          var dismissRequested = false;
+          var closed = false;
+          var fallbackTimer = null;
+
+          function doClose(reason) {
+            if (closed) return;
+            closed = true;
+            if (fallbackTimer) { clearTimeout(fallbackTimer); fallbackTimer = null; }
+            if (blocks) {
+              try { blocks.removeEventListener('animationiteration', onIter); } catch (e) {}
+              blocks.style.animationPlayState = 'paused';
+            }
+            for (var i = 0; i < spans.length; i++) {
+              spans[i].style.animationPlayState = 'paused';
+            }
+            var elapsed = Math.round((performance.now ? performance.now() : Date.now()) - startMs);
+            window.__foliaSplashMeta = { rounds: rounds, elapsedMs: elapsed, reason: reason || 'iter' };
+            splash.classList.add('is-hiding');
+            window.setTimeout(function () {
+              try { splash.remove(); } catch (e) {}
+            }, 320);
+          }
+
+          function onIter(ev) {
+            if (!ev || ev.animationName !== 'app-splash-drift') return;
+            rounds += 1;
+            if (dismissRequested) {
+              doClose('iteration');
+            }
+          }
+
+          if (blocks) {
+            blocks.addEventListener('animationiteration', onIter);
+          }
+
+          window.__foliaSplashRequestClose = function () {
+            if (closed) return;
+            if (reduced) {
+              doClose('reduced-motion');
+              return;
+            }
+            dismissRequested = true;
+            // 若未满 1 轮则等第 1 轮精确结束帧；若已满 >=1 轮则等当前轮精确结束帧
+            if (!blocks) {
+              doClose('no-blocks');
+            }
+          };
+
+          fallbackTimer = window.setTimeout(function () {
+            doClose('fallback');
+          }, 7500);
         } catch (error) {
           // 探测失败时保留遮罩，React 挂载后仍会移除它。
         }

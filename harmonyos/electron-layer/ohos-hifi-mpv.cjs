@@ -1,0 +1,740 @@
+// 内嵌 libmpv 桥：让上游 Folia 的 mpv HiFi 状态机与 IPC 客户端原样运行在内嵌 libmpv 上。
+// 鸿蒙应用沙箱禁止 exec 外部二进制，因此通过 NAPI 桥直接驱动 libmpv.so，并用标准 Duplex 模拟 fd://3 IPC socket。
+'use strict';
+
+const Module = require('module');
+const { EventEmitter } = require('events');
+const { PassThrough, Duplex, Readable } = require('stream');
+const nodeHttp = require('http');
+const nodeHttps = require('https');
+
+const EMBED_PATH = 'folia://embedded-mpv';
+const EMBED_VERSION = '0.41.0';
+
+let bridge = null;
+let loadErr = null;
+let audioRoute = null;
+let audioRouteErr = null;
+let selectedOhosDevice = 'auto';
+let selectedOhosExclusive = false;
+let appliedOhosDevice = null;
+let appliedOhosExclusive = false;
+let lastOhosDeviceList = { devices: [], enhancedRoutingSupported: false };
+
+function loadAudioRoute() {
+  if (audioRoute || audioRouteErr) return audioRoute;
+  const candidates = ['/data/storage/el1/bundle/libs/arm64/libohos_audio_route.so'];
+  for (const p of candidates) {
+    try {
+      const m = { exports: {} };
+      process.dlopen(m, p);
+      audioRoute = m.exports;
+      console.info('[ohos-hifi] libohos_audio_route loaded OK from ' + p);
+      return audioRoute;
+    } catch (e) {
+      audioRouteErr = String((e && e.message) || e);
+      console.warn('[ohos-hifi] libohos_audio_route load fail: ' + audioRouteErr);
+    }
+  }
+  return null;
+}
+
+function formatOhosDeviceLabel(d) {
+  const rateLabel = d.maxSampleRate > 0 ? ` (${Math.round(d.maxSampleRate / 1000)}kHz)` : '';
+  const prefTag = d.preferred ? ' [当前默认]' : '';
+  const rawName = (d.name || '').trim();
+  if (d.isUsb) {
+    return rawName ? `USB 声卡 · ${rawName}${rateLabel}${prefTag}` : `USB 声卡${rateLabel}${prefTag}`;
+  }
+  if (d.type === 2) {
+    return `本机扬声器${rateLabel}${prefTag}`;
+  }
+  const typePrefix = (d.typeName || '音频输出').trim();
+  if (rawName && rawName !== d.displayName) {
+    return `${typePrefix} · ${rawName}${rateLabel}${prefTag}`;
+  }
+  return `${typePrefix}${rateLabel}${prefTag}`;
+}
+
+function queryOhosRawDevices() {
+  const ar = loadAudioRoute();
+  if (!ar || typeof ar.listOutputDevices !== 'function') return null;
+  try {
+    const raw = ar.listOutputDevices();
+    const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    if (!parsed || !parsed.ok || !Array.isArray(parsed.devices)) return null;
+    lastOhosDeviceList = {
+      devices: parsed.devices,
+      enhancedRoutingSupported: Boolean(parsed.enhancedRoutingSupported),
+    };
+    return lastOhosDeviceList;
+  } catch (e) {
+    console.warn('[ohos-hifi] queryOhosRawDevices err: ' + String((e && e.message) || e));
+    return null;
+  }
+}
+
+function getOhosOutputDevices() {
+  const info = queryOhosRawDevices();
+  if (!info) return null;
+  try {
+    const out = [{ name: 'auto', description: '跟随系统默认输出', driver: 'auto', direct: false }];
+    // USB / 数字直连设备排在前面
+    const sorted = info.devices.slice().sort((a, b) => {
+      if (Boolean(a.isUsb) !== Boolean(b.isUsb)) return a.isUsb ? -1 : 1;
+      if (Boolean(a.direct) !== Boolean(b.direct)) return a.direct ? -1 : 1;
+      if (Boolean(a.preferred) !== Boolean(b.preferred)) return a.preferred ? -1 : 1;
+      return 0;
+    });
+    for (const d of sorted) {
+      const stableKey = (typeof d.stableKey === 'string' && d.stableKey)
+        ? d.stableKey
+        : `ohaudio/type:${d.type}/default`;
+      out.push({
+        name: stableKey,
+        description: formatOhosDeviceLabel(d),
+        driver: 'ohaudio',
+        direct: Boolean(d.direct || d.isUsb),
+      });
+    }
+    return out;
+  } catch (e) {
+    console.warn('[ohos-hifi] getOhosOutputDevices err: ' + String((e && e.message) || e));
+    return null;
+  }
+}
+
+function normalizeAndResolveOhosDevice(deviceName) {
+  if (typeof deviceName !== 'string' || !deviceName || deviceName === 'auto') return 'auto';
+  const legacyMatch = /^ohaudio\/dev:(\d+)$/.exec(deviceName);
+  if (legacyMatch) {
+    const num = Number(legacyMatch[1]);
+    const info = queryOhosRawDevices() || lastOhosDeviceList;
+    const exact = info.devices.find((d) => Number(d.id) === num);
+    if (exact && exact.stableKey) return exact.stableKey;
+    const usb = info.devices.find((d) => Boolean(d.isUsb));
+    if (usb && usb.stableKey) return usb.stableKey;
+    return 'auto';
+  }
+  return deviceName;
+}
+
+function releaseOhosExclusiveSession() {
+  const ar = loadAudioRoute();
+  if (!ar || typeof ar.setExclusiveSession !== 'function') return;
+  if (!appliedOhosExclusive) return;
+  try {
+    const res = JSON.parse(ar.setExclusiveSession(false));
+    console.info('[ohos-hifi] release setExclusiveSession(false) -> ' + JSON.stringify(res));
+  } catch (e) {
+    console.warn('[ohos-hifi] release setExclusiveSession err: ' + String((e && e.message) || e));
+  }
+  appliedOhosExclusive = false;
+}
+
+function applyOhosDeviceAndExclusive(deviceName, exclusive, opts = {}) {
+  const ar = loadAudioRoute();
+  if (!ar) return;
+  const forceDevice = Boolean(opts && opts.forceDevice);
+  const forceExclusive = Boolean(opts && opts.forceExclusive);
+
+  if (typeof deviceName === 'string') {
+    const resolvedDev = normalizeAndResolveOhosDevice(deviceName);
+    selectedOhosDevice = resolvedDev;
+    if (forceDevice || resolvedDev !== appliedOhosDevice) {
+      try {
+        const res = JSON.parse(ar.selectOutputDevice(resolvedDev));
+        console.info('[ohos-hifi] selectOutputDevice(' + resolvedDev + ') -> ' + JSON.stringify(res));
+        if (res && res.ok) {
+          appliedOhosDevice = resolvedDev;
+        }
+      } catch (e) {
+        console.warn('[ohos-hifi] selectOutputDevice err: ' + String((e && e.message) || e));
+      }
+    }
+  }
+
+  if (typeof exclusive === 'boolean') {
+    selectedOhosExclusive = Boolean(exclusive);
+    if (forceExclusive || selectedOhosExclusive !== appliedOhosExclusive) {
+      try {
+        const res = JSON.parse(ar.setExclusiveSession(selectedOhosExclusive));
+        console.info('[ohos-hifi] setExclusiveSession(' + selectedOhosExclusive + ') -> ' + JSON.stringify(res));
+        appliedOhosExclusive = Boolean(res && res.ok && res.active);
+      } catch (e) {
+        console.warn('[ohos-hifi] setExclusiveSession err: ' + String((e && e.message) || e));
+      }
+    }
+  }
+}
+
+function loadBridge() {
+  if (bridge || loadErr) return bridge;
+  const candidates = [
+    '/data/storage/el1/bundle/libs/arm64/libmpv_napi.so',
+  ];
+  for (const p of candidates) {
+    try {
+      const m = { exports: {} };
+      process.dlopen(m, p);
+      bridge = m.exports;
+      console.info('[ohos-hifi] libmpv_napi loaded OK from ' + p);
+      return bridge;
+    } catch (e) {
+      console.warn('[ohos-hifi] libmpv_napi load fail: ' + String((e && e.message) || e));
+    }
+  }
+  loadErr = 'libmpv_napi unavailable';
+  return null;
+}
+
+function runtimeStatus() {
+  return {
+    available: true,
+    path: EMBED_PATH,
+    version: EMBED_VERSION,
+    source: 'bundled',
+    errorCode: null,
+    manualPathRejected: false,
+    platform: process.platform,
+    arch: process.arch || 'arm64',
+    download: { supported: false, version: null, installedVersion: null, updateAvailable: false, installing: false },
+    dopCapable: false,
+  };
+}
+
+function toArgStr(v) {
+  if (typeof v === 'boolean') return v ? 'yes' : 'no';
+  if (v === null || v === undefined) return '';
+  if (typeof v === 'number' && !Number.isInteger(v)) return String(Number(v.toFixed(4)));
+  return String(v);
+}
+
+// 直接用 Node http/https 拉流（绕开 Chromium net.fetch 在并发 Range seek 时连带 ERR_ABORTED 的问题），
+// 每条 Range 独立 socket，AbortSignal 只取消当前连接；首字节前失败且非客户端取消时自动重试。
+const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+const isCallerAbort = (e, signal) => !!((signal && signal.aborted) || (e && (e.name === 'AbortError' || e.code === 'ABORT_ERR')));
+const isTlsError = (e) => !!(e && e.code && /CERT|SSL|TLS/i.test(String(e.code)));
+
+function toPlainHeaders(raw) {
+  const out = {};
+  for (const k of Object.keys(raw || {})) {
+    const v = raw[k];
+    if (v === undefined || v === null) continue;
+    out[k] = Array.isArray(v) ? v.join(', ') : String(v);
+  }
+  return out;
+}
+
+function nodeHttpFetchOnce(url, init) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const u = new URL(url);
+    const mod = u.protocol === 'https:' ? nodeHttps : nodeHttp;
+    let resRef = null;
+    const signal = init && init.signal;
+
+    const onAbort = () => {
+      const err = new Error('The operation was aborted');
+      err.name = 'AbortError';
+      err.code = 'ABORT_ERR';
+      if (!settled) { settled = true; reject(err); }
+      try { if (resRef) resRef.destroy(err); } catch (e) {}
+      try { req.destroy(err); } catch (e) {}
+    };
+    const cleanupSignal = () => {
+      try { if (signal) signal.removeEventListener('abort', onAbort); } catch (e) {}
+    };
+
+    const req = mod.request(u, {
+      method: (init && init.method) || 'GET',
+      headers: (init && init.headers) || {},
+      agent: false,
+      rejectUnauthorized: true,
+    }, (res) => {
+      resRef = res;
+      settled = true;
+      if (res.socket) res.socket.setTimeout(0);
+      const status = res.statusCode || 502;
+      if (status === 502 || status === 503 || status === 504) {
+        cleanupSignal();
+        res.resume();
+        const err = new Error('upstream transient HTTP ' + status);
+        err.retryableStatus = status;
+        reject(err);
+        return;
+      }
+      res.on('close', cleanupSignal);
+      let body = Readable.toWeb(res);
+      if (status === 204 || status === 205 || status === 304) {
+        res.resume();
+        body = null;
+      }
+      try {
+        resolve(new Response(body, {
+          status,
+          statusText: res.statusMessage || '',
+          headers: toPlainHeaders(res.headers),
+        }));
+      } catch (e) {
+        res.destroy();
+        reject(e);
+      }
+    });
+
+    if (signal) {
+      if (signal.aborted) { onAbort(); return; }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    req.on('error', (err) => {
+      cleanupSignal();
+      if (!settled) { settled = true; reject(err); }
+    });
+    req.setTimeout(8000, () => {
+      if (!settled) {
+        const err = new Error('upstream headers timeout (8s)');
+        err.code = 'ETIMEDOUT';
+        req.destroy(err);
+      }
+    });
+    req.end();
+  });
+}
+
+async function netFetchWithRetry(url, init) {
+  const { net } = require('electron');
+  let lastErr = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (init && init.signal && init.signal.aborted) throw new Error('aborted');
+    try {
+      return await net.fetch(url, {
+        method: (init && init.method) || 'GET',
+        headers: (init && init.headers) || {},
+        redirect: (init && init.redirect) || 'follow',
+        signal: init && init.signal,
+      });
+    } catch (e) {
+      lastErr = e;
+      if (isCallerAbort(e, init && init.signal)) throw e;
+      console.warn('[ohos-hifi-bridge] fallback net.fetch retry ' + (attempt + 1) + ': ' + String((e && e.message) || e));
+      await sleepMs(250 * (attempt + 1));
+    }
+  }
+  throw lastErr || new Error('net.fetch failed');
+}
+
+async function robustFetchFn(url, init) {
+  const signal = init && init.signal;
+  const range = (init && init.headers && (init.headers.Range || init.headers.range)) || null;
+  const maxAttempts = 4;
+  let lastErr = null;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    if (signal && signal.aborted) throw new Error('aborted');
+    try {
+      const t0 = Date.now();
+      const r = await nodeHttpFetchOnce(url, init);
+      console.info('[ohos-hifi-bridge] fetch ok status=' + r.status + ' range=' + JSON.stringify(range) + ' try=' + (attempt + 1) + ' ms=' + (Date.now() - t0));
+      return r;
+    } catch (e) {
+      lastErr = e;
+      if (isCallerAbort(e, signal)) throw e;
+      console.warn('[ohos-hifi-bridge] fetch try ' + (attempt + 1) + ' failed: ' + String((e && e.message) || e) + ' code=' + (e && e.code || '') + ' range=' + JSON.stringify(range));
+      if (isTlsError(e)) {
+        return await netFetchWithRetry(url, init);
+      }
+      if (attempt < maxAttempts - 1) await sleepMs(200 * Math.pow(2, attempt));
+    }
+  }
+  throw lastErr || new Error('fetch failed');
+}
+
+class MpvDuplexSocket extends Duplex {
+  constructor(onLine) {
+    super();
+    this._buf = '';
+    this._onLine = onLine;
+    this._closedOut = false;
+  }
+
+  _read() {}
+
+  _write(chunk, _enc, cb) {
+    try {
+      this._buf += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+      let idx;
+      while ((idx = this._buf.indexOf('\n')) >= 0) {
+        const line = this._buf.slice(0, idx).trim();
+        this._buf = this._buf.slice(idx + 1);
+        if (line && this._onLine) this._onLine(line);
+      }
+    } catch (e) {
+      return cb(e);
+    }
+    cb();
+  }
+
+  _final(cb) {
+    cb();
+    if (this._onEof) {
+      try { this._onEof(); } catch (e) {}
+    }
+  }
+
+  pushFromMpv(jsonStr) {
+    if (this._closedOut || this.destroyed) return;
+    try { this.push(Buffer.from(jsonStr + '\n', 'utf8')); } catch (e) {}
+  }
+
+  endFromMpv() {
+    if (this._closedOut || this.destroyed) return;
+    this._closedOut = true;
+    try { this.push(null); } catch (e) {}
+  }
+}
+
+function ohosSpawnMpv(cmd, args, opts) {
+  const bridgeApi = loadBridge();
+  const stdout = new PassThrough();
+  const stderr = new PassThrough();
+  const child = new EventEmitter();
+  child.stdout = stdout;
+  child.stderr = stderr;
+  child.killed = false;
+  child.exitCode = null;
+  child.signalCode = null;
+
+  const log = (...a) => console.info('[ohos-hifi-mpv]', ...a);
+
+  let handle = null;
+  let destroyed = false;
+  let exited = false;
+
+  const cleanupMpv = () => {
+    if (destroyed) return;
+    destroyed = true;
+    if (handle && bridgeApi) {
+      try { bridgeApi.destroy(handle); } catch (e) { log('destroy err: ' + String(e)); }
+    }
+    handle = null;
+  };
+
+  const emitExit = (code, signal) => {
+    if (exited) return;
+    exited = true;
+    child.exitCode = code;
+    child.signalCode = signal;
+    try { socket.endFromMpv(); } catch (e) {}
+    try { if (!socket.destroyed) socket.destroy(); } catch (e) {}
+    setImmediate(() => {
+      try { child.emit('exit', code, signal || null); } catch (e) {}
+      try { child.emit('close', code, signal || null); } catch (e) {}
+    });
+  };
+
+  const doStop = (code, signal) => {
+    cleanupMpv();
+    emitExit(code, signal);
+  };
+
+  const socket = new MpvDuplexSocket((line) => {
+    if (destroyed || !handle || !bridgeApi) return;
+    let msg = null;
+    try { msg = JSON.parse(line); } catch (e) { return; }
+    if (!msg || !Array.isArray(msg.command) || msg.command.length === 0) return;
+    const cmdArr = msg.command;
+    if (cmdArr[0] === 'loadfile' || cmdArr[0] === 'stop') {
+      log('IPC cmd: ' + JSON.stringify(cmdArr).slice(0, 220));
+    }
+    const reqId = typeof msg.request_id === 'number' ? msg.request_id : 0;
+    const c0 = String(cmdArr[0] || '');
+
+    const reply = (err, data) => {
+      const obj = { request_id: reqId, error: err || 'success' };
+      if (data !== undefined) obj.data = data;
+      socket.pushFromMpv(JSON.stringify(obj));
+    };
+
+    try {
+      if (c0 === 'observe_property' && cmdArr.length >= 3) {
+        const rc = bridgeApi.observe(handle, Number(cmdArr[1]), String(cmdArr[2]));
+        if (rc < 0) reply('error running command'); else reply('success');
+      } else if (c0 === 'unobserve_property' && cmdArr.length >= 2) {
+        const rc = bridgeApi.unobserve(handle, Number(cmdArr[1]));
+        if (rc < 0) reply('error running command'); else reply('success');
+      } else if (c0 === 'get_property' && cmdArr.length >= 2) {
+        const rc = bridgeApi.getPropAsync(handle, reqId, String(cmdArr[1]));
+        if (rc < 0) reply('property unavailable');
+      } else if (c0 === 'set_property' && cmdArr.length >= 3) {
+        const rc = bridgeApi.setPropAsync(handle, reqId, String(cmdArr[1]), toArgStr(cmdArr[2]));
+        reply(rc < 0 ? 'error running command' : 'success');
+      } else if (c0 === 'request_log_messages') {
+        if (typeof bridgeApi.requestLog === 'function') bridgeApi.requestLog(handle, String(cmdArr[1] || 'warn'));
+        reply('success');
+      } else if (c0 === 'quit') {
+        reply('success');
+        setImmediate(() => doStop(0, null));
+      } else {
+        const strArgs = cmdArr.map(toArgStr);
+        const rc = bridgeApi.cmd(handle, strArgs, reqId);
+        if (rc < 0) reply('error running command');
+      }
+    } catch (e) {
+      log('cmd dispatch err (' + c0 + '): ' + String(e));
+      reply('error running command');
+    }
+  });
+
+  socket._onEof = () => {
+    // Upstream closed its end of IPC (client.close()): terminate libmpv like a real mpv process seeing EOF.
+    if (!exited) setImmediate(() => doStop(0, null));
+  };
+
+  child.stdio = [null, stdout, stderr, socket];
+  child.pid = process.pid;
+
+  child.kill = (sig) => {
+    child.killed = true;
+    const s = typeof sig === 'string' ? sig : 'SIGTERM';
+    doStop(s === 'SIGKILL' ? null : 0, s);
+    return true;
+  };
+
+  child.ref = () => child;
+  child.unref = () => child;
+
+  if (!bridgeApi) {
+    setImmediate(() => {
+      stderr.write('libmpv bridge missing\n');
+      child.emit('error', new Error(loadErr || 'bridge missing'));
+      doStop(1, null);
+    });
+    return child;
+  }
+
+  try {
+    handle = bridgeApi.create();
+    if (!handle) throw new Error('mpv_create returned null');
+
+    const skipKeys = new Set(['input-ipc-client', 'input-ipc-server', 'config', 'no-config']);
+    for (const a of (args || [])) {
+      if (typeof a !== 'string' || !a.startsWith('--')) continue;
+      let key, val;
+      const eq = a.indexOf('=');
+      if (eq >= 0) { key = a.slice(2, eq); val = a.slice(eq + 1); }
+      else {
+        key = a.slice(2); val = 'yes';
+        if (key.startsWith('no-')) { key = key.slice(3); val = 'no'; }
+      }
+      if (skipKeys.has(key) || key === 'ao') continue;
+      const rc = bridgeApi.setOption(handle, key, val);
+      if (rc < 0) log('setOption(' + key + ') rc=' + rc);
+    }
+
+    // HarmonyOS only has our native OH_AudioRenderer AO (no ALSA/PulseAudio).
+    // When USB DAC direct ISO mode is enabled, try pcm FIFO -> UAC ISO first, then seamlessly fall back to ohaudio.
+    const usbDac = global.__ohosUsbDac;
+    let useDirectUsb = false;
+    if (!process.env.FOLIA_MPV_AO && usbDac && typeof usbDac.isDirectEnabled === 'function' && usbDac.isDirectEnabled()) {
+      try {
+        const directRes = usbDac.startDirectStream(48000, 2, 32);
+        if (directRes && directRes.ok) {
+          useDirectUsb = true;
+          bridgeApi.setOption(handle, 'ao', 'pcm');
+          bridgeApi.setOption(handle, 'ao-pcm-waveheader', 'no');
+          bridgeApi.setOption(handle, 'ao-pcm-file', usbDac.FIFO_PATH);
+          bridgeApi.setOption(handle, 'audio-samplerate', '48000');
+          bridgeApi.setOption(handle, 'audio-format', 's32');
+          bridgeApi.setOption(handle, 'audio-channels', 'stereo');
+          log('[ohos-hifi-mpv] USB DAC direct ISO PCM enabled -> ' + usbDac.FIFO_PATH);
+        } else {
+          log('[ohos-hifi-mpv] USB DAC direct ISO unavailable, falling back to ohaudio: ' + JSON.stringify(directRes));
+        }
+      } catch (e) {
+        log('[ohos-hifi-mpv] USB DAC direct ISO err, falling back to ohaudio: ' + String((e && e.message) || e));
+      }
+    }
+    if (!useDirectUsb) {
+      const targetAo = process.env.FOLIA_MPV_AO || 'ohaudio';
+      const aoRc = bridgeApi.setOption(handle, 'ao', targetAo);
+      log('setOption ao=' + targetAo + ' rc=' + aoRc);
+    }
+    bridgeApi.setOption(handle, 'audio-client-name', 'Folia HiFi');
+    bridgeApi.setOption(handle, 'idle', 'yes');
+    bridgeApi.setOption(handle, 'video', 'no');
+    bridgeApi.setOption(handle, 'vid', 'no');
+    bridgeApi.setOption(handle, 'audio-display', 'no');
+
+    if (typeof bridgeApi.requestLog === 'function') {
+      bridgeApi.requestLog(handle, 'warn');
+    }
+    const rcInit = bridgeApi.init(handle, (jsonStr) => {
+      if (exited || destroyed) return;
+      const s = String(jsonStr || '').trim();
+      if (!s) return;
+      if (s.includes('"event":"log-message"')) {
+        try {
+          const ev = JSON.parse(s);
+          const lv = String(ev.level || '');
+          if (lv === 'fatal' || lv === 'error' || lv === 'warn') {
+            const line = `[mpv:${ev.prefix}] ${String(ev.text || '').trim()}`;
+            log(line.slice(0, 300));
+            if (lv === 'fatal' || lv === 'error' || lv === 'warn') stderr.write(line + '\n');
+          }
+        } catch (e) {}
+        return;
+      }
+      socket.pushFromMpv(s);
+      try {
+        if (s.includes('"event":"end-file"')) {
+          log('end-file: ' + s.slice(0, 200));
+          if (s.includes('"error"')) stderr.write(s + '\n');
+        }
+      } catch (e) {}
+    });
+    log('mpv_initialize rc=' + rcInit + ' argc=' + (args ? args.length : 0));
+    if (rcInit < 0) {
+      setImmediate(() => {
+        stderr.write('mpv_initialize failed rc=' + rcInit + '\n');
+        child.emit('error', new Error('mpv_initialize failed rc=' + rcInit));
+        doStop(1, null);
+      });
+      return child;
+    }
+  } catch (e) {
+    log('init exception: ' + String((e && e.stack) || e));
+    setImmediate(() => {
+      stderr.write(String(e) + '\n');
+      child.emit('error', e instanceof Error ? e : new Error(String(e)));
+      doStop(1, null);
+    });
+  }
+
+  return child;
+}
+
+let installed = false;
+function install() {
+  if (installed) return;
+  installed = true;
+  loadBridge();
+  loadAudioRoute();
+
+  const origLoad = Module._load;
+  Module._load = function(request, parent, isMain) {
+    const res = origLoad.apply(this, arguments);
+    if (typeof request !== 'string') return res;
+    if (res && typeof res.createMpvSession === 'function' && request.includes('mpvSession.cjs') && !res.__ohosMpvWrapped) {
+      const origCreate = res.createMpvSession;
+      const wrapped = Object.assign({}, res, {
+        createMpvSession: (opts) => {
+          const origOnState = opts && typeof opts.onState === 'function' ? opts.onState : null;
+          const nextOpts = Object.assign({}, opts || {}, {
+            spawnFn: ohosSpawnMpv,
+            onState: origOnState
+              ? (st) => origOnState(Object.assign({}, st, {
+                audioDevice: selectedOhosDevice || st.audioDevice,
+                exclusive: selectedOhosExclusive,
+              }))
+              : undefined,
+          });
+          console.info('[ohos-hifi] createMpvSession wrapped with embedded libmpv + OH_Audio routing');
+          const session = origCreate(nextOpts);
+          const origListDevices = typeof session.listDevices === 'function' ? session.listDevices.bind(session) : null;
+          const origConfigure = typeof session.configure === 'function' ? session.configure.bind(session) : null;
+          const origLoad = typeof session.load === 'function' ? session.load.bind(session) : null;
+          const origPlay = typeof session.play === 'function' ? session.play.bind(session) : null;
+          const origStop = typeof session.stop === 'function' ? session.stop.bind(session) : null;
+          const origDispose = typeof session.dispose === 'function' ? session.dispose.bind(session) : null;
+          const origKillSync = typeof session.killSync === 'function' ? session.killSync.bind(session) : null;
+          const origGetSnapshot = typeof session.getSnapshot === 'function' ? session.getSnapshot.bind(session) : null;
+          return Object.assign({}, session, {
+            listDevices: async () => {
+              const ohosDevs = getOhosOutputDevices();
+              if (ohosDevs && ohosDevs.length > 0) return ohosDevs;
+              return origListDevices ? await origListDevices() : [];
+            },
+            configure: async (cfg) => {
+              const safeCfg = Object.assign({}, cfg || {});
+              applyOhosDeviceAndExclusive(safeCfg.audioDevice || 'auto', safeCfg.exclusive, { forceDevice: true });
+              if (selectedOhosExclusive && global.__ohosUsbDac && typeof global.__ohosUsbDac.isDirectEnabled === 'function' && global.__ohosUsbDac.isDirectEnabled()) {
+                try { global.__ohosUsbDac.ensureOpen(); } catch (_) {}
+              }
+              safeCfg.audioDevice = 'auto';
+              return origConfigure ? await origConfigure(safeCfg) : undefined;
+            },
+            load: (req, loadOpts) => {
+              applyOhosDeviceAndExclusive(selectedOhosDevice, selectedOhosExclusive, {
+                forceDevice: selectedOhosDevice !== 'auto',
+                forceExclusive: selectedOhosExclusive,
+              });
+              if (selectedOhosExclusive && global.__ohosUsbDac && typeof global.__ohosUsbDac.isDirectEnabled === 'function' && global.__ohosUsbDac.isDirectEnabled()) {
+                try { global.__ohosUsbDac.ensureOpen(); } catch (_) {}
+              }
+              return origLoad ? origLoad(req, loadOpts) : Promise.resolve({ ok: false, errorCode: 'LOAD_FAILED' });
+            },
+            play: async () => {
+              if (selectedOhosExclusive) {
+                applyOhosDeviceAndExclusive(undefined, true, { forceExclusive: true });
+              }
+              return origPlay ? await origPlay() : undefined;
+            },
+            stop: async () => {
+              releaseOhosExclusiveSession();
+              try { if (global.__ohosUsbDac) global.__ohosUsbDac.stopDirectStream(); } catch (_) {}
+              return origStop ? await origStop() : undefined;
+            },
+            dispose: async () => {
+              releaseOhosExclusiveSession();
+              try { if (global.__ohosUsbDac) global.__ohosUsbDac.stopDirectStream(); } catch (_) {}
+              return origDispose ? await origDispose() : undefined;
+            },
+            killSync: () => {
+              releaseOhosExclusiveSession();
+              try { if (global.__ohosUsbDac) global.__ohosUsbDac.stopDirectStream(); } catch (_) {}
+              return origKillSync ? origKillSync() : undefined;
+            },
+            getSnapshot: () => {
+              const snap = origGetSnapshot ? origGetSnapshot() : null;
+              if (!snap) return snap;
+              return Object.assign({}, snap, {
+                audioDevice: selectedOhosDevice || snap.audioDevice,
+                exclusive: selectedOhosExclusive,
+              });
+            },
+          });
+        },
+      });
+      Object.defineProperty(wrapped, '__ohosMpvWrapped', { value: true });
+      return wrapped;
+    }
+    if (res && typeof res.createSourceBridge === 'function' && request.includes('sourceBridge.cjs') && !res.__ohosBridgeWrapped) {
+      const origCreateBridge = res.createSourceBridge;
+      const wrappedBridge = Object.assign({}, res, {
+        createSourceBridge: (opts) => {
+          const nextOpts = Object.assign({}, opts || {});
+          nextOpts.fetchFn = robustFetchFn;
+          return origCreateBridge(nextOpts);
+        },
+      });
+      Object.defineProperty(wrappedBridge, '__ohosBridgeWrapped', { value: true });
+      return wrappedBridge;
+    }
+    if (res && typeof res.createMpvRuntime === 'function' && request.includes('mpvRuntime.cjs') && !res.__ohosRtWrapped) {
+      const origCreateRt = res.createMpvRuntime;
+      const wrappedRt = Object.assign({}, res, {
+        createMpvRuntime: (opts) => {
+          const inst = origCreateRt(opts);
+          return Object.assign({}, inst, {
+            detect: async () => runtimeStatus(),
+            getCachedStatus: () => runtimeStatus(),
+          });
+        },
+      });
+      Object.defineProperty(wrappedRt, '__ohosRtWrapped', { value: true });
+      return wrappedRt;
+    }
+    return res;
+  };
+}
+
+module.exports = { install, runtimeStatus, ohosSpawnMpv, robustFetchFn, loadAudioRoute, getOhosOutputDevices, applyOhosDeviceAndExclusive };

@@ -1,10 +1,11 @@
-import React, { useMemo, useState, useEffect, useRef } from 'react';
+import React, { useCallback, useMemo, useState, useEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { motion, useMotionValueEvent, useDragControls, useMotionValue } from 'framer-motion';
 import { RotateCcw } from 'lucide-react';
 import { Tooltip } from '../../modal/settings/kit/Tooltip';
 import { SettingsKitThemeContext } from '../../modal/settings/kit/kitTheme';
 import { useElementWidth } from '../../../hooks/useElementWidth';
+import { usePlayerOverlayObstacle } from '../../../hooks/usePlayerOverlayLayout';
 import { DEFAULT_MONET_TUNING } from '../../../types';
 import { colorWithAlpha } from '../../../utils/colorMix';
 import { type VisualizerSharedProps } from '../definition';
@@ -105,6 +106,61 @@ const VisualizerMonet: React.FC<VisualizerMonetProps> = (props) => {
     // 歌曲描述和拖动按钮：自动隐藏（鼠标移上去才出现）、常显、隐藏。
     const descriptionVisibility = resolveMonetChromeVisibility(monetTuning.descriptionVisibility, monetTuning.showDescription);
     const hangerVisibility = resolveMonetChromeVisibility(monetTuning.portraitHangerVisibility, monetTuning.showPortraitDragHanger);
+    const descActive = showText && descriptionVisibility !== 'hidden' && !isPreviewMode;
+    const { ref: descObstacleRef, invalidate: invalidateDescObstacle } = usePlayerOverlayObstacle('monet-description', 'notification', descActive);
+    const descWrapRef = useRef<HTMLDivElement | null>(null);
+    const [descAvoidLiftPx, setDescAvoidLiftPx] = useState(0);
+    const descAvoidLiftRef = useRef(0);
+    descAvoidLiftRef.current = descAvoidLiftPx;
+    const setDescRef = useCallback((el: HTMLDivElement | null) => {
+        descWrapRef.current = el;
+        descObstacleRef(el);
+    }, [descObstacleRef]);
+
+    useEffect(() => {
+        if (!descActive) {
+            if (descAvoidLiftRef.current !== 0) setDescAvoidLiftPx(0);
+            return;
+        }
+        const checkAvoid = () => {
+            const selfEl = descWrapRef.current;
+            if (!selfEl || !selfEl.isConnected) return;
+            const selfRect = selfEl.getBoundingClientRect();
+            if (selfRect.width < 10 || selfRect.height < 10) return;
+            const curLift = descAvoidLiftRef.current;
+            const baseBottom = selfRect.bottom + curLift;
+            const blockers = document.querySelectorAll('.sv-shell, .sv-widget, [data-folium-layer], [data-testid="page-ponder-touch-button"]');
+            let neededLift = 0;
+            blockers.forEach((node) => {
+                if (!(node instanceof HTMLElement) || node === selfEl || selfEl.contains(node)) return;
+                const cs = window.getComputedStyle(node);
+                if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') < 0.05) return;
+                const br = node.getBoundingClientRect();
+                if (br.width < 24 || br.height < 16) return;
+                // Only avoid compact floating widgets near the bottom half
+                if (br.height > window.innerHeight * 0.55 || br.width > window.innerWidth * 0.85) return;
+                const horizOverlap = selfRect.left < br.right + 10 && selfRect.right > br.left - 10;
+                if (!horizOverlap) return;
+                const gap = br.top - baseBottom;
+                if (gap < 14 && selfRect.top + curLift < br.bottom + 8) {
+                    const lift = Math.ceil(baseBottom - br.top + 14);
+                    if (lift > neededLift) neededLift = lift;
+                }
+            });
+            const clamped = Math.max(0, Math.min(220, neededLift));
+            if (Math.abs(clamped - curLift) >= 2) {
+                setDescAvoidLiftPx(clamped);
+                invalidateDescObstacle();
+            }
+        };
+        checkAvoid();
+        const timer = window.setInterval(checkAvoid, 700);
+        window.addEventListener('resize', checkAvoid);
+        return () => {
+            window.clearInterval(timer);
+            window.removeEventListener('resize', checkAvoid);
+        };
+    }, [descActive, invalidateDescObstacle]);
 
     // Edit/moving mode states for the side cover component position
     const [isEditingPosition, setIsEditingPosition] = useState(false);
@@ -359,13 +415,17 @@ const VisualizerMonet: React.FC<VisualizerMonetProps> = (props) => {
                             {descriptionVisibility !== 'hidden' && (
                                 <motion.div
                                     key={`desc-${introKey}`}
+                                    ref={setDescRef}
+                                    data-folia-ai-statement="1"
+                                    onUpdate={invalidateDescObstacle}
                                     initial={{ opacity: 0, scale: 0.9, y: 10 }}
                                     animate={{ opacity: 1, scale: 1, y: 0 }}
                                     transition={{ duration: 1.0, ease: [0.25, 1, 0.5, 1], delay: 0.95 }}
-                                    className="group/monet-description relative mt-auto w-fit pt-4 before:absolute before:-inset-x-6 before:top-0 before:-bottom-6 before:content-['']"
+                                    className="group/monet-description relative mt-auto w-fit max-w-full pt-4 before:absolute before:-inset-x-6 before:top-0 before:-bottom-6 before:content-['']"
+                                    style={!isPreviewMode ? { marginBottom: `${84 + descAvoidLiftPx}px`, transition: 'margin-bottom 220ms ease' } : undefined}
                                 >
                                         <div
-                                            className={`inline-flex items-center gap-3 rounded-full border px-4 py-2 backdrop-blur-md transition-opacity duration-200 motion-reduce:transition-none ${descriptionVisibility === 'always'
+                                            className={`pointer-events-auto inline-flex max-w-full items-center gap-3 rounded-full border px-4 py-2 backdrop-blur-md transition-opacity duration-200 motion-reduce:transition-none ${descriptionVisibility === 'always'
                                                 ? 'opacity-100'
                                                 : 'opacity-0 group-hover/monet-description:opacity-100 [@media(hover:none)]:opacity-100'}`}
                                             style={{
@@ -374,8 +434,8 @@ const VisualizerMonet: React.FC<VisualizerMonetProps> = (props) => {
                                                 color: colorWithAlpha(theme.primaryColor, 0.9),
                                             }}
                                         >
-                                            <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: theme.accentColor }} />
-                                            <span className="text-xs uppercase" style={{ letterSpacing: 0 }}>{capsuleLabel}</span>
+                                            <span className="h-2.5 w-2.5 shrink-0 rounded-full" style={{ backgroundColor: theme.accentColor }} />
+                                            <span className="break-words text-xs uppercase leading-snug" style={{ letterSpacing: 0 }}>{capsuleLabel}</span>
                                         </div>
                                 </motion.div>
                             )}

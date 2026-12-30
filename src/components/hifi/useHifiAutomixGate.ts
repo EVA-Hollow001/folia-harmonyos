@@ -55,6 +55,8 @@ export function useHifiAutomixGate(): boolean {
     // hifiRouteFor 自己读这些 store；订阅它们只是为了在设置、运行时或熔断变了时重新判一次。
     const enabled = useHifiSettingsStore(state => state.enabled);
     const navidrome = useHifiSettingsStore(state => state.navidrome);
+    const bypassEqualizer = useHifiSettingsStore(state => state.bypassEqualizer);
+    const eqEnabled = useAudioSettingsStore(state => state.audioEqualizerSettings.enabled);
     const supported = useHifiEngineStore(state => state.supported);
     const runtimeAvailable = useHifiEngineStore(state => state.runtime?.available === true);
     const circuitOpen = useHifiEngineStore(state => state.circuitOpen);
@@ -63,7 +65,7 @@ export function useHifiAutomixGate(): boolean {
         // 这几项挡住时 hifiRouteFor 一律答 web，不必逐首去问。
         if (playbackRoute !== 'hifi' && (!supported || !enabled || !runtimeAvailable || circuitOpen)) return false;
         return hifiBlocksAutomix({ playbackRoute, playQueue, currentSong, loopMode, isFmMode });
-        // navidrome 不在函数体里，是 hifiRouteFor 读的。
+        // navidrome、bypassEqualizer、eqEnabled 不在函数体里，是 hifiRouteFor 读的。
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [circuitOpen, currentSong, enabled, isFmMode, loopMode, navidrome, playQueue, playbackRoute, runtimeAvailable, supported]);
+    }, [bypassEqualizer, circuitOpen, currentSong, enabled, eqEnabled, isFmMode, loopMode, navidrome, playQueue, playbackRoute, runtimeAvailable, supported]);
 }

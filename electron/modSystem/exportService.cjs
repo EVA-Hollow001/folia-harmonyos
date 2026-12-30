@@ -92,7 +92,7 @@ const createExportService = ({ app, BrowserWindow, resolveFfmpeg, getModClients 
         if (endSec <= startSec) {
             errors.push('export-invalid-duration');
         }
-        if (!['win32', 'linux', 'darwin'].includes(process.platform)) {
+        if (!['win32', 'linux', 'darwin', 'openharmony'].includes(process.platform)) {
             errors.push('export-unsupported-platform');
         }
         // Only Windows preserves the alpha channel on capturePage. Other
@@ -260,6 +260,48 @@ const createExportService = ({ app, BrowserWindow, resolveFfmpeg, getModClients 
             activeSession = null;
             return result;
         };
+
+        if (ffmpeg.path === 'folia://embedded-ffmpeg' && global.__ohosFfmpegBridge) {
+            const ohosSession = global.__ohosFfmpegBridge.createSession({
+                outputPath,
+                width: renderSpec.width,
+                height: renderSpec.height,
+                fps: renderSpec.fps,
+                codec: renderSpec.codec,
+            });
+            try {
+                // 使用主窗口安全捕获当前画布帧，避免在鸿蒙创建会阻塞主进程的离屏 BrowserWindow
+                const hostWin = BrowserWindow.getAllWindows().find((w) => w && !w.isDestroyed() && !w.webContents.getURL().includes('remote=1'));
+                if (!hostWin) {
+                    throw new Error('export-window-missing');
+                }
+                for (let frame = 0; frame < totalFrames; frame += 1) {
+                    if (cancelled) {
+                        ohosSession.abort();
+                        return finish({ ok: false, cancelled: true, error: 'export-cancelled' });
+                    }
+                    let image = await hostWin.webContents.capturePage();
+                    if (!image || image.isEmpty()) throw new Error('export-capture-empty');
+                    image = image.resize({ width: renderSpec.width, height: renderSpec.height });
+                    const bitmap = Buffer.from(image.getBitmap());
+                    ohosSession.writeFrame(bitmap);
+                    onProgress({ phase: 'rendering', frame: frame + 1, totalFrames, percent: Math.round(((frame + 1) / totalFrames) * 100) });
+                }
+                ohosSession.close();
+                keepOutput = true;
+                const stat = fs.statSync(outputPath);
+                onProgress({ phase: 'done', frame: totalFrames, totalFrames, percent: 100 });
+                return finish({
+                    ok: true, outputPath, frameCount: totalFrames, sizeBytes: stat.size,
+                    durationSec: renderSpec.endSec - renderSpec.startSec,
+                    backgroundMode: renderSpec.backgroundMode, transparent: renderSpec.transparent,
+                    warnings: ['export-alpha-not-guaranteed'],
+                });
+            } catch (err) {
+                try { ohosSession.abort(); } catch {}
+                return finish({ ok: false, error: err instanceof Error ? err.message : String(err) });
+            }
+        }
 
         try {
             ffmpegProcess = spawn(ffmpeg.path, ffmpegArgs, {

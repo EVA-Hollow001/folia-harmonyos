@@ -1,0 +1,400 @@
+import foliaNative, { NativeCapabilities } from 'libfolia_native.so';
+
+export interface MobileHifiConfig {
+  mpvPath?: string | null;
+  audioDevice?: string;
+  exclusive?: boolean;
+  dsdMode?: string;
+  softwareVolume?: boolean;
+  volume?: number;
+  muted?: boolean;
+  replayGainMode?: string;
+  replayGainDb?: number;
+}
+
+export interface MobileHifiLoadReq {
+  trackKey: string;
+  songKey?: string;
+  sourceKind?: 'local' | 'navidrome';
+  localSourceKey?: string | null;
+  localAudioId?: string;
+  url: string;
+  headers?: Record<string, string>;
+  startSec?: number;
+  paused?: boolean;
+  loopFile?: boolean;
+}
+
+export interface MobileHifiAudioParams {
+  samplerate: number;
+  channelCount: number;
+  channels: string;
+  format: string;
+}
+
+export interface MobileHifiEngineState {
+  status: 'stopped' | 'starting' | 'idle' | 'loading' | 'playing' | 'paused' | 'ended' | 'error';
+  processRunning: boolean;
+  trackKey: string | null;
+  songKey: string | null;
+  sourceKind: 'local' | 'navidrome' | null;
+  localSourceKey: string | null;
+  durationSec: number | null;
+  positionSec: number;
+  paused: boolean;
+  loopFile: boolean;
+  audioParams: MobileHifiAudioParams | null;
+  audioOutParams: MobileHifiAudioParams | null;
+  currentAo: string | null;
+  audioDevice: string | null;
+  exclusive: boolean;
+  spdif: string | null;
+  volume: number;
+  replayGainMode: string;
+  replayGainDb: number;
+  replayGainBackend: string;
+  track: null;
+  next: null;
+  errorCode: string | null;
+  circuitOpen: boolean;
+  seq: number;
+}
+
+function mapReplayGainToMpv(mode: string | undefined): string {
+  if (mode === 'album') return 'album';
+  if (mode === 'track' || mode === 'auto') return 'track';
+  return 'no';
+}
+
+export class MobileHifiService {
+  private handle: Object | null = null;
+  private emit: (event: string, dataJson: string) => void;
+  private onDebugLog: ((line: string) => void) | null = null;
+  private seq: number = 0;
+  private clockSeq: number = 0;
+  private state: MobileHifiEngineState = {
+    status: 'idle',
+    processRunning: false,
+    trackKey: null,
+    songKey: null,
+    sourceKind: null,
+    localSourceKey: null,
+    durationSec: null,
+    positionSec: 0,
+    paused: true,
+    loopFile: false,
+    audioParams: null,
+    audioOutParams: null,
+    currentAo: 'ohaudio',
+    audioDevice: 'auto',
+    exclusive: false,
+    spdif: null,
+    volume: 100,
+    replayGainMode: 'off',
+    replayGainDb: 0,
+    replayGainBackend: 'off',
+    track: null,
+    next: null,
+    errorCode: null,
+    circuitOpen: false,
+    seq: 0,
+  };
+  private config: MobileHifiConfig = {
+    audioDevice: 'auto',
+    exclusive: false,
+    softwareVolume: false,
+    volume: 100,
+    muted: false,
+    replayGainMode: 'off',
+    replayGainDb: 0,
+  };
+
+  constructor(emit: (event: string, dataJson: string) => void, onDebugLog?: (line: string) => void) {
+    this.emit = emit;
+    this.onDebugLog = onDebugLog ?? null;
+  }
+
+  getCapabilities(): NativeCapabilities {
+    try {
+      return foliaNative.getNativeCapabilities();
+    } catch (err) {
+      return {
+        mpvLoaded: false,
+        mnnLoaded: false,
+        mnnIsa: 'unavailable',
+        mpvError: String(err),
+        mnnError: String(err),
+      };
+    }
+  }
+
+  private computeEffectiveVolume(): number {
+    const base = this.config.softwareVolume ? (this.config.volume ?? 100) : 100;
+    const db = this.config.replayGainDb ?? 0;
+    if (this.config.replayGainMode && this.config.replayGainMode !== 'off' && Number.isFinite(db) && db !== 0) {
+      const clampedDb = Math.max(-18, Math.min(12, db));
+      const factor = Math.pow(10, clampedDb / 20);
+      return Math.max(0, Math.min(150, Math.round(base * factor * 10) / 10));
+    }
+    return base;
+  }
+
+  private ensureEngine(): boolean {
+    if (this.handle) return true;
+    const h: Object | null = foliaNative.mpvCreate();
+    if (!h) {
+      console.error('[FoliaHifi] mpvCreate returned null');
+      return false;
+    }
+    this.handle = h;
+    foliaNative.mpvSetOption(h, 'ao', 'ohaudio');
+    foliaNative.mpvSetOption(h, 'audio-client-name', 'Folia Mobile HiFi');
+    foliaNative.mpvSetOption(h, 'idle', 'yes');
+    foliaNative.mpvSetOption(h, 'keep-open', 'yes');
+    foliaNative.mpvSetOption(h, 'volume-max', '150');
+    foliaNative.mpvSetOption(h, 'tls-verify', 'no');
+    foliaNative.mpvSetOption(h, 'network-timeout', '20');
+    foliaNative.mpvSetOption(h, 'video', 'no');
+    foliaNative.mpvSetOption(h, 'vid', 'no');
+    foliaNative.mpvSetOption(h, 'audio-display', 'no');
+    foliaNative.mpvSetOption(h, 'replaygain', mapReplayGainToMpv(this.config.replayGainMode));
+    foliaNative.mpvSetOption(h, 'volume', String(this.computeEffectiveVolume()));
+    foliaNative.mpvSetOption(h, 'mute', this.config.muted ? 'yes' : 'no');
+
+    const rc: number = foliaNative.mpvInit(h, (eventJson: string) => {
+      this.handleMpvEvent(eventJson);
+    });
+    console.info(`[FoliaHifi] mpvInit rc=${rc}`);
+    if (rc < 0) {
+      foliaNative.mpvDestroy(h);
+      this.handle = null;
+      this.state.processRunning = false;
+      this.state.status = 'error';
+      this.state.errorCode = 'MPV_SPAWN_FAILED';
+      this.pushState();
+      return false;
+    }
+
+    this.state.processRunning = true;
+    this.state.currentAo = 'ohaudio';
+    foliaNative.mpvObserve(h, 1, 'time-pos');
+    foliaNative.mpvObserve(h, 2, 'duration');
+    foliaNative.mpvObserve(h, 3, 'pause');
+    foliaNative.mpvObserve(h, 4, 'eof-reached');
+    foliaNative.mpvObserve(h, 5, 'audio-out-params');
+    foliaNative.mpvObserve(h, 6, 'audio-params');
+    return true;
+  }
+
+  private pushState(): void {
+    this.seq += 1;
+    this.state.seq = this.seq;
+    this.emit('hifi:state', JSON.stringify(this.state));
+  }
+
+  private pushClock(reason: 'tick' | 'seek' | 'pause' | 'resume' | 'load'): void {
+    this.clockSeq += 1;
+    this.emit('hifi:clock', JSON.stringify({
+      trackKey: this.state.trackKey,
+      positionSec: this.state.positionSec,
+      paused: this.state.paused,
+      reason,
+      seq: this.clockSeq,
+      sampledAtMs: Date.now(),
+    }));
+  }
+
+  private parseAudioParams(data: Object): MobileHifiAudioParams {
+    const p = data as Record<string, Object>;
+    return {
+      samplerate: typeof p['samplerate'] === 'number' ? (p['samplerate'] as number) : 0,
+      channelCount: typeof p['channel-count'] === 'number' ? (p['channel-count'] as number) : 2,
+      channels: typeof p['channels'] === 'string' ? (p['channels'] as string) : 'stereo',
+      format: typeof p['format'] === 'string' ? (p['format'] as string) : '',
+    };
+  }
+
+  private handleMpvEvent(eventJson: string): void {
+    try {
+      const ev = JSON.parse(eventJson) as Record<string, Object>;
+      const type = String(ev['event'] ?? '');
+      if (type === 'property-change') {
+        const name = String(ev['name'] ?? '');
+        const data = ev['data'];
+        if (name === 'time-pos' && typeof data === 'number') {
+          this.state.positionSec = data;
+          this.pushClock('tick');
+        } else if (name === 'duration' && typeof data === 'number') {
+          this.state.durationSec = data;
+          this.pushState();
+        } else if (name === 'pause' && typeof data === 'boolean') {
+          this.state.paused = data;
+          if (this.state.status !== 'ended' && this.state.status !== 'idle') {
+            this.state.status = data ? 'paused' : 'playing';
+          }
+          this.pushState();
+          this.pushClock(data ? 'pause' : 'resume');
+        } else if (name === 'eof-reached' && data === true) {
+          this.state.status = 'ended';
+          this.state.paused = true;
+          this.pushState();
+        } else if (name === 'audio-params' && data && typeof data === 'object') {
+          this.state.audioParams = this.parseAudioParams(data);
+          this.pushState();
+        } else if (name === 'audio-out-params' && data && typeof data === 'object') {
+          this.state.audioOutParams = this.parseAudioParams(data);
+          this.pushState();
+        }
+      } else if (type === 'file-loaded') {
+        this.state.status = this.state.paused ? 'paused' : 'playing';
+        if (this.onDebugLog) {
+          this.onDebugLog(`[FoliaHifi] file-loaded track=${this.state.trackKey ?? ''}`);
+        }
+        this.pushState();
+        this.pushClock('load');
+      } else if (type === 'end-file') {
+        const errCode = Number(ev['error'] ?? 0);
+        if (this.onDebugLog) {
+          this.onDebugLog(`[FoliaHifi] end-file err=${errCode} track=${this.state.trackKey ?? ''}`);
+        }
+        if (errCode < 0) {
+          this.state.status = 'error';
+          this.state.errorCode = 'LOAD_FAILED';
+          this.pushState();
+          this.emit('hifi:error', JSON.stringify({
+            code: 'LOAD_FAILED',
+            trackKey: this.state.trackKey,
+            detail: `mpv end-file error ${errCode}`,
+            fatal: true,
+          }));
+        }
+      } else if (type === 'log-message') {
+        const lv = String(ev['level'] ?? '');
+        if (lv === 'error' || lv === 'fatal' || lv === 'warn') {
+          const line = `[FoliaHifi:${String(ev['prefix'] ?? '')}:${lv}] ${String(ev['text'] ?? '')}`;
+          console.error(line);
+          if (this.onDebugLog) this.onDebugLog(line);
+        }
+      }
+    } catch {
+      // ignore malformed event JSON
+    }
+  }
+
+  configure(cfg: MobileHifiConfig): void {
+    if (cfg.volume !== undefined) {
+      this.config.volume = Math.max(0, Math.min(100, cfg.volume));
+      this.state.volume = this.config.volume;
+    }
+    if (cfg.muted !== undefined) this.config.muted = cfg.muted;
+    if (cfg.softwareVolume !== undefined) this.config.softwareVolume = cfg.softwareVolume;
+    if (cfg.exclusive !== undefined) {
+      this.config.exclusive = cfg.exclusive;
+      this.state.exclusive = cfg.exclusive;
+    }
+    if (cfg.audioDevice !== undefined) {
+      this.config.audioDevice = cfg.audioDevice;
+      this.state.audioDevice = cfg.audioDevice;
+    }
+    if (cfg.replayGainMode !== undefined) {
+      this.config.replayGainMode = cfg.replayGainMode;
+      this.state.replayGainMode = cfg.replayGainMode;
+      this.state.replayGainBackend = cfg.replayGainMode === 'off' ? 'off' : 'mpv-tags';
+    }
+    if (cfg.replayGainDb !== undefined) {
+      this.config.replayGainDb = cfg.replayGainDb;
+      this.state.replayGainDb = cfg.replayGainDb;
+    }
+    if (this.config.replayGainMode && this.config.replayGainMode !== 'off' && (this.config.replayGainDb ?? 0) !== 0) {
+      this.state.replayGainBackend = 'mpv-volume';
+    }
+    if (this.handle) {
+      foliaNative.mpvSetPropAsync(this.handle, 'volume', String(this.computeEffectiveVolume()));
+      foliaNative.mpvSetPropAsync(this.handle, 'mute', this.config.muted ? 'yes' : 'no');
+      foliaNative.mpvSetPropAsync(this.handle, 'replaygain', mapReplayGainToMpv(this.config.replayGainMode));
+    }
+  }
+
+  load(req: MobileHifiLoadReq): boolean {
+    if (!this.ensureEngine() || !this.handle) return false;
+    this.state.trackKey = req.trackKey;
+    this.state.songKey = req.songKey ?? req.trackKey;
+    this.state.sourceKind = req.sourceKind ?? 'navidrome';
+    this.state.localSourceKey = req.localSourceKey ?? null;
+    this.state.status = 'loading';
+    this.state.errorCode = null;
+    this.state.positionSec = req.startSec ?? 0;
+    this.state.paused = req.paused === true;
+    this.state.loopFile = req.loopFile === true;
+    this.pushState();
+
+    if (req.headers) {
+      const pairs: string[] = [];
+      const keys = Object.keys(req.headers);
+      for (let i = 0; i < keys.length; i++) {
+        pairs.push(`${keys[i]}: ${req.headers[keys[i]]}`);
+      }
+      if (pairs.length > 0) {
+        foliaNative.mpvSetPropAsync(this.handle, 'http-header-fields', pairs.join(','));
+      }
+    }
+
+    foliaNative.mpvSetPropAsync(this.handle, 'loop-file', req.loopFile ? 'inf' : 'no');
+    if (req.startSec && req.startSec > 0) {
+      foliaNative.mpvCommand(this.handle, ['loadfile', req.url, 'replace', '-1', `start=${req.startSec}`]);
+    } else {
+      foliaNative.mpvCommand(this.handle, ['loadfile', req.url, 'replace']);
+    }
+    foliaNative.mpvSetPropAsync(this.handle, 'pause', req.paused ? 'yes' : 'no');
+    return true;
+  }
+
+  play(): void {
+    if (this.handle) {
+      this.state.paused = false;
+      foliaNative.mpvSetPropAsync(this.handle, 'pause', 'no');
+    }
+  }
+
+  pause(): void {
+    if (this.handle) {
+      this.state.paused = true;
+      foliaNative.mpvSetPropAsync(this.handle, 'pause', 'yes');
+    }
+  }
+
+  seek(sec: number): void {
+    if (this.handle) {
+      const safe = Math.max(0, sec);
+      this.state.positionSec = safe;
+      foliaNative.mpvCommand(this.handle, ['seek', String(safe), 'absolute']);
+      this.pushClock('seek');
+    }
+  }
+
+  stop(): void {
+    if (this.handle) {
+      foliaNative.mpvCommand(this.handle, ['stop']);
+    }
+    this.state.status = 'idle';
+    this.state.trackKey = null;
+    this.state.songKey = null;
+    this.state.positionSec = 0;
+    this.state.durationSec = null;
+    this.state.paused = true;
+    this.pushState();
+  }
+
+  getSnapshot(): MobileHifiEngineState {
+    return this.state;
+  }
+
+  destroy(): void {
+    if (this.handle) {
+      foliaNative.mpvDestroy(this.handle);
+      this.handle = null;
+    }
+    this.state.processRunning = false;
+    this.state.status = 'stopped';
+  }
+}

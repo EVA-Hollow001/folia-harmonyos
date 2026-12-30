@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next';
 import { useAudioOutputDevices } from '../../../../hooks/useAudioOutputDevices';
 import { useAudioSettingsStore } from '../../../../stores/useAudioSettingsStore';
 import { Button, Row, Select, type SettingsOptionDef } from '../kit';
+import { invokeOhosHarmony, isOpenHarmonyRuntime } from '../../../ohos/OhosHarmonyCastButton';
 
 // src/components/modal/settings/pages/AudioOutputDeviceRow.tsx
 // The output-device row of the 播放控制 page: the device list with its refresh button, and under
@@ -78,6 +79,16 @@ const AudioOutputDeviceRow: React.FC<AudioOutputDeviceRowProps> = ({ option, onD
                     : hasLoaded && listed.length === 0
                         ? t('options.audioOutputEmpty')
                         : undefined;
+
+    if (isOpenHarmonyRuntime()) {
+        return (
+            <Row option={option} hint="鸿蒙平台支持直接拉起官方「投播至 / 音频投放」卡片切换扬声器、蓝牙耳机或大屏音箱">
+                <Button onClick={() => void invokeOhosHarmony('openCastPicker')}>
+                    打开音频投放卡片
+                </Button>
+            </Row>
+        );
+    }
 
     return (
         <Row option={option} hint={state} disabled={!isSupported}>

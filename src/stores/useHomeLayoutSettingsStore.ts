@@ -7,7 +7,38 @@ import { create } from 'zustand';
 import i18n from '../i18n/config';
 import { getStoredBoolean, setStoredBoolean } from './storagePrimitives';
 import { useHomeCardPositionStore } from './useHomeCardPositionStore';
+import { useSearchNavigationStore } from './useSearchNavigationStore';
 import { setStatusMessage } from './useStatusMessageStore';
+
+export type StartupHomeTab = string;
+export const STARTUP_HOME_TAB_KEY = 'folia_startup_home_tab';
+
+const STARTUP_HOME_TAB_LABELS: Readonly<Record<string, string>> = {
+    last: '上次打开',
+    navidrome: 'Navidrome',
+    folia: 'Folia',
+    playlist: '在线歌单',
+    local: '本地曲库',
+    player: '播放页',
+};
+
+const readStoredStartupHomeTab = (): StartupHomeTab => {
+    if (typeof window === 'undefined') return 'last';
+    const saved = localStorage.getItem(STARTUP_HOME_TAB_KEY);
+    if (!saved) return 'last';
+    if (
+        saved === 'navidrome' ||
+        saved === 'folia' ||
+        saved === 'playlist' ||
+        saved === 'local' ||
+        saved === 'last' ||
+        saved === 'player' ||
+        saved.startsWith('mod:')
+    ) {
+        return saved;
+    }
+    return 'last';
+};
 
 const readStoredHomeLayoutStyle = (): 'carousel' | 'grid' => {
     if (typeof window === 'undefined') {
@@ -31,6 +62,8 @@ const readStoredGrid3dCardStyle = (): 'image' | 'card' => {
 };
 
 export type HomeLayoutSettingsState = {
+    startupHomeTab: StartupHomeTab;
+    handleSetStartupHomeTab: (tab: StartupHomeTab) => void;
     rememberHomeCardPosition: boolean;
     handleToggleRememberHomeCardPosition: (remember: boolean) => void;
     grid3dCardStyle: 'image' | 'card';
@@ -54,6 +87,22 @@ export type HomeLayoutSettingsState = {
 };
 
 export const useHomeLayoutSettingsStore = create<HomeLayoutSettingsState>((set, get) => ({
+    startupHomeTab: readStoredStartupHomeTab(),
+    handleSetStartupHomeTab: (tab) => {
+        if (typeof window !== 'undefined') {
+            localStorage.setItem(STARTUP_HOME_TAB_KEY, tab);
+        }
+        set({ startupHomeTab: tab });
+        if (tab === 'navidrome' || tab === 'folia' || tab === 'playlist' || tab === 'local') {
+            useSearchNavigationStore.getState().setHomeViewTab(tab);
+        }
+        const label = STARTUP_HOME_TAB_LABELS[tab] ?? (tab.startsWith('mod:') ? `模组主页 (${tab.slice(4)})` : tab);
+        setStatusMessage({
+            type: 'info',
+            text: `已将启动默认首页设为「${label}」`,
+            channel: 'setting:startup_home_tab',
+        });
+    },
     rememberHomeCardPosition: getStoredBoolean('remember_home_card_position', true),
     handleToggleRememberHomeCardPosition: (remember) => {
         set({ rememberHomeCardPosition: remember });
@@ -118,6 +167,8 @@ export const useHomeLayoutSettingsStore = create<HomeLayoutSettingsState>((set, 
  * legitimately edit this whole domain at once. Ordinary consumers select one field instead.
  */
 export const selectHomeLayoutSettingsSnapshot = (state: HomeLayoutSettingsState) => ({
+    startupHomeTab: state.startupHomeTab,
+    handleSetStartupHomeTab: state.handleSetStartupHomeTab,
     rememberHomeCardPosition: state.rememberHomeCardPosition,
     handleToggleRememberHomeCardPosition: state.handleToggleRememberHomeCardPosition,
     grid3dCardStyle: state.grid3dCardStyle,

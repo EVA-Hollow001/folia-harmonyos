@@ -2987,9 +2987,28 @@ createAcousticsHost({
 // A small picture of a scene's screen, which lights the scene (window.electron.sceneScreen). See electron/scenes/screenCapture.cjs.
 createSceneScreenHost({ ipcMain, isTrusted: (event) => isTrustedMainWindowContents(event.sender) });
 
+let ohosRemoteOverlayOpen = false;
+function setOhosRemoteOverlayOpen(open) {
+  ohosRemoteOverlayOpen = Boolean(open);
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('ohos-remote-overlay-changed', {
+      open: ohosRemoteOverlayOpen,
+      settings: buildRemoteControlWindowSettings(),
+    });
+    if (ohosRemoteOverlayOpen && latestRemoteControlSnapshot) {
+      mainWindow.webContents.send('remote-control-snapshot', latestRemoteControlSnapshot);
+    }
+  }
+  broadcastPlaybackSyncBridgeStatus();
+  refreshTrayMenu();
+  return ohosRemoteOverlayOpen;
+}
+
 function buildPlaybackSyncBridgeStatus() {
   return {
-    remoteControlOpen: Boolean(remoteControlWindow && !remoteControlWindow.isDestroyed()),
+    remoteControlOpen: process.platform === 'openharmony'
+      ? ohosRemoteOverlayOpen
+      : Boolean(remoteControlWindow && !remoteControlWindow.isDestroyed()),
     discordPresenceEnabled: readStoredBoolean(DISCORD_RICH_PRESENCE_ENABLED_SETTING_KEY, false),
   };
 }
@@ -5885,15 +5904,16 @@ function createWindow(options = {}) {
   const isMaximized = useWallpaperGeometry ? false : storedMaximized;
   // Classic-desktop wallpaper windows must be opaque (see the attach-mode note above); the
   // window remembers what it was built as so the reconcile path can detect mismatches.
+  const enableNativeBlur = NATIVE_BLUR_SUPPORTED && store.get('enable_player_page_native_blur') === true;
   const useTransparentWindow = isTransparentPlayerBackgroundEnabled()
-    && !(useWindowsWallpaper && !isWindowsWallpaperTransparentSupported());
+    && !(useWindowsWallpaper && !isWindowsWallpaperTransparentSupported())
+    || (process.platform === 'openharmony' && enableNativeBlur);
   // macOS 正常模式：开了「原生红绿灯」设置才用 hidden 标题栏替代自绘窗口按钮；
   // 壁纸模式仍是完全无边框，沉进桌面层的窗口不能带着红绿灯。默认关，关时与主线行为一致。
   const useMacNativeTrafficLights = process.platform === 'darwin'
     && !isWallpaperModeEnabled()
     && !useWallpaperGeometry
     && readStoredBoolean(USE_NATIVE_MAC_TRAFFIC_LIGHTS_SETTING_KEY, false);
-  const enableNativeBlur = NATIVE_BLUR_SUPPORTED && store.get('enable_player_page_native_blur') === true;
   let win;
   try {
     win = new BrowserWindow({
@@ -5949,6 +5969,14 @@ function createWindow(options = {}) {
   win.__nativeTrafficLights = useMacNativeTrafficLights;
   win.__wallpaperGeometry = useWallpaperGeometry;
   win.__transparentFullscreen = false;
+
+  if (process.platform === 'openharmony' && typeof win.setWindowButtonVisibility === 'function') {
+    const hideSysBtns = () => {
+      try { if (!win.isDestroyed()) win.setWindowButtonVisibility(false); } catch (e) {}
+    };
+    hideSysBtns();
+    win.once('ready-to-show', hideSysBtns);
+  }
 
   if (process.platform === 'win32' && useTransparentWindow) {
     win.webContents.on('before-input-event', (event, input) => {
@@ -6190,6 +6218,16 @@ function createWindow(options = {}) {
 
 function recreateMainWindowWithTransparencyMode(enabled, handoff = null) {
   store.set(TRANSPARENT_PLAYER_BACKGROUND_SETTING_KEY, Boolean(enabled));
+  if (process.platform === 'openharmony') {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      const enableNativeBlur = NATIVE_BLUR_SUPPORTED && store.get('enable_player_page_native_blur') === true;
+      try {
+        mainWindow.setBackgroundColor((Boolean(enabled) || enableNativeBlur) ? '#00000000' : '#09090b');
+      } catch (e) {}
+      console.info('[OHOS] transparency mode updated without multi-window rebuild:', Boolean(enabled));
+    }
+    return mainWindow;
+  }
   if (handoff) {
     rememberWindowPlaybackHandoff(handoff);
   } else if (windowPlaybackHandoffStore.carryForward(mainWindow, lastWindowPlaybackHandoffRequestAt)) {
@@ -7067,6 +7105,8 @@ ipcMain.handle('save-settings', firstParty('save-settings', (event, key, value) 
           }
         } else if (process.platform === 'win32') {
           mainWindow.setBackgroundMaterial(enableNativeBlur ? 'acrylic' : 'none');
+        } else if (process.platform === 'openharmony') {
+          console.info('[OHOS] official native blur toggled:', enableNativeBlur);
         }
       }
     }
@@ -7873,6 +7913,10 @@ ipcMain.handle('remote-control-open', (event) => {
   if (!isTrustedMainWindowContents(event.sender)) {
     throw new Error('Untrusted renderer attempted to open the remote control window.');
   }
+  if (process.platform === 'openharmony') {
+    setOhosRemoteOverlayOpen(true);
+    return true;
+  }
 
   createRemoteControlWindow();
   return true;
@@ -7881,6 +7925,9 @@ ipcMain.handle('remote-control-open', (event) => {
 ipcMain.handle('remote-control-toggle', (event) => {
   if (!isTrustedMainWindowContents(event.sender)) {
     throw new Error('Untrusted renderer attempted to toggle the remote control window.');
+  }
+  if (process.platform === 'openharmony') {
+    return setOhosRemoteOverlayOpen(!ohosRemoteOverlayOpen);
   }
 
   if (remoteControlWindow && !remoteControlWindow.isDestroyed()) {
@@ -7896,6 +7943,10 @@ ipcMain.handle('remote-control-close', (event) => {
   // The remote window closes itself; the main window closes it from Settings → Remote Control.
   if (!isTrustedRemoteControlContents(event.sender) && !isTrustedMainWindowContents(event.sender)) {
     throw new Error('Untrusted renderer attempted to close the remote control window.');
+  }
+  if (process.platform === 'openharmony') {
+    setOhosRemoteOverlayOpen(false);
+    return true;
   }
 
   if (!remoteControlWindow || remoteControlWindow.isDestroyed()) {
@@ -7997,9 +8048,13 @@ ipcMain.handle('remote-control-publish-snapshot', (event, snapshot) => {
     : null;
   if (latestRemoteControlSnapshot) {
     // The remote keeps the queue it was last sent: forward it only when this publish carried it.
-    sendRemoteControlSnapshot(Object.prototype.hasOwnProperty.call(snapshot, 'queue')
+    const payload = Object.prototype.hasOwnProperty.call(snapshot, 'queue')
       ? latestRemoteControlSnapshot
-      : withoutRemoteControlQueue(latestRemoteControlSnapshot));
+      : withoutRemoteControlQueue(latestRemoteControlSnapshot);
+    sendRemoteControlSnapshot(payload);
+    if (process.platform === 'openharmony' && ohosRemoteOverlayOpen && mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('remote-control-snapshot', payload);
+    }
   }
   return true;
 });
@@ -8013,7 +8068,7 @@ ipcMain.handle('remote-control-get-snapshot', (event) => {
 });
 
 ipcMain.handle('remote-control-send-command', (event, command) => {
-  if (!isTrustedRemoteControlContents(event.sender)) {
+  if (!isTrustedRemoteControlContents(event.sender) && !(process.platform === 'openharmony' && isTrustedMainWindowContents(event.sender))) {
     throw new Error('Untrusted renderer attempted to send a remote control command.');
   }
 

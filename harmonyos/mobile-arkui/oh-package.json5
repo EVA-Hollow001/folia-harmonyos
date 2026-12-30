@@ -1,0 +1,11 @@
+{
+  "modelVersion": "6.0.0",
+  "name": "folia_mobile_arkui",
+  "version": "0.8.6",
+  "description": "Folia HarmonyOS Mobile (ArkUI Web)",
+  "main": "",
+  "author": "custom-build",
+  "license": "MIT",
+  "dependencies": {},
+  "devDependencies": {}
+}

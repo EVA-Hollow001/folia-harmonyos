@@ -1,0 +1,807 @@
+import { common } from '@kit.AbilityKit';
+import { webview } from '@kit.ArkWeb';
+import { fileIo as fs } from '@kit.CoreFileKit';
+import { AVCastPicker, AVCastPickerColorMode, AVCastPickerState, AVCastPickerStyle } from '@kit.AVSessionKit';
+import { BusinessError } from '@kit.BasicServicesKit';
+import { CastAnchorRect, FoliaMobileBridge } from '../bridge/FoliaMobileBridge';
+import { MobileModBundleItem } from '../bridge/MobileModStore';
+
+interface LanSyncSnapshotPayload {
+  pureMods?: MobileModBundleItem[];
+}
+
+interface LanSyncPullPayload {
+  ok?: boolean;
+  snapshot?: LanSyncSnapshotPayload;
+}
+
+const APP_ORIGIN = 'https://folia.local';
+const LOCAL_AUDIO_PREFIX = 'https://folia.local/local-audio/';
+const MOBILE_MODS_PREFIX = 'https://folia.local/mobile-mods/';
+
+const MIME_MAP: Record<string, string> = {
+  'html': 'text/html',
+  'htm': 'text/html',
+  'js': 'application/javascript',
+  'mjs': 'application/javascript',
+  'css': 'text/css',
+  'json': 'application/json',
+  'svg': 'image/svg+xml',
+  'png': 'image/png',
+  'jpg': 'image/jpeg',
+  'jpeg': 'image/jpeg',
+  'webp': 'image/webp',
+  'gif': 'image/gif',
+  'ico': 'image/x-icon',
+  'wasm': 'application/wasm',
+  'woff': 'font/woff',
+  'woff2': 'font/woff2',
+  'ttf': 'font/ttf',
+  'mp3': 'audio/mpeg',
+  'flac': 'audio/flac',
+  'wav': 'audio/wav',
+  'm4a': 'audio/mp4',
+  'ogg': 'audio/ogg',
+  'webmanifest': 'application/manifest+json',
+  'txt': 'text/plain',
+};
+
+function guessMime(path: string): string {
+  const clean = path.split('?')[0].split('#')[0];
+  const dot = clean.lastIndexOf('.');
+  if (dot < 0) return 'application/octet-stream';
+  const ext = clean.substring(dot + 1).toLowerCase();
+  return MIME_MAP[ext] ?? 'application/octet-stream';
+}
+
+function isBinaryMime(mime: string): boolean {
+  return mime.startsWith('image/') && !mime.includes('svg')
+    || mime.startsWith('audio/')
+    || mime.startsWith('font/')
+    || mime === 'application/wasm'
+    || mime === 'application/octet-stream';
+}
+
+@Entry
+@Component
+struct Index {
+  private webController: webview.WebviewController = new webview.WebviewController();
+  private bridge: FoliaMobileBridge | null = null;
+  private abilityContext: common.UIAbilityContext | null = null;
+  private debugLogPath: string = '';
+  private debugLogBytes: number = 0;
+  @StorageProp('safeAreaTop') @Watch('onSafeAreaChanged') safeAreaTop: number = 0;
+  @StorageProp('safeAreaBottom') @Watch('onSafeAreaChanged') safeAreaBottom: number = 0;
+  @StorageProp('foliaPendingLanSyncUrl') @Watch('onPendingLanSyncChanged') pendingLanSyncUrl: string = '';
+  private lanSyncRunning: boolean = false;
+  @State webReady: boolean = false;
+  @State castVisible: boolean = false;
+  @State castX: number = 0;
+  @State castY: number = 0;
+  @State castW: number = 32;
+  @State castH: number = 32;
+
+  private appendDebugLog(line: string): void {
+    if (!this.debugLogPath || this.debugLogBytes > 256 * 1024) return;
+    try {
+      const ts = new Date().toISOString().substring(11, 23);
+      const entry = `[${ts}] ${line}\n`;
+      const f = fs.openSync(this.debugLogPath, fs.OpenMode.CREATE | fs.OpenMode.APPEND | fs.OpenMode.WRITE_ONLY);
+      fs.writeSync(f.fd, entry);
+      fs.closeSync(f);
+      this.debugLogBytes += entry.length;
+    } catch {
+      // ignore logging error
+    }
+  }
+
+  @Builder
+  emptyCastBuilder() {
+    // Transparent hit-target aligned directly over Web cast icon button
+    Blank()
+      .width('100%')
+      .height('100%')
+      .backgroundColor(Color.Transparent)
+  }
+
+  aboutToAppear(): void {
+    this.abilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    this.debugLogPath = `${this.abilityContext.filesDir}/folia_mobile_debug.log`;
+    this.debugLogBytes = 0;
+    try {
+      const f = fs.openSync(this.debugLogPath, fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.WRITE_ONLY);
+      fs.closeSync(f);
+    } catch {
+      // ignore
+    }
+    try {
+      webview.WebviewController.setWebDebuggingAccess(true);
+    } catch {
+      // ignore
+    }
+    this.appendDebugLog('[FoliaMobile] Index aboutToAppear');
+    this.bridge = new FoliaMobileBridge(
+      this.abilityContext,
+      this.webController,
+      (rect: CastAnchorRect) => {
+        this.castVisible = rect.visible;
+        this.castX = rect.x;
+        this.castY = rect.y;
+        this.castW = rect.width;
+        this.castH = rect.height;
+      },
+      (line: string) => {
+        this.appendDebugLog(line);
+      }
+    );
+  }
+
+  aboutToDisappear(): void {
+    if (this.bridge) {
+      void this.bridge.destroy();
+      this.bridge = null;
+    }
+  }
+
+  onSafeAreaChanged(): void {
+    if (this.bridge && this.webReady) {
+      this.bridge.emitEvent('safeArea', JSON.stringify({
+        top: this.safeAreaTop,
+        bottom: this.safeAreaBottom,
+      }));
+    }
+  }
+
+  onPendingLanSyncChanged(): void {
+    if (this.pendingLanSyncUrl && this.webReady) {
+      void this.triggerPendingLanSync();
+    }
+  }
+
+  private async triggerPendingLanSync(): Promise<void> {
+    if (this.lanSyncRunning || !this.bridge || !this.pendingLanSyncUrl) return;
+    const targetBase = this.pendingLanSyncUrl.replace(/\/+$/, '');
+    AppStorage.setOrCreate<string>('foliaPendingLanSyncUrl', '');
+    this.lanSyncRunning = true;
+    try {
+      this.appendDebugLog(`[FoliaLanSync] pulling from ${targetBase}/folia-sync/pull?scope=mobile`);
+      const res = await this.bridge.netProxy.fetch({
+        url: `${targetBase}/folia-sync/pull?scope=mobile`,
+        method: 'GET',
+        headers: { 'X-Folia-Sync-Pin': 'folia' },
+        timeoutMs: 90000,
+        allowSelfSigned: true,
+      });
+      if (!res.ok || !res.body) {
+        this.appendDebugLog(`[FoliaLanSync] pull failed status=${res.status} err=${res.error ?? ''}`);
+        return;
+      }
+      const parsed = JSON.parse(res.body) as LanSyncPullPayload;
+      const mods: MobileModBundleItem[] = parsed?.snapshot?.pureMods ?? [];
+      const importRes = this.bridge.mods.importModsBundle(mods);
+      const hasThree = this.bridge.mods.readModFile('album-wall-folia', 'vendor/three.module.js') !== null;
+      const hasRhineLab = this.bridge.mods.readModFile('folia-rhinelab', 'terminal-d4e82f222962.mjs') !== null;
+      this.appendDebugLog(`[FoliaLanSync] pull status=${res.status} ok=${importRes.ok} imported=${importRes.imported} hasThree=${hasThree} hasRhineLab=${hasRhineLab}`);
+      if (importRes.imported > 0) {
+        this.webController.refresh();
+      }
+    } catch (err) {
+      this.appendDebugLog(`[FoliaLanSync] error: ${String(err)}`);
+    } finally {
+      this.lanSyncRunning = false;
+    }
+  }
+
+  onBackPress(): boolean {
+    if (this.bridge && this.webReady) {
+      this.bridge.emitEvent('backPress', '{}');
+      return true;
+    }
+    return false;
+  }
+
+  private handleLocalAudioRequest(url: string, headers: Array<Header>): WebResourceResponse | null {
+    if (!this.bridge) return null;
+    const rawId = url.substring(LOCAL_AUDIO_PREFIX.length).split('?')[0];
+    const entry = this.bridge.localAudio.getEntry(rawId);
+    if (!entry) return null;
+
+    let start = 0;
+    let end = entry.size > 0 ? entry.size - 1 : 0;
+    let hasRange = false;
+    for (let i = 0; i < headers.length; i++) {
+      const h: Header = headers[i];
+      if (h.headerKey.toLowerCase() === 'range' && h.headerValue.startsWith('bytes=')) {
+        const rangePart = h.headerValue.substring(6).split(',')[0].trim();
+        const segs = rangePart.split('-');
+        const parsedStart = parseInt(segs[0], 10);
+        const parsedEnd = segs.length > 1 && segs[1].length > 0 ? parseInt(segs[1], 10) : -1;
+        if (!isNaN(parsedStart) && parsedStart >= 0) {
+          start = parsedStart;
+          hasRange = true;
+        }
+        if (parsedEnd >= start) {
+          end = Math.min(parsedEnd, Math.max(0, entry.size - 1));
+        } else {
+          end = Math.min(start + 2 * 1024 * 1024 - 1, Math.max(0, entry.size - 1));
+        }
+        break;
+      }
+    }
+
+    const buf = this.bridge.localAudio.readRange(rawId, start, end);
+    if (!buf) return null;
+    const resp = new WebResourceResponse();
+    resp.setResponseData(buf);
+    resp.setResponseMimeType(entry.mimeType);
+    resp.setResponseEncoding('utf-8');
+    resp.setResponseCode(hasRange ? 206 : 200);
+    resp.setReasonMessage(hasRange ? 'Partial Content' : 'OK');
+    const respHeaders: Array<Header> = [
+      { headerKey: 'Accept-Ranges', headerValue: 'bytes' },
+      { headerKey: 'Content-Length', headerValue: String(buf.byteLength) },
+      { headerKey: 'Access-Control-Allow-Origin', headerValue: '*' },
+    ];
+    if (hasRange) {
+      const actualEnd = start + buf.byteLength - 1;
+      respHeaders.push({ headerKey: 'Content-Range', headerValue: `bytes ${start}-${actualEnd}/${entry.size}` });
+    }
+    resp.setResponseHeader(respHeaders);
+    return resp;
+  }
+
+  private handleIntercept(url: string, headers: Array<Header>): WebResourceResponse | null {
+    if (url.startsWith(LOCAL_AUDIO_PREFIX)) {
+      return this.handleLocalAudioRequest(url, headers);
+    }
+    if (url.startsWith(MOBILE_MODS_PREFIX) && this.bridge) {
+      const rest = url.substring(MOBILE_MODS_PREFIX.length).split('?')[0].split('#')[0];
+      const slash = rest.indexOf('/');
+      if (slash > 0) {
+        const modId = rest.substring(0, slash);
+        const relPath = rest.substring(slash + 1);
+        const buf = this.bridge.mods.readModFile(modId, relPath);
+        if (buf) {
+          const mime = guessMime(relPath);
+          const resp = new WebResourceResponse();
+          resp.setResponseData(buf);
+          resp.setResponseMimeType(mime);
+          if (!isBinaryMime(mime)) resp.setResponseEncoding('utf-8');
+          resp.setResponseCode(200);
+          resp.setReasonMessage('OK');
+          resp.setResponseHeader([{ headerKey: 'Access-Control-Allow-Origin', headerValue: '*' }]);
+          return resp;
+        }
+      }
+      return null;
+    }
+    if (!url.startsWith(APP_ORIGIN)) {
+      return null;
+    }
+
+    let relPath = url.substring(APP_ORIGIN.length).split('?')[0].split('#')[0];
+    if (relPath === '' || relPath === '/') {
+      relPath = '/index.html';
+    }
+    if (relPath.startsWith('/')) {
+      relPath = relPath.substring(1);
+    }
+
+    if (!this.abilityContext) {
+      return null;
+    }
+    try {
+      const rawFilePath = `web/${relPath}`;
+      const content: Uint8Array = this.abilityContext.resourceManager.getRawFileContentSync(rawFilePath);
+      const mime = guessMime(relPath);
+      const resp = new WebResourceResponse();
+      const copyBuf = content.buffer.slice(content.byteOffset, content.byteOffset + content.byteLength);
+      resp.setResponseData(copyBuf);
+      resp.setResponseMimeType(mime);
+      if (!isBinaryMime(mime)) {
+        resp.setResponseEncoding('utf-8');
+      }
+      resp.setResponseCode(200);
+      resp.setReasonMessage('OK');
+      resp.setResponseHeader([
+        { headerKey: 'Cache-Control', headerValue: relPath === 'index.html' ? 'no-cache' : 'public, max-age=3600' },
+        { headerKey: 'Access-Control-Allow-Origin', headerValue: '*' },
+      ]);
+      return resp;
+    } catch (err) {
+      const e = err as BusinessError;
+      if (relPath.indexOf('.') < 0) {
+        try {
+          const fallback = this.abilityContext.resourceManager.getRawFileContentSync('web/index.html');
+          const resp = new WebResourceResponse();
+          resp.setResponseData(fallback.buffer.slice(fallback.byteOffset, fallback.byteOffset + fallback.byteLength));
+          resp.setResponseMimeType('text/html');
+          resp.setResponseEncoding('utf-8');
+          resp.setResponseCode(200);
+          resp.setReasonMessage('OK');
+          return resp;
+        } catch {
+          // ignore
+        }
+      }
+      console.warn(`[FoliaWeb] rawfile miss ${relPath}: ${e?.message ?? ''}`);
+      return null;
+    }
+  }
+
+  build() {
+    Stack({ alignContent: Alignment.TopStart }) {
+      Web({ src: `${APP_ORIGIN}/index.html`, controller: this.webController })
+        .width('100%')
+        .height('100%')
+        .backgroundColor('#09090B')
+        .javaScriptAccess(true)
+        .domStorageAccess(true)
+        .databaseAccess(true)
+        .fileAccess(true)
+        .imageAccess(true)
+        .onlineImageAccess(true)
+        .mediaPlayGestureAccess(false)
+        .mixedMode(MixedMode.All)
+        .overviewModeAccess(true)
+        .zoomAccess(false)
+        .javaScriptProxy({
+          object: this.bridge,
+          name: '__foliaMobileProxy',
+          methodList: ['callAsync', 'getSafeAreaJson'],
+          controller: this.webController,
+        })
+        .javaScriptOnDocumentStart([
+          {
+            script: `
+              (function() {
+                if (window.__foliaMobileBooted) return;
+                window.__foliaMobileBooted = true;
+                var pending = new Map();
+                var listeners = new Map();
+                var seq = 0;
+
+                window.__foliaNativeResolve = function(callId, res) {
+                  var entry = pending.get(callId);
+                  if (!entry) return;
+                  pending.delete(callId);
+                  if (res && res.ok) entry.resolve(res.data);
+                  else entry.reject(new Error((res && res.error) || 'native bridge error'));
+                };
+
+                function isElementVisible(el) {
+                  if (!el) return false;
+                  var r = el.getBoundingClientRect();
+                  return r.width > 0 && r.height > 0;
+                }
+
+                window.__foliaNativeEvent = function(name, data) {
+                  var arr = listeners.get(name);
+                  if (arr) {
+                    arr.forEach(function(fn) {
+                      try { fn(data); } catch (e) {}
+                    });
+                  }
+                  if (name === 'safeArea' && data) {
+                    document.documentElement.style.setProperty('--safe-area-top', (data.top || 0) + 'px');
+                    document.documentElement.style.setProperty('--safe-area-bottom', (data.bottom || 0) + 'px');
+                  }
+                  if (name === 'backPress') {
+                    var dialogClose = document.querySelector('[role="dialog"] button[aria-label="关闭"], [role="dialog"] button[aria-label="Close"]');
+                    if (isElementVisible(dialogClose)) { dialogClose.click(); return; }
+                    var portalClose = document.querySelector('[data-folia-host-portal="1"] button[aria-label="关闭"]');
+                    if (isElementVisible(portalClose)) { portalClose.click(); return; }
+                    var anyClose = document.querySelector('button[aria-label="关闭"], button[aria-label="Close"]');
+                    if (isElementVisible(anyClose)) { anyClose.click(); return; }
+                    var backHome = document.querySelector('button[aria-label="返回主页"]');
+                    if (location.hash === '#player' && isElementVisible(backHome)) { backHome.click(); return; }
+                    if (window.history.length > 1 && location.hash && location.hash !== '#/' && location.hash !== '#') {
+                      window.history.back();
+                      return;
+                    }
+                    window.foliaMobile.moveToBackground();
+                  }
+                };
+
+                function call(action, payload) {
+                  return new Promise(function(resolve, reject) {
+                    var id = 'm_' + (++seq);
+                    pending.set(id, { resolve: resolve, reject: reject });
+                    try {
+                      window.__foliaMobileProxy.callAsync(id, action, JSON.stringify(payload || {}));
+                    } catch (err) {
+                      pending.delete(id);
+                      reject(err);
+                    }
+                  });
+                }
+
+                window.foliaMobile = {
+                  platform: 'openharmony-mobile',
+                  httpFetch: function(req) { return call('httpFetch', req); },
+                  syncAvSession: function(meta) { return call('syncAvSession', meta); },
+                  setBackgroundPlaying: function(playing) { return call('setBackgroundPlaying', { playing: !!playing }); },
+                  pickLocalAudio: function(maxSelect) { return call('pickLocalAudio', { maxSelect: maxSelect || 50 }); },
+                  pickLocalAudioFolder: function(maxSelect) { return call('pickLocalAudioFolder', { maxSelect: maxSelect || 1000 }); },
+                  pickTextFiles: function(maxSelect, extensions) { return call('pickTextFiles', { maxSelect: maxSelect || 50, extensions: extensions || ['.js', '.json', '.txt'] }); },
+                  setWebCookie: function(url, cookie) { return call('setWebCookie', { url: url, cookie: cookie }); },
+                  listLocalAudio: function() { return call('listLocalAudio', {}); },
+                  readLocalAudioSlice: function(id, offset, length) { return call('readLocalAudioSlice', { id: id, offset: offset || 0, length: length || 262144 }); },
+                  vaultGet: function(key) { return call('vaultGet', { key: key }); },
+                  vaultSet: function(key, value) { return call('vaultSet', { key: key, value: value }); },
+                  vaultRemove: function(key) { return call('vaultRemove', { key: key }); },
+                  vaultGetAll: function() { return call('vaultGetAll', {}); },
+                  vibrate: function(durationMs) { return call('vibrate', { durationMs: durationMs || 15 }); },
+                  openExternal: function(url) { return call('openExternal', { url: url }); },
+                  openCastPicker: function() { return call('openCastPicker', {}); },
+                  setCastAnchor: function(rect) { return call('setCastAnchor', rect); },
+                  getSafeArea: function() { return call('getSafeArea', {}); },
+                  getNativeCapabilities: function() { return call('getNativeCapabilities', {}); },
+                  mnnStatus: function() { return call('mnnStatus', {}); },
+                  hifiConfigure: function(cfg) { return call('hifiConfigure', cfg); },
+                  hifiLoad: function(req) { return call('hifiLoad', req); },
+                  hifiPlay: function() { return call('hifiPlay', {}); },
+                  hifiPause: function() { return call('hifiPause', {}); },
+                  hifiSeek: function(positionSec) { return call('hifiSeek', { positionSec: positionSec }); },
+                  hifiStop: function() { return call('hifiStop', {}); },
+                  hifiSnapshot: function() { return call('hifiSnapshot', {}); },
+                  listMobileMods: function() { return call('listMobileMods', {}); },
+                  setMobileModEnabled: function(modId, enabled) { return call('setMobileModEnabled', { modId: modId, enabled: !!enabled }); },
+                  installMobileModZip: function() { return call('installMobileModZip', {}); },
+                  uninstallMobileMod: function(modId) { return call('uninstallMobileMod', { modId: modId }); },
+                  exportMobileModsBundle: function() { return call('exportMobileModsBundle', {}); },
+                  importMobileModsBundle: function(mods) { return call('importMobileModsBundle', { mods: mods || [] }); },
+                  setContinuationState: function(state) { return call('setContinuationState', state); },
+                  moveToBackground: function() { return call('moveToBackground', {}); },
+                  on: function(name, fn) {
+                    if (!listeners.has(name)) listeners.set(name, []);
+                    listeners.get(name).push(fn);
+                    return function() {
+                      var arr = listeners.get(name) || [];
+                      listeners.set(name, arr.filter(function(x) { return x !== fn; }));
+                    };
+                  }
+                };
+
+                // Hook navigator.mediaSession -> HarmonyOS native AVSession + background keep-alive
+                (function() {
+                  var ms = navigator.mediaSession;
+                  if (!ms) return;
+                  var handlers = new Map();
+                  var lastMeta = { title: '', artist: '', album: '', coverUrl: '' };
+                  var lastPlaying = false;
+                  var lastPos = { durationMs: 0, positionMs: 0 };
+                  var proto = Object.getPrototypeOf(ms);
+
+                  var origSetAction = ms.setActionHandler ? ms.setActionHandler.bind(ms) : null;
+                  if (origSetAction) {
+                    ms.setActionHandler = function(action, handler) {
+                      if (typeof handler === 'function') handlers.set(action, handler);
+                      else handlers.delete(action);
+                      try { return origSetAction(action, handler); } catch (e) {}
+                    };
+                  }
+
+                  var syncState = function() {
+                    try {
+                      var p = window.foliaMobile.syncAvSession({
+                        title: lastMeta.title,
+                        artist: lastMeta.artist,
+                        album: lastMeta.album,
+                        coverUrl: lastMeta.coverUrl,
+                        playing: lastPlaying,
+                        durationMs: lastPos.durationMs,
+                        positionMs: lastPos.positionMs
+                      });
+                      if (p && typeof p.catch === 'function') p.catch(function() {});
+                    } catch (e) {}
+                  };
+
+                  var origSetPos = ms.setPositionState ? ms.setPositionState.bind(ms) : null;
+                  if (origSetPos) {
+                    ms.setPositionState = function(state) {
+                      if (state && typeof state === 'object') {
+                        lastPos = {
+                          durationMs: Number.isFinite(state.duration) ? Math.round(state.duration * 1000) : lastPos.durationMs,
+                          positionMs: Number.isFinite(state.position) ? Math.round(state.position * 1000) : lastPos.positionMs
+                        };
+                        syncState();
+                      }
+                      try { return origSetPos(state); } catch (e) {}
+                    };
+                  }
+
+                  var metaDesc = proto ? Object.getOwnPropertyDescriptor(proto, 'metadata') : null;
+                  if (metaDesc && metaDesc.set) {
+                    Object.defineProperty(ms, 'metadata', {
+                      configurable: true,
+                      get: function() { return metaDesc.get.call(ms); },
+                      set: function(val) {
+                        metaDesc.set.call(ms, val);
+                        if (val) {
+                          var art = (val.artwork && val.artwork.length > 0 && val.artwork[0].src) ? val.artwork[0].src : '';
+                          lastMeta = {
+                            title: val.title || '',
+                            artist: val.artist || '',
+                            album: val.album || '',
+                            coverUrl: art
+                          };
+                          syncState();
+                        }
+                      }
+                    });
+                  }
+
+                  var playDesc = proto ? Object.getOwnPropertyDescriptor(proto, 'playbackState') : null;
+                  if (playDesc && playDesc.set) {
+                    Object.defineProperty(ms, 'playbackState', {
+                      configurable: true,
+                      get: function() { return playDesc.get.call(ms); },
+                      set: function(val) {
+                        playDesc.set.call(ms, val);
+                        var isPlay = val === 'playing';
+                        if (isPlay !== lastPlaying) {
+                          lastPlaying = isPlay;
+                          syncState();
+                          try {
+                            var bp = window.foliaMobile.setBackgroundPlaying(isPlay);
+                            if (bp && typeof bp.catch === 'function') bp.catch(function() {});
+                          } catch (e) {}
+                        }
+                      }
+                    });
+                  }
+
+                  // Fallback background keep-alive directly from HTMLMediaElement play/pause events
+                  document.addEventListener('play', function(ev) {
+                    if (ev.target && ev.target.tagName === 'AUDIO') {
+                      lastPlaying = true;
+                      try { window.foliaMobile.setBackgroundPlaying(true); } catch (e) {}
+                    }
+                  }, true);
+                  document.addEventListener('pause', function(ev) {
+                    if (ev.target && ev.target.tagName === 'AUDIO') {
+                      var anyPlaying = Array.from(document.querySelectorAll('audio')).some(function(a) { return !a.paused && !a.ended; });
+                      if (!anyPlaying) {
+                        lastPlaying = false;
+                        try { window.foliaMobile.setBackgroundPlaying(false); } catch (e) {}
+                      }
+                    }
+                  }, true);
+
+                  var runAction = function(name, details) {
+                    var fn = handlers.get(name);
+                    if (typeof fn === 'function') {
+                      try { fn(details || { action: name }); } catch (e) {}
+                    }
+                  };
+                  window.foliaMobile.on('avsession:play', function() { runAction('play'); });
+                  window.foliaMobile.on('avsession:pause', function() { runAction('pause'); });
+                  window.foliaMobile.on('avsession:next', function() { runAction('nexttrack'); });
+                  window.foliaMobile.on('avsession:previous', function() { runAction('previoustrack'); });
+                  window.foliaMobile.on('avsession:seek', function(d) {
+                    if (d && typeof d.positionMs === 'number') {
+                      runAction('seekto', { action: 'seekto', seekTime: d.positionMs / 1000 });
+                    }
+                  });
+                })();
+
+                // Silence ServiceWorker registration errors on virtual https://folia.local origin
+                (function() {
+                  if (navigator.serviceWorker && typeof navigator.serviceWorker.register === 'function') {
+                    navigator.serviceWorker.register = function() {
+                      return Promise.resolve({
+                        scope: 'https://folia.local/',
+                        active: null,
+                        installing: null,
+                        waiting: null,
+                        update: function() { return Promise.resolve(); },
+                        unregister: function() { return Promise.resolve(true); },
+                        addEventListener: function() {},
+                        removeEventListener: function() {}
+                      });
+                    };
+                  }
+                })();
+
+                // Transparent fetch CORS fallback + built-in /api/lyric-proxy relay via HarmonyOS native NetProxyService
+                (function() {
+                  if (typeof window.fetch !== 'function') return;
+                  var origFetch = window.fetch.bind(window);
+                  function decodeBase64ToBytes(b64) {
+                    var bin = atob(b64);
+                    var len = bin.length;
+                    var out = new Uint8Array(len);
+                    for (var i = 0; i < len; i++) out[i] = bin.charCodeAt(i);
+                    return out;
+                  }
+                  function relayProxyRequest(fullUrl, init) {
+                    try {
+                      var parsed = new URL(fullUrl, 'https://folia.local');
+                      var target = parsed.searchParams.get('url');
+                      if (!target) return Promise.resolve(new Response('Missing url', { status: 400 }));
+                      var targetObj = new URL(target);
+                      var headersObj = {};
+                      if (init && init.headers) {
+                        try {
+                          new Headers(init.headers).forEach(function(v, k) { headersObj[k] = v; });
+                        } catch (e) {}
+                      }
+                      var host = targetObj.hostname.toLowerCase();
+                      if (!headersObj['referer'] && !headersObj['Referer']) {
+                        if (host.indexOf('qq.com') >= 0) headersObj['Referer'] = 'https://y.qq.com/';
+                        else if (host.indexOf('kugou.com') >= 0) headersObj['Referer'] = 'https://www.kugou.com/';
+                      }
+                      if (!headersObj['user-agent'] && !headersObj['User-Agent']) {
+                        headersObj['User-Agent'] = 'Mozilla/5.0 (Linux; HarmonyOS) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36';
+                      }
+                      var method = (init && init.method) ? String(init.method).toUpperCase() : 'GET';
+                      var bodyStr = (init && typeof init.body === 'string') ? init.body : '';
+                      return window.foliaMobile.httpFetch({
+                        url: target,
+                        method: method,
+                        headers: headersObj,
+                        body: bodyStr,
+                        responseType: 'text'
+                      }).then(function(res) {
+                        if (!res || res.status === 0) return new Response('Relay network error', { status: 502 });
+                        var status = res.status;
+                        var body = (status === 204 || status === 304)
+                          ? null
+                          : (res.isBase64 ? decodeBase64ToBytes(res.body || '') : (res.body || ''));
+                        return new Response(body, {
+                          status: status,
+                          headers: res.headers || {}
+                        });
+                      });
+                    } catch (e) {
+                      return Promise.resolve(new Response(String(e), { status: 500 }));
+                    }
+                  }
+                  window.fetch = function(input, init) {
+                    var url = (typeof input === 'string') ? input : (input && input.url ? input.url : '');
+                    if (url.indexOf('/api/lyric-proxy') === 0 || url.indexOf('https://folia.local/api/lyric-proxy') === 0) {
+                      return relayProxyRequest(url, init);
+                    }
+                    var isExternal = url.indexOf('http://') === 0 || url.indexOf('https://') === 0;
+                    var isLocalOrigin = url.indexOf('https://folia.local') === 0;
+                    if (!isExternal || isLocalOrigin) {
+                      return origFetch(input, init);
+                    }
+                    return origFetch(input, init).catch(function(err) {
+                      var method = (init && init.method) ? String(init.method).toUpperCase() : 'GET';
+                      var headersObj = {};
+                      if (init && init.headers) {
+                        try {
+                          new Headers(init.headers).forEach(function(v, k) { headersObj[k] = v; });
+                        } catch (e) {}
+                      }
+                      var bodyStr = (init && typeof init.body === 'string') ? init.body : '';
+                      return window.foliaMobile.httpFetch({
+                        url: url,
+                        method: method,
+                        headers: headersObj,
+                        body: bodyStr,
+                        responseType: 'text'
+                      }).then(function(res) {
+                        if (!res || res.status === 0) throw err;
+                        var status = res.status;
+                        var body = (status === 204 || status === 304)
+                          ? null
+                          : (res.isBase64 ? decodeBase64ToBytes(res.body || '') : (res.body || ''));
+                        return new Response(body, {
+                          status: status,
+                          headers: res.headers || {}
+                        });
+                      });
+                    });
+                  };
+                })();
+
+                // Route external links to HarmonyOS system browser
+                (function() {
+                  var origOpen = window.open ? window.open.bind(window) : null;
+                  window.open = function(url, target, features) {
+                    if (typeof url === 'string' && (url.indexOf('http://') === 0 || url.indexOf('https://') === 0)) {
+                      try { window.foliaMobile.openExternal(url); } catch (e) {}
+                      return null;
+                    }
+                    return origOpen ? origOpen(url, target, features) : null;
+                  };
+                })();
+
+                // Apply safe area via #root so fixed inset-0 modals stay inside cutout / gesture bounds
+                document.addEventListener('DOMContentLoaded', function() {
+                  try {
+                    var area = JSON.parse(window.__foliaMobileProxy.getSafeAreaJson() || '{}');
+                    document.documentElement.style.setProperty('--safe-area-top', (area.top || 0) + 'px');
+                    document.documentElement.style.setProperty('--safe-area-bottom', (area.bottom || 0) + 'px');
+                  } catch (e) {}
+                  var style = document.createElement('style');
+                  style.textContent = [
+                    ':root { --safe-area-top: 0px; --safe-area-bottom: 0px; }',
+                    'html, body { background: #09090B; overscroll-behavior: none; -webkit-tap-highlight-color: transparent; overflow: hidden; height: 100%; }',
+                    '#root { position: fixed; inset: var(--safe-area-top) 0 var(--safe-area-bottom) 0; height: auto !important; min-height: 0 !important; }'
+                  ].join('\\n');
+                  document.head.appendChild(style);
+                });
+              })();
+            `,
+            scriptRules: ['*']
+          }
+        ])
+        .onInterceptRequest((event) => {
+          if (!event || !event.request) return null;
+          return this.handleIntercept(event.request.getRequestUrl(), event.request.getRequestHeader());
+        })
+        .onConsole((event) => {
+          if (event && event.message) {
+            const lv = event.message.getMessageLevel();
+            const msg = event.message.getMessage();
+            const src = event.message.getSourceId();
+            const ln = event.message.getLineNumber();
+            console.info(`[FoliaJS:${lv}] ${msg} (${src}:${ln})`);
+            if (lv >= 2 || msg.indexOf('[Folia') >= 0 || msg.indexOf('[QQ') >= 0 || msg.indexOf('[HiFi') >= 0 || msg.indexOf('[LocalMusic') >= 0) {
+              this.appendDebugLog(`[FoliaJS:${lv}] ${msg} (${src}:${ln})`);
+            }
+          }
+          return false;
+        })
+        .onErrorReceive((event) => {
+          if (event && event.request && event.error) {
+            const line = `[FoliaWebErr] ${event.request.getRequestUrl()} -> ${event.error.getErrorCode()} ${event.error.getErrorInfo()}`;
+            console.error(line);
+            this.appendDebugLog(line);
+          }
+        })
+        .onSslErrorEventReceive((event) => {
+          if (event && event.handler) {
+            event.handler.handleConfirm();
+          }
+        })
+        .onSslErrorEvent((event) => {
+          if (event && event.handler) {
+            event.handler.handleConfirm();
+          }
+        })
+        .onPageEnd(() => {
+          this.webReady = true;
+          this.onSafeAreaChanged();
+          if (this.bridge) {
+            const caps = this.bridge.hifi.getCapabilities();
+            const line = `[FoliaNativeCheck] ${JSON.stringify(caps)}`;
+            console.info(line);
+            this.appendDebugLog(line);
+            const pendingCont = AppStorage.get<string>('foliaPendingContinuation') ?? '';
+            if (pendingCont.length > 0) {
+              AppStorage.setOrCreate<string>('foliaPendingContinuation', '');
+              this.bridge.emitEvent('continuation:restore', pendingCont);
+            }
+          }
+          console.info('[FoliaWeb] onPageEnd');
+          this.appendDebugLog('[FoliaWeb] onPageEnd');
+          void this.triggerPendingLanSync();
+        })
+
+      // Dynamically anchored official HarmonyOS 7 AVCastPicker: only mounted over visible unoccluded Web cast icon
+      if (this.castVisible && this.castW > 0 && this.castH > 0) {
+        AVCastPicker({
+          customPicker: () => { this.emptyCastBuilder(); },
+          pickerStyle: AVCastPickerStyle.STYLE_PANEL,
+          colorMode: AVCastPickerColorMode.AUTO,
+          sessionType: 'audio',
+          onStateChange: (state: AVCastPickerState) => {
+            console.info(`[FoliaCast] picker state=${state}`);
+            this.appendDebugLog(`[FoliaCast] picker state=${state}`);
+          }
+        })
+          .width(this.castW)
+          .height(this.castH)
+          .position({ x: this.castX, y: this.castY })
+      }
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor('#09090B')
+  }
+}

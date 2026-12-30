@@ -42,6 +42,7 @@ const PagePonderTouchButton: React.FC<PagePonderTouchButtonProps> = ({ theme, is
     const isCoarsePointer = !useSupportsFinePointer();
     const hasSession = usePonderStore(state => state.session !== null);
     const isOnboardingOpen = useSettingsModalStore(state => state.isUserGuideModalOpen);
+    const isSettingsOpen = useSettingsModalStore(state => state.settingsModalState.isOpen || state.isSubSettingsViewOpen);
     const showTouchButton = usePonderStore(state => state.showPonderTouchButton);
     const view = useAppViewStore(state => state.view);
 
@@ -71,7 +72,17 @@ const PagePonderTouchButton: React.FC<PagePonderTouchButtonProps> = ({ theme, is
     }, []);
 
     // 换页时重新露一次：这颗按钮讲的是「思索当前页面」，页面换了就值得再说一遍自己在。
+    // 打开设置或子弹窗时立刻收起，避免关闭后残留或挡住右上角 ✕。
     useEffect(() => {
+        if (isSettingsOpen) {
+            if (hideTimerRef.current !== null) {
+                window.clearTimeout(hideTimerRef.current);
+                hideTimerRef.current = null;
+            }
+            setIsRevealed(false);
+            suppressNextClickRef.current = false;
+            return undefined;
+        }
         if (!isCoarsePointer || !showTouchButton) {
             return undefined;
         }
@@ -82,7 +93,7 @@ const PagePonderTouchButton: React.FC<PagePonderTouchButtonProps> = ({ theme, is
                 hideTimerRef.current = null;
             }
         };
-    }, [isCoarsePointer, reveal, showTouchButton, view]);
+    }, [isCoarsePointer, isSettingsOpen, reveal, showTouchButton, view]);
 
     // 右上角热区。按坐标判而不是摆一个元素：摆元素就会挡住底下的东西，
     // 而「不挡路」正是这颗按钮从右下角搬过来的全部理由。
@@ -93,6 +104,18 @@ const PagePonderTouchButton: React.FC<PagePonderTouchButtonProps> = ({ theme, is
 
         const handlePointerDown = (event: PointerEvent) => {
             if (event.pointerType !== 'touch') {
+                return;
+            }
+
+            if (isSettingsOpen || document.querySelector('[role="dialog"], [aria-modal="true"]')) {
+                setIsRevealed(false);
+                suppressNextClickRef.current = false;
+                return;
+            }
+
+            // 触摸目标落在任意按钮/交互控件上时，绝不唤醒思索热区，避免抢占右上角关闭按钮 ✕ 的点击。
+            if (event.target instanceof Element && event.target.closest('button, a, input, select, textarea, [role="button"], [role="dialog"]')) {
+                suppressNextClickRef.current = false;
                 return;
             }
 
@@ -111,9 +134,9 @@ const PagePonderTouchButton: React.FC<PagePonderTouchButtonProps> = ({ theme, is
 
         window.addEventListener('pointerdown', handlePointerDown, { passive: true, capture: true });
         return () => window.removeEventListener('pointerdown', handlePointerDown, { capture: true });
-    }, [isCoarsePointer, reveal, showTouchButton]);
+    }, [isCoarsePointer, isSettingsOpen, reveal, showTouchButton]);
 
-    if (!isCoarsePointer || !showTouchButton || hasSession || isOnboardingOpen) {
+    if (!isCoarsePointer || !showTouchButton || hasSession || isOnboardingOpen || isSettingsOpen) {
         return null;
     }
 

@@ -1,6 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { AnimatePresence, motion } from 'framer-motion';
 import { useTranslation } from 'react-i18next';
 import { ChevronLeft } from 'lucide-react';
+import { useReducedMotionFor } from '../../../hooks/useReducedMotionFor';
+import { useOhosSwipeSelect } from '../../../hooks/useOhosSwipeSelect';
 import type { FoliumHomeTabDef } from '../../../mods/folium/contract';
 import type { FoliumRegistryEntry } from '../../../mods/runtime/registry';
 import type { LibraryHomeExtraTab } from '../../../library/core/suite/suite.contract';
@@ -9,6 +12,15 @@ import type { LibraryAccountController } from '../../../library/core/account/acc
 import { useLibraryHomeSources } from '../../../library/core/home/useLibraryHomeSources';
 import { useThemeSettingsStore } from '../../../stores/useThemeSettingsStore';
 import { FoliumMountHost } from '../../../mods/runtime/FoliumMountHost';
+import {
+    FOLIA_PANEL_EASE,
+    FOLIA_PANEL_ENTER,
+    FOLIA_SCENE_FADE,
+    animateSourcePageReveal,
+    getFoliumTriggerOrigin,
+    isFoliumSceneMod,
+    playSourceStyleRevealOverlay,
+} from '../../../mods/runtime/foliumPanelMotion';
 import { toFoliumTheme } from '../../../mods/folium/dto';
 import { closeFoliumHomeTab } from '../../../mods/folium/registries/homeTabs';
 import { useFoliumPanelContext } from '../../../mods/folium/registries/useFoliumPanelContext';
@@ -60,12 +72,52 @@ export function FoliumHomePage({ entry, extraTabs, account, surfaceProps }: Foli
     const nativeSources = useLibraryHomeSources({ account, user, playlists, cloudPlaylist, navidromeEnabled, folia: twoLevel });
     const ctx = useFoliumPanelContext(theme, isDaylight, i18n.language);
     const foliumTheme = useMemo(() => toFoliumTheme(theme, isDaylight), [theme, isDaylight]);
+    const calm = useReducedMotionFor('transitionOverlay');
+    const isScene = isFoliumSceneMod(entry.modId, entry.id);
+    const navHighlightId = useId();
+    const { ref: navSwipeRef, handlers: navSwipeHandlers } = useOhosSwipeSelect<HTMLElement>({
+        axis: 'x',
+        itemSelector: 'button[data-folium-nav-item]',
+        onSelectByEl: (el) => {
+            const gKey = el.dataset.homeGroup;
+            if (gKey) {
+                const g = nativeSources.groups.find(item => item.key === gKey);
+                if (g && g.target) { selectNativeHomeTabFromPage(g.target, nativeSources.setTab); return; }
+            }
+            const tKey = el.dataset.foliumTabKey;
+            if (tKey) {
+                selectNativeHomeTabFromPage(tKey as typeof nativeSources.tabs[number]['key'], nativeSources.setTab);
+                return;
+            }
+            const extraId = el.dataset.foliumExtraId;
+            if (extraId) {
+                const et = extraTabs.find(item => item.id === extraId);
+                if (et) { et.select(); return; }
+            }
+            el.click();
+        },
+    });
     const label = resolveFoliumLabel(entry.def.label, i18n.language, entry.name);
     const sectionRef = useRef<HTMLElement>(null);
+    const contentRef = useRef<HTMLDivElement>(null);
     const activeTabRef = useRef<HTMLButtonElement>(null);
+    const hasPlayedFirstRevealRef = useRef(false);
     // 打开页面的那个元素。在渲染时取：提交之后原生首页变成 inert，浏览器会把焦点从它上面挪走。
     // 页面在几个模组页之间切换时不卸载，这个元素一直是最初打开页面的那一个。
     const [opener] = useState(deepActiveElement);
+
+    // 非场景插件采用 Folia 原生「音源」同款转场：点击原点径向揭幕 + 主题柔光环扩散。
+    useLayoutEffect(() => {
+        if (isScene || calm) return;
+        const origin = getFoliumTriggerOrigin();
+        playSourceStyleRevealOverlay(origin, theme.accentColor);
+        if (!hasPlayedFirstRevealRef.current) {
+            hasPlayedFirstRevealRef.current = true;
+            animateSourcePageReveal(sectionRef.current, origin);
+        } else {
+            animateSourcePageReveal(contentRef.current, origin);
+        }
+    }, [entry.id, isScene, calm, theme.accentColor]);
 
     // 打开时把焦点交给当前页签，但不从设置、命令面板这些窗口里抢（页面那时开在它们下面）：等它们关掉、焦点空出来再交。
     useEffect(() => {
@@ -93,7 +145,11 @@ export function FoliumHomePage({ entry, extraTabs, account, surfaceProps }: Foli
             if (page) focusHomePageEdge(page, resolveHomePageGuardEdge(guard, event.relatedTarget, page), event.currentTarget);
         }} />;
 
-    return <section ref={sectionRef} data-folium-home-page={entry.id} data-folia-keyboard-window="true"
+    return <motion.section ref={sectionRef} data-folium-home-page={entry.id} data-folia-keyboard-window="true"
+        initial={calm ? false : (isScene ? FOLIA_SCENE_FADE.initial : { opacity: 0 })}
+        animate={isScene ? FOLIA_SCENE_FADE.animate : { opacity: 1 }}
+        exit={calm ? { opacity: 0 } : (isScene ? FOLIA_SCENE_FADE.exit : FOLIA_PANEL_ENTER.exit)}
+        transition={{ duration: calm ? 0 : (isScene ? 0.18 : 0.28), ease: [0.4, 0, 0.2, 1] }}
         aria-label={label} className="absolute inset-0 z-[60] flex min-h-0 flex-col overflow-hidden pt-8 pointer-events-auto"
         style={{ backgroundColor: theme.backgroundColor, color: theme.primaryColor }}
         onKeyDown={event => {
@@ -106,33 +162,67 @@ export function FoliumHomePage({ entry, extraTabs, account, surfaceProps }: Foli
             const delta = resolveHomePageCycleKey(event.nativeEvent);
             if (delta && !event.defaultPrevented && useLibraryHomeSurfaceStore.getState().tabs?.cycleTab?.(delta)) event.preventDefault();
         }}>
+        {!isScene && (
+            <div
+                aria-hidden
+                data-folia-source-underlay="1"
+                className="pointer-events-none absolute inset-0 -z-0"
+                style={{
+                    background: `radial-gradient(62% 120% at 100% 0%, color-mix(in srgb, ${theme.accentColor || '#38bdf8'} 16%, transparent), transparent 72%)`,
+                }}
+            />
+        )}
         {focusGuard('start')}
-        <header className="flex shrink-0 items-center gap-4 px-4 py-3 md:px-8 border-b border-current/10">
+        <header className="relative z-10 flex shrink-0 items-center gap-4 px-4 py-3 md:px-8 border-b border-current/10">
             <button type="button" onClick={closeFoliumHomeTab} title={t('mods.homeBackToLibrary')}
                 aria-label={t('mods.homeBackToLibrary')} className="rounded-full p-2 hover:bg-current/10">
                 <ChevronLeft size={20} />
             </button>
-            <nav className="flex flex-1 flex-wrap items-center gap-1" aria-label={t('mods.homePageNavigation')}>
-                {twoLevel ? nativeSources.groups.map(group => <button key={group.key} type="button" disabled={group.target === null}
+            <nav ref={navSwipeRef} {...navSwipeHandlers}
+                className="ohos-immersive-strip ohos-immersive-clip flex flex-1 flex-wrap touch-pan-y items-center gap-1 rounded-full p-0.5"
+                aria-label={t('mods.homePageNavigation')}>
+                {twoLevel ? nativeSources.groups.map(group => <button key={group.key} type="button" data-folium-nav-item="1"
+                    disabled={group.target === null}
                     title={group.disabledReason || group.label} data-home-group={group.key}
                     onClick={() => { if (group.target) selectNativeHomeTabFromPage(group.target, nativeSources.setTab); }}
-                    className="max-w-[10rem] truncate rounded-full px-3 py-1.5 text-sm opacity-70 hover:opacity-100 disabled:opacity-30">
+                    className="relative z-10 max-w-[10rem] truncate rounded-full px-3 py-1.5 text-sm opacity-70 hover:opacity-100 disabled:opacity-30">
                     {group.label}
-                </button>) : nativeSources.tabs.map(tab => <button key={tab.key} type="button" disabled={Boolean(tab.disabledReason)}
+                </button>) : nativeSources.tabs.map(tab => <button key={tab.key} type="button" data-folium-nav-item="1"
+                    data-folium-tab-key={tab.key}
+                    disabled={Boolean(tab.disabledReason)}
                     title={tab.disabledReason || tab.label} onClick={() => { selectNativeHomeTabFromPage(tab.key, nativeSources.setTab); }}
-                    className="rounded-full px-3 py-1.5 text-sm opacity-70 hover:opacity-100 disabled:opacity-30">
+                    className="relative z-10 rounded-full px-3 py-1.5 text-sm opacity-70 hover:opacity-100 disabled:opacity-30">
                     {tab.label}
                 </button>)}
-                {extraTabs.map(tab => <button key={tab.id} type="button" aria-pressed={tab.active}
+                {extraTabs.map(tab => <button key={tab.id} type="button" data-folium-nav-item="1" data-folium-extra-id={tab.id} aria-pressed={tab.active}
                     ref={tab.active ? activeTabRef : undefined}
-                    onClick={tab.select} className={`rounded-full px-3 py-1.5 text-sm ${tab.active ? 'bg-current/10 font-semibold' : 'opacity-70 hover:opacity-100'}`}>
-                    {tab.label}
+                    onClick={tab.select} className={`relative z-10 rounded-full px-3 py-1.5 text-sm transition-colors ${tab.active ? 'font-semibold opacity-100' : 'opacity-70 hover:opacity-100'}`}>
+                    {tab.active && (
+                        <motion.span
+                            layoutId={navHighlightId}
+                            transition={calm ? { duration: 0 } : { type: 'spring', stiffness: 460, damping: 36, mass: 0.9 }}
+                            className="ohos-immersive-pill absolute inset-0 rounded-full bg-current/12"
+                        />
+                    )}
+                    <span className="relative z-10">{tab.label}</span>
                 </button>)}
             </nav>
         </header>
-        <FoliumMountHost key={entry.id} modId={entry.modId} where={`home tab ${entry.id}`}
-            entryKind="home-tab" entryId={entry.id} mount={entry.def.mount} ctx={ctx} shadow fill
-            theme={foliumTheme} className="flex-1 min-h-0 w-full overflow-auto" />
+        <AnimatePresence mode="wait">
+            <motion.div
+                ref={contentRef}
+                key={entry.id}
+                className="relative z-10 flex min-h-0 flex-1 w-full flex-col"
+                initial={calm ? false : (isScene ? FOLIA_SCENE_FADE.initial : { opacity: 0.85 })}
+                animate={isScene ? FOLIA_SCENE_FADE.animate : { opacity: 1 }}
+                exit={calm ? { opacity: 0 } : (isScene ? FOLIA_SCENE_FADE.exit : { opacity: 0, scale: 1.03 })}
+                transition={{ duration: calm ? 0 : (isScene ? 0.18 : 0.22), ease: FOLIA_PANEL_EASE }}
+            >
+                <FoliumMountHost key={entry.id} modId={entry.modId} where={`home tab ${entry.id}`}
+                    entryKind="home-tab" entryId={entry.id} mount={entry.def.mount} ctx={ctx} shadow fill
+                    theme={foliumTheme} className="flex-1 min-h-0 w-full overflow-auto" />
+            </motion.div>
+        </AnimatePresence>
         {focusGuard('end')}
-    </section>;
+    </motion.section>;
 }

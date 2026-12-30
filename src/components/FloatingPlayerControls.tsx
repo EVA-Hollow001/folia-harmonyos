@@ -41,6 +41,7 @@ import {
 import CompactCapsuleContent from './floating-player/compact/CompactCapsuleContent';
 import { useNowPlayingCardVisibility } from './app/overlays/now-playing-toast/useNowPlayingCardVisibility';
 import { useTransitionBorderCue } from './app/overlays/now-playing-toast/useTransitionBorderCue';
+import { OhosHarmonyCastButton } from './ohos/OhosHarmonyCastButton';
 import './floating-player/bottomDock.css';
 
 export interface TrackNavigation {
@@ -219,8 +220,18 @@ const FloatingPlayerControls: React.FC<FloatingPlayerControlsProps> = ({
         wasMorphedRef.current = isMorphedIntoPalette;
     }, [isMorphedIntoPalette]);
     // 胶囊自己的描边和投影；换按钮的浮层、上方的浮动命令照这个底色做成 capsuleGlass，边沿另用面板那条线。
-    const glassBgExpanded = isDaylight ? 'bg-white/60 border border-white/20 shadow-xl' : 'bg-black/40 border border-white/5';
-    const glassBgCollapsed = isDaylight ? 'bg-white/40 border border-white/20 shadow-lg hover:bg-white/50' : 'bg-black/20 border border-white/5 hover:bg-black/30';
+    const glassBgExpanded = isDaylight ? 'bg-white/60 border border-white/20' : 'bg-black/40 border border-white/5';
+    const glassBgCollapsed = isDaylight ? 'bg-white/40 border border-white/20 hover:bg-white/50' : 'bg-black/20 border border-white/5 hover:bg-black/30';
+    // 沉浸光感：内高光 + 边缘光晕 + 随主题强调色的外发光；只用静态 box-shadow 和顶部渐变，不额外加合成层或 blur。
+    const capsuleGlowStyle: React.CSSProperties = isDaylight
+        ? {
+            boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.85), inset 0 -1px 0 rgba(255,255,255,0.25), inset 0 0 0 1px rgba(255,255,255,0.35), 0 10px 30px rgba(15,23,42,0.12), 0 0 24px color-mix(in srgb, var(--text-accent) 16%, transparent)',
+            backgroundImage: 'linear-gradient(180deg, rgba(255,255,255,0.30) 0%, rgba(255,255,255,0) 55%)',
+        }
+        : {
+            boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.16), inset 0 -1px 0 rgba(255,255,255,0.05), inset 0 0 0 1px rgba(255,255,255,0.08), 0 12px 32px rgba(0,0,0,0.38), 0 0 28px color-mix(in srgb, var(--text-accent) 20%, transparent)',
+            backgroundImage: 'linear-gradient(180deg, rgba(255,255,255,0.10) 0%, rgba(255,255,255,0) 55%)',
+        };
     const trackColor = isDaylight ? 'rgba(0,0,0,0.05)' : 'rgba(255,255,255,0.1)';
     // Button bg logic
     const buttonBg = isDaylight ? { backgroundColor: primaryColor, color: 'var(--bg-color)' } : { backgroundColor: primaryColor, color: 'var(--bg-color)' }; // Keep primary for play button, looks good
@@ -822,8 +833,9 @@ const FloatingPlayerControls: React.FC<FloatingPlayerControlsProps> = ({
                             borderRadius: isCompact ? COMPACT_CAPSULE_RADIUS_PX : undefined,
                             // 多出快捷行那一截的高度（grow 从这里往上展开）：手指 44 一格，鼠标 32，加分隔线和间距。
                             '--compact-quick-h': showTouchQuickActions ? '65px' : '53px',
+                            ...capsuleGlowStyle,
                         } as React.CSSProperties}
-                        className={`backdrop-blur-xl shadow-2xl overflow-hidden relative transition-colors duration-300
+                        className={`backdrop-blur-xl overflow-hidden relative transition-colors duration-300
                             ${isPositioning ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'}
                             ${isCompact
                                 // 紧凑档收起和展开同一个宽度、同一个圆角（展开是圆角卡片，不是更高的胶囊），内边距交给里面的排布。
@@ -1095,6 +1107,7 @@ const ExpandedView: React.FC<ExpandedViewProps> = ({
                     className="col-start-3 row-start-2 justify-self-start sm:justify-self-auto"
                     onCustomize={onCustomizeSecondary}
                 />
+                <OhosHarmonyCastButton isDaylight={isDaylight} />
             </div>
 
             {/* Row 2: Current Time, Progress Bar, Duration */}

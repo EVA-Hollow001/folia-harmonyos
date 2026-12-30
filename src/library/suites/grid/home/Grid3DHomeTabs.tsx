@@ -2,6 +2,7 @@ import React from 'react';
 import { useTranslation } from 'react-i18next';
 import { motion } from 'framer-motion';
 import { PanelsTopLeft } from 'lucide-react';
+import { useOhosSwipeSelect } from '../../../../hooks/useOhosSwipeSelect';
 import type { LibraryHomeGroupView } from '../../../core/home/homeModel.contract';
 import type { LibraryHomeExtraTab } from '../../../core/suite/suite.contract';
 
@@ -31,14 +32,37 @@ export const Grid3DHomeTabs: React.FC<Grid3DHomeTabsProps> = ({
     lattice,
 }) => {
     const { t } = useTranslation();
+    const { ref: stripRef, handlers: stripHandlers } = useOhosSwipeSelect<HTMLDivElement>({
+        axis: 'x',
+        itemSelector: 'button',
+        onSelectByEl: (el) => {
+            const gKey = el.dataset.homeGroup;
+            if (gKey) {
+                const g = groups.find(item => item.key === gKey);
+                if (g && g.target !== null) { onSelectGroup(g); return; }
+            }
+            const extraId = el.dataset.homeExtraTab;
+            if (extraId) {
+                const et = extraTabs?.find(item => item.id === extraId);
+                if (et) { et.select(); return; }
+            }
+            if (el.dataset.stageActive !== undefined && stage.open) { stage.open(); return; }
+            if (el.dataset.testid === 'home-lattice-pill' && lattice) { lattice.open(); return; }
+            el.click();
+        },
+    });
     const navPillBg = isDaylight ? 'bg-black/5' : 'bg-white/10';
     const inactiveText = isDaylight ? 'text-black/60 hover:text-black' : 'text-white/60 hover:text-white';
     const activeText = isDaylight ? 'text-black font-bold' : 'text-black';
 
     return (
-        <div className={`relative ${navPillBg} backdrop-blur-md p-1 rounded-3xl scale-90 md:scale-100 origin-center max-w-full`}>
+        <div
+            ref={stripRef}
+            {...stripHandlers}
+            className={`ohos-immersive-strip ohos-immersive-clip relative touch-pan-y ${navPillBg} backdrop-blur-md p-1 rounded-3xl scale-90 md:scale-100 origin-center max-w-full`}
+        >
             {/* 窄窗口里放不下一行时折成两行（圆角是 3xl：一行时仍是胶囊形）。 */}
-            <div className="inline-flex max-w-full flex-wrap items-center justify-center gap-0" role="navigation">
+            <div className="relative z-10 inline-flex max-w-full flex-wrap items-center justify-center gap-0" role="navigation">
                 {groups.map((group) => {
                     return (
                         <span key={group.key} title={group.disabledReason || group.label} className="inline-flex">
@@ -65,7 +89,7 @@ export const Grid3DHomeTabs: React.FC<Grid3DHomeTabsProps> = ({
                     );
                 })}
                 {extraTabs?.map(tab => (
-                    <button key={tab.id} type="button" onClick={tab.select}
+                    <button key={tab.id} type="button" data-home-extra-tab={tab.id} onClick={tab.select}
                         className={`relative inline-flex items-center justify-center px-4 py-1.5 rounded-full text-xs md:text-sm font-medium whitespace-nowrap ${inactiveText}`}>
                         {tab.label}
                     </button>

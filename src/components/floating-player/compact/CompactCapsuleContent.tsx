@@ -9,6 +9,7 @@ import PlayerControlSlotButton from '../PlayerControlSlotButton';
 import CapsuleQuickActions from '../CapsuleQuickActions';
 import { HifiProgressRow } from '../../hifi/HifiBadge';
 import { useIsHifiRoute } from '../../hifi/useHifiSignalPath';
+import { OhosHarmonyCastButton } from '../../ohos/OhosHarmonyCastButton';
 import type { PlayerControlSlotActionId, PlayerControlSlotContext } from '../playerControlSlotActions';
 import type { TrackNavigation } from '../../FloatingPlayerControls';
 import type { WallLocateAction } from '../../../stores/useBottomDockStore';
@@ -146,6 +147,7 @@ const CompactCapsuleContent: React.FC<CompactCapsuleContentProps> = ({
                 progressLeading={info ? null : locateOnly}
                 renderProgress={variant => progressBar(variant, true)}
                 playButton={playButton('sm')}
+                trailingExtra={<OhosHarmonyCastButton isDaylight={isDaylight} compact />}
                 hasCompanion={hasCompanion}
                 primaryColor={primaryColor}
             />
@@ -225,6 +227,7 @@ const CompactCapsuleContent: React.FC<CompactCapsuleContentProps> = ({
                 />
             )}
             playButton={playButton('sm')}
+            trailingExtra={<OhosHarmonyCastButton isDaylight={isDaylight} compact />}
             hasCompanion={hasCompanion}
         />
     );

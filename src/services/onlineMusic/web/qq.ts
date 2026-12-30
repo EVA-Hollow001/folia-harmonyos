@@ -9,9 +9,15 @@ import { registerFoliumWebSource } from './foliumWebSource';
 // address configured for it (none: the source is listed as not configured); lyrics and song details go through the
 // lyric proxy, and so do the album covers (their host sends no CORS headers).
 
+import { MOBILE_QQ_API_BASE_KEY, isHarmonyMobile, readMobileSourceApiBase } from '../../mobile/harmonyMobileHost';
+import { MOBILE_QQ_INTERNAL_ORIGIN } from '../../mobile/sources/mobileQqLocalApi';
+
 // The configured address. Unit tests set it on process.env (Vite's own env is fixed when a test file loads).
+// On HarmonyOS Mobile, fall back to the built-in backend-free direct protocol when no custom API base is set.
 const getWebApiBase = (): string => (
-    (import.meta.env.MODE !== 'test' ? String(import.meta.env.VITE_QQ_API_BASE || '') : '')
+    readMobileSourceApiBase(MOBILE_QQ_API_BASE_KEY)
+    || (isHarmonyMobile() ? MOBILE_QQ_INTERNAL_ORIGIN : '')
+    || (import.meta.env.MODE !== 'test' ? String(import.meta.env.VITE_QQ_API_BASE || '') : '')
     || (typeof process !== 'undefined' ? (process.env.VITE_QQ_API_BASE || '') : '')
 );
 

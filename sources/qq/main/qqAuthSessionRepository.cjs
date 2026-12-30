@@ -129,6 +129,7 @@ function createQqAuthSessionRepository({ store, safeStorage, platform = process.
         loadFailed = false;
         return keepRefreshableSessions(sessions, now, logger);
       } catch (error) {
+        logger.warn('[QQ API] stored session decrypt failed', { message: error instanceof Error ? error.message : String(error) });
         loadFailed = !encryptionAvailable(safeStorage, platform);
         throw error;
       }

@@ -1,4 +1,5 @@
-import React, { useCallback } from 'react';
+import React, { useCallback, useRef } from 'react';
+import { useTranslation } from 'react-i18next';
 import type { LibraryHomeSurfaceProps } from '../../core/suite/suite.contract';
 import type { LibraryHomeTabKey } from '../../core/home/homeModel.contract';
 import { isOnlineHomeTab } from '../../core/home/homeSources';
@@ -7,12 +8,19 @@ import { useLibraryHomeOnline } from '../../core/home/online/useLibraryHomeOnlin
 import { useLibraryHomeActions } from '../../core/home/useLibraryHomeActions';
 import { useLibraryHomeDirectory } from '../../core/home/useLibraryHomeDirectory';
 import { useLibraryHomeTabsRegistration } from '../../core/home/useLibraryHomeSurfaceRegistration';
+import { useThemeSettingsStore } from '../../../stores/useThemeSettingsStore';
+import { useFoliumRegistryEntries } from '../../../mods/runtime/registry';
+import { closeFoliumHomeTab, homeTabsRegistry, useFoliumHomeTabStore } from '../../../mods/folium/registries/homeTabs';
+import { isFoliumSceneMod } from '../../../mods/runtime/foliumPanelMotion';
+import type { BravaisLayer } from './bravaisLayer';
+import { useBravaisStageStore } from './bravaisStageStore';
 import { setBravaisSearchOpen } from './bravaisHomeUiStore';
 import { useBravaisHomeChrome } from './useBravaisHomeChrome';
 import { BravaisHomeLocal, BravaisHomeNavidrome, BravaisHomeOnline } from './BravaisHomeSources';
 import BravaisHomeExplore from './BravaisHomeExplore';
 import { BravaisHomeNoSources } from './BravaisHomeNotice';
 import BravaisHomeFolia from './BravaisHomeFolia';
+import BravaisHomeMod from './BravaisHomeMod';
 
 // src/library/suites/bravais/BravaisHome.tsx
 // 首页 surface（B9，设计稿 §10.5）：两级页签——缝里一级是组（Folia、当前在线音源、本地、Navidrome），二级是组里的页
@@ -39,6 +47,17 @@ const BravaisHome: React.FC<LibraryHomeSurfaceProps> = (props) => {
         isInteractive,
         declaredActions,
     } = props;
+    const { i18n } = useTranslation();
+    const isDaylight = useThemeSettingsStore(state => state.isDaylight);
+    const modEntries = useFoliumRegistryEntries(homeTabsRegistry);
+    const activeModId = useFoliumHomeTabStore(state => state.activeId);
+    const activeSeamMod = modEntries.find(e => e.id === activeModId && !isFoliumSceneMod(e.modId, e.id)) ?? null;
+    const preservedItemsRef = useRef<BravaisLayer['items']>([]);
+    const currentStageHome = useBravaisStageStore.getState().home;
+    if (!activeSeamMod && currentStageHome && currentStageHome.layer.items.length > 0) {
+        preservedItemsRef.current = currentStageHome.layer.items;
+    }
+
     const sources = useLibraryHomeSources({ account, user, playlists, cloudPlaylist, navidromeEnabled, folia: true });
     const { tab, setTab, tabs, groups, noOnlineSources, online } = sources;
     const onlineList = useLibraryHomeOnline(homeResources, sources);
@@ -96,7 +115,18 @@ const BravaisHome: React.FC<LibraryHomeSurfaceProps> = (props) => {
             aria-hidden
             className="pointer-events-none absolute inset-0"
         >
-            {tab === 'folia' ? (
+            {activeSeamMod ? (
+                <BravaisHomeMod
+                    chrome={chrome}
+                    isInteractive={isInteractive}
+                    entry={activeSeamMod}
+                    theme={props.theme}
+                    isDaylight={isDaylight}
+                    locale={i18n.language}
+                    preservedItems={preservedItemsRef.current}
+                    onClose={closeFoliumHomeTab}
+                />
+            ) : tab === 'folia' ? (
                 <BravaisHomeFolia
                     {...common}
                     meta={tabLabel('folia')}

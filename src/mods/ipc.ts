@@ -20,6 +20,19 @@ import type {
     ModsListPayload,
     ModExportProgress,
 } from './types';
+import { isHarmonyMobile } from '../services/mobile/harmonyMobileHost';
+import {
+    mobileInstallModFromPickedZip,
+    mobileInvokeModNetFetch,
+    mobileInvokeModSecrets,
+    mobileInvokeModStorage,
+    mobileListMods,
+    mobileSetModEnabled,
+    mobileUninstallMod,
+    notifyMobileModsReload,
+    subscribeMobileModSecretChanges,
+    subscribeMobileModsState,
+} from '../services/mobile/mobileModsBridge';
 
 // src/mods/ipc.ts
 // Typed access to the preload bridge under window.electron.mods. Every call
@@ -28,7 +41,7 @@ import type {
 
 const bridge = (): NonNullable<typeof window.electron>['mods'] => window.electron?.mods;
 
-export const isModsBridgeAvailable = (): boolean => Boolean(window.electron?.mods);
+export const isModsBridgeAvailable = (): boolean => Boolean(window.electron?.mods || isHarmonyMobile());
 
 const EMPTY_PAYLOAD: ModsListPayload = {
     mods: [],
@@ -40,6 +53,7 @@ const EMPTY_PAYLOAD: ModsListPayload = {
 export const listMods = async (): Promise<ModsListPayload> => {
     const api = bridge();
     if (!api) {
+        if (isHarmonyMobile()) return mobileListMods();
         return EMPTY_PAYLOAD;
     }
     try {
@@ -93,6 +107,7 @@ export const reportModsStartAlive = async (): Promise<void> => {
 export const setModEnabled = async (modId: string, enabled: boolean): Promise<ModSetEnabledResult> => {
     const api = bridge();
     if (!api) {
+        if (isHarmonyMobile()) return mobileSetModEnabled(modId, enabled);
         return { ok: false, error: 'no-electron-bridge', mods: [] };
     }
     const response = await api.setModEnabled(modId, enabled);
@@ -106,6 +121,7 @@ export const setModEnabled = async (modId: string, enabled: boolean): Promise<Mo
 export const reloadMods = async (): Promise<ModRuntimeInfo[]> => {
     const api = bridge();
     if (!api) {
+        if (isHarmonyMobile()) return notifyMobileModsReload();
         return [];
     }
     const response = await api.reloadMods();
@@ -131,7 +147,8 @@ export const invokeModStorage = async (
     key?: string,
     value?: unknown,
 ): Promise<{ ok: boolean; result?: unknown; error?: string }> =>
-    bridge()?.invokeModStorage(modId, operation, key, value) ?? { ok: false, error: 'no-electron-bridge' };
+    bridge()?.invokeModStorage(modId, operation, key, value)
+    ?? (isHarmonyMobile() ? mobileInvokeModStorage(modId, operation, key, value) : { ok: false, error: 'no-electron-bridge' });
 
 /**
  * Folium 1.7: a mod's `secret` settings values, kept in the main process (electron/modSystem/modSecrets.cjs).
@@ -144,7 +161,8 @@ export const invokeModSecrets = async (
     key?: string | readonly string[],
     value?: string | null,
 ): Promise<{ ok: boolean; result?: unknown; error?: string }> =>
-    bridge()?.invokeModSecrets(modId, operation, key, value) ?? { ok: false, error: 'no-electron-bridge' };
+    bridge()?.invokeModSecrets(modId, operation, key, value)
+    ?? (isHarmonyMobile() ? mobileInvokeModSecrets(modId, operation, key, value) : { ok: false, error: 'no-electron-bridge' });
 
 /** folium.net.fetch: runs in the main process (permission `net.fetch`). */
 export const invokeModNetFetch = async (
@@ -152,7 +170,8 @@ export const invokeModNetFetch = async (
     url: string,
     init: unknown,
 ): Promise<{ ok: boolean; result?: unknown; error?: string }> =>
-    bridge()?.invokeModNetFetch(modId, url, init) ?? { ok: false, error: 'no-electron-bridge' };
+    bridge()?.invokeModNetFetch(modId, url, init)
+    ?? (isHarmonyMobile() ? mobileInvokeModNetFetch(modId, url, init) : { ok: false, error: 'no-electron-bridge' });
 
 /** folium.ui.pickFile: native open dialog; resolves to a session folia-mod:// URL or null. */
 export const invokeModPickFile = async (
@@ -213,7 +232,9 @@ export const installModFromZip = async (
 /** Installs a mod from a .zip the main process asks the user for (Settings → Sources). */
 export const installModFromPickedZip = async (): Promise<{ ok: boolean; id?: string; error?: string }> => {
     const response = await bridge()?.installModFromPickedZip?.();
-    return response ?? { ok: false, error: 'no-electron-bridge' };
+    if (response) return response;
+    if (isHarmonyMobile()) return mobileInstallModFromPickedZip();
+    return { ok: false, error: 'no-electron-bridge' };
 };
 
 /** Bytes a mod keeps on disk (data and cache); disabled mods included, broken entries refused. */
@@ -229,7 +250,8 @@ export const clearModCache = async (modId: string): Promise<ModClearCacheResult>
 };
 
 export const subscribeModsState = (callback: (mods: ModRuntimeInfo[]) => void): (() => void) =>
-    bridge()?.onModsStateChanged(callback) ?? (() => {});
+    bridge()?.onModsStateChanged(callback)
+    ?? (isHarmonyMobile() ? subscribeMobileModsState(callback) : (() => {}));
 
 export const subscribeExportProgress = (callback: (progress: ModExportProgress) => void): (() => void) =>
     bridge()?.onExportProgress(callback) ?? (() => {});
@@ -243,7 +265,8 @@ export const subscribeModRpcMessages = (callback: (message: ModRpcMessage) => vo
 
 /** Folium 1.7: a mod's `secret` value was saved or cleared, by anyone; the key only. */
 export const subscribeModSecretChanges = (callback: (change: ModSecretChange) => void): (() => void) =>
-    bridge()?.onModSecretChanged?.(callback) ?? (() => {});
+    bridge()?.onModSecretChanged?.(callback)
+    ?? (isHarmonyMobile() ? subscribeMobileModSecretChanges(callback) : (() => {}));
 
 // ---- Folium 2.0 (plan §5.3): the sources' states. "Settings → Sources" (S8) is drawn on these. ----
 
@@ -365,7 +388,8 @@ type ModsAnswer = { ok: boolean; error?: string; mods?: ModRuntimeInfo[] };
 
 /** Moves a mod of the user mods folder to the trash after a native confirmation. */
 export const uninstallMod = async (modId: string): Promise<ModsAnswer> => (
-    await bridge()?.uninstallMod?.(modId) ?? { ok: false, error: 'no-electron-bridge' }
+    await bridge()?.uninstallMod?.(modId)
+    ?? (isHarmonyMobile() ? mobileUninstallMod(modId) : { ok: false, error: 'no-electron-bridge' })
 );
 
 /** Lets mods whose `folia` range only ran out above load anyway (one native confirmation for all of them). */

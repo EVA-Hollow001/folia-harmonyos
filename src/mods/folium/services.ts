@@ -74,8 +74,82 @@ export interface FoliumHostActions {
 
 let hostActions: FoliumHostActions | null = null;
 
+interface NativeHidBridgeResult {
+    ok: boolean;
+    action: string;
+    volume?: number;
+    muted?: boolean;
+    error?: string;
+}
+
+const installNativeHidBridge = (actions: FoliumHostActions | null) => {
+    if (typeof window === 'undefined') return;
+    const win = window as unknown as {
+        __foliaNativeHidBridge?: {
+            dispatch: (action: string, meta?: Record<string, unknown>) => NativeHidBridgeResult;
+            getVolume: () => { volume: number; muted: boolean };
+        };
+    };
+    if (!actions) {
+        delete win.__foliaNativeHidBridge;
+        return;
+    }
+    win.__foliaNativeHidBridge = {
+        getVolume: () => actions.getVolume(),
+        dispatch: (rawAction: string, meta?: Record<string, unknown>) => {
+            const action = String(rawAction || '').trim();
+            try {
+                if (action === 'toggle-play') {
+                    actions.toggle();
+                    return { ok: true, action };
+                }
+                if (action === 'play') {
+                    actions.play();
+                    return { ok: true, action };
+                }
+                if (action === 'pause' || action === 'stop') {
+                    actions.pause();
+                    return { ok: true, action };
+                }
+                if (action === 'next') {
+                    actions.next();
+                    return { ok: true, action };
+                }
+                if (action === 'previous') {
+                    actions.previous();
+                    return { ok: true, action };
+                }
+                if (action === 'toggle-mute') {
+                    const cur = actions.getVolume();
+                    const nextMuted = !cur.muted;
+                    actions.setMuted(nextMuted);
+                    actions.toast(nextMuted ? '已静音' : `音量 ${Math.round(cur.volume * 100)}%`, 'info', 900);
+                    return { ok: true, action, volume: cur.volume, muted: nextMuted };
+                }
+                if (action === 'volume-up' || action === 'volume-down') {
+                    const cur = actions.getVolume();
+                    const rawStep = meta && typeof meta.step === 'number' && Number.isFinite(meta.step) ? Math.abs(meta.step) : 0.05;
+                    const step = Math.min(0.2, Math.max(0.01, rawStep));
+                    const delta = action === 'volume-up' ? step : -step;
+                    const nextVol = Math.max(0, Math.min(1, Math.round((cur.volume + delta) * 100) / 100));
+                    if (cur.muted && action === 'volume-up' && nextVol > 0) {
+                        actions.setMuted(false);
+                    }
+                    actions.setVolume(nextVol);
+                    actions.toast(`音量 ${Math.round(nextVol * 100)}%`, 'info', 900);
+                    return { ok: true, action, volume: nextVol, muted: action === 'volume-up' ? false : cur.muted };
+                }
+                return { ok: false, action, error: `unknown-action:${action}` };
+            } catch (e) {
+                return { ok: false, action, error: e instanceof Error ? e.message : String(e) };
+            }
+        },
+    };
+};
+
 export const registerFoliumHostActions = (actions: FoliumHostActions | null) => {
     hostActions = actions;
+    installNativeHidBridge(actions);
 };
 
 /** Folium 2.0 (runtime/sourceSwitches.ts): pauses the App's playback, as its pause button does; nothing before the App registered. */

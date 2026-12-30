@@ -7,6 +7,8 @@ import { SettingsKitThemeContext } from '../modal/settings/kit/kitTheme';
 import { SheetLayerContext } from '../shared/Sheet';
 import TitlebarDragZone from '../TitlebarDragZone';
 import WindowControls from '../WindowControls';
+import OhosFloatingRemoteOverlay from '../remote/OhosFloatingRemoteOverlay';
+import OhosBlurBackdrop from '../ohos/OhosBlurBackdrop';
 import ClickThroughMediaControls from './ClickThroughMediaControls';
 import ClickThroughPinButton from './ClickThroughPinButton';
 import type { TransportButtonAction } from './playback/bridges/useTransportCommandRefs';
@@ -96,7 +98,8 @@ const AppShell: React.FC<AppShellProps> = ({
     const uiZoom = useDesktopSettingsStore(state => resolveUiZoomFactor(state.uiZoomEnabled, state.uiZoomStep));
     const windowControlsExtent = resolveWindowControlsExtent({
         hasFullscreenButton: hasFullscreenTitlebarButton,
-        nativeTrafficLights,
+        // 未知时按“不是原生红绿灯”处理，保持原有宽度预留；确认是原生后下一帧再让位。
+        nativeTrafficLights: nativeTrafficLights === true,
         side: titlebarSide,
         zoom: uiZoom,
     });
@@ -181,6 +184,9 @@ const AppShell: React.FC<AppShellProps> = ({
     }, [useCustomWindowRadius]);
 
     const shouldApplyWindowRadius = useCustomWindowRadius && !isWindowMaximized && !isWindowFullscreen;
+    const isOhosNativeBlurOverlay = window.electron?.platform === 'openharmony'
+        && !useCustomWindowRadius
+        && appStyle.backgroundColor === 'transparent';
     const areTitlebarControlsVisible = isTitlebarRevealed || alwaysShowMainWindowTitlebar;
     // 播放页顶栏模糊背景：浅色主题压在深色画面上时，标题栏按钮看不清，开了就给播放页也垫上主页那层磨砂底。
     // 跟着按钮一起出现（悬停顶部或「始终显示标题栏控制按钮」），点击穿透时按钮都藏了，底也不画。
@@ -218,12 +224,16 @@ const AppShell: React.FC<AppShellProps> = ({
             className="fixed inset-0 w-full h-full flex flex-col overflow-hidden font-sans transition-colors duration-500"
             style={{
                 ...appStyle,
+                ...(isOhosNativeBlurOverlay
+                    ? { backgroundColor: 'transparent' }
+                    : null),
                 // 左上角有窗口按钮时（自绘的靠左，或带系统红绿灯），墙面左上角那一排（返回、刷新、分区）下移 28px 让开，见 WallBackButton.css。
                 ...(usesCustomWindowChrome && (leftControls || nativeTrafficLights) ? { '--window-buttons-drop': '28px' } : null),
                 borderRadius: shouldApplyWindowRadius ? resolveWindowCornerRadius(window.electron?.platform ?? '') : undefined,
                 boxShadow: showTransparentWindowBorder ? 'inset 0 0 0 1px rgba(255,255,255,0.24)' : undefined,
             }}
         >
+            <OhosBlurBackdrop isDaylight={isDaylight} />
             {usesCustomWindowChrome && (
                 <div className="absolute top-0 left-0 right-0 z-[9999] h-8 pointer-events-none">
                     {shouldRenderTitlebarBackdrop && (
@@ -317,6 +327,7 @@ const AppShell: React.FC<AppShellProps> = ({
             </SettingsKitThemeContext.Provider>
             {/* Dialogs are drawn here: after every page and window of the app, inside its colour variables. */}
             <div ref={setSheetLayer} />
+            <OhosFloatingRemoteOverlay />
         </div>
     );
 };

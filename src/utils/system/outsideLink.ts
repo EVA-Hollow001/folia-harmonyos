@@ -16,5 +16,10 @@ export const openOutsideLink = async (url: string): Promise<void> => {
         await window.electron.openExternalUrl(url);
         return;
     }
+    const mobile = (window as unknown as { foliaMobile?: { openExternal?: (u: string) => Promise<unknown> } }).foliaMobile;
+    if (mobile?.openExternal) {
+        await mobile.openExternal(url);
+        return;
+    }
     window.open(url, '_blank', 'noopener,noreferrer');
 };

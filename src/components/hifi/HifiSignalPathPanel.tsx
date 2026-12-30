@@ -3,10 +3,12 @@ import { BadgeCheck, BadgeInfo, CircleHelp, Merge, TriangleAlert, type LucideIco
 import { useTranslation } from 'react-i18next';
 import type { HifiSignalPath, HifiSignalStage, HifiSignalStageStatus, HifiSignalVerdict } from '../../types/hifi';
 import { useHifiTrackStore } from '../../services/hifi/hifiTrackStore';
+import { useAudioSettingsStore } from '../../stores/useAudioSettingsStore';
 import { useHifiSettingsStore } from '../../stores/useHifiSettingsStore';
 import { usePlaybackStore } from '../../stores/usePlaybackStore';
+import { setStatusMessage } from '../../stores/useStatusMessageStore';
 import { WebAudioSignalPath } from './WebAudioSignalPath';
-import Sheet from '../shared/Sheet';
+import Sheet, { SheetButton } from '../shared/Sheet';
 import { useHifiPanelStore } from './hifiPanelStore';
 import { HifiSystemFootnote, HifiSystemReport } from './HifiSystemReport';
 import {
@@ -21,7 +23,7 @@ import {
     verdictTitle,
 } from './hifiSignalText';
 import { useHifiOutputProbe } from './useHifiOutputProbe';
-import { readHifiPlatform, useHifiSignalPath, useHifiTrackDeferred, useIsHifiRoute } from './useHifiSignalPath';
+import { readHifiPlatform, useHifiSignalPath, useHifiTrackDeferred, useIsHifiEqualizerWebFallback, useIsHifiRoute } from './useHifiSignalPath';
 
 // src/components/hifi/HifiSignalPathPanel.tsx
 // HiFi 信号链路面板：顶上一行大字说结论（原生直通 / 经 DoP 原生输出 DSD / 采样率直通（经 PipeWire）/ 已转换 /
@@ -128,6 +130,7 @@ const HifiSignalPathPanel: React.FC = () => {
     const isOpen = useHifiPanelStore(state => state.isSignalPathOpen);
     const close = useHifiPanelStore(state => state.closeSignalPath);
     const isHifiRoute = useIsHifiRoute();
+    const isHifiEqFallback = useIsHifiEqualizerWebFallback();
     const path = useHifiSignalPath();
     const deferred = useHifiTrackDeferred();
     const songName = useHifiTrackStore(state => state.current?.song.name ?? null);
@@ -135,11 +138,33 @@ const HifiSignalPathPanel: React.FC = () => {
     const origin = useHifiTrackStore(state => state.current?.origin ?? state.sourceSpec?.origin ?? null);
     const audioDevice = useHifiSettingsStore(state => state.audioDevice);
     const audioDeviceLabel = useHifiSettingsStore(state => state.audioDeviceLabel);
+    const bypassReplayGain = useHifiSettingsStore(state => state.bypassReplayGain);
+    const setBypassReplayGain = useHifiSettingsStore(state => state.setBypassReplayGain);
+    const bypassEqualizer = useHifiSettingsStore(state => state.bypassEqualizer);
+    const setBypassEqualizer = useHifiSettingsStore(state => state.setBypassEqualizer);
+    const eqEnabled = useAudioSettingsStore(state => state.audioEqualizerSettings.enabled);
+    const handleSetAudioEqualizerEnabled = useAudioSettingsStore(state => state.handleSetAudioEqualizerEnabled);
 
     useHifiOutputProbe(isOpen);
 
     const look = path ? (isValuePreservingPath(path) ? VALUE_PRESERVING_LOOK : VERDICT_LOOK[path.verdict]) : null;
     const deviceLabel = path && audioDeviceLabel && path.output.device === audioDevice ? audioDeviceLabel : null;
+
+    const handleToggleHifiEq = () => {
+        if (bypassEqualizer) {
+            setBypassEqualizer(false);
+            if (!eqEnabled) handleSetAudioEqualizerEnabled(true);
+            setStatusMessage({ type: 'info', text: '已切换至 32-bit 浮点 Web Audio 链路以启用 EQ' });
+        } else {
+            setBypassEqualizer(true);
+        }
+    };
+
+    const footerNote = isHifiRoute
+        ? `HiFi 下${bypassEqualizer ? '绕过均衡器与音效' : '已允许启用 EQ（开启后自动切 Web Audio）'}，${bypassReplayGain ? '绕过 ReplayGain' : '已启用 ReplayGain'}；同时绕过淡入淡出和智能过渡。`
+        : isHifiEqFallback
+            ? '当前因启用均衡器（EQ / AI EQ）自动经 32-bit 浮点 Web Audio 链路播放；内置 libmpv 未编入多段 EQ 滤镜。'
+            : t('hifi.web.note');
 
     // 一直画同一个 Sheet，关上时它还能带着最后的内容退场。
     return (
@@ -149,7 +174,21 @@ const HifiSignalPathPanel: React.FC = () => {
             size="m"
             title={t(isHifiRoute ? 'hifi.signal.title' : 'hifi.web.title')}
             subtitle={(isHifiRoute ? songName : webSongName) ?? undefined}
-            footerNote={t(isHifiRoute ? 'hifi.signal.bypassedNote' : 'hifi.web.note')}
+            footerNote={footerNote}
+            footer={isHifiRoute ? (
+                <div className="flex items-center gap-2">
+                    <SheetButton onClick={() => setBypassReplayGain(!bypassReplayGain)}>
+                        {bypassReplayGain ? 'HiFi 启用 ReplayGain' : 'HiFi 绕过 ReplayGain'}
+                    </SheetButton>
+                    <SheetButton onClick={handleToggleHifiEq}>
+                        {bypassEqualizer ? 'HiFi 启用 EQ' : 'HiFi 绕过 EQ'}
+                    </SheetButton>
+                </div>
+            ) : isHifiEqFallback ? (
+                <SheetButton onClick={() => setBypassEqualizer(true)}>
+                    切回 HiFi 直通（绕过 EQ）
+                </SheetButton>
+            ) : undefined}
         >
             {!isHifiRoute && <WebAudioSignalPath />}
             {path && look && (

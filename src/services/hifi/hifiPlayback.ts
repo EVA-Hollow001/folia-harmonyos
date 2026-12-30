@@ -1,5 +1,6 @@
 import type { SongResult } from '../../types';
 import type { HifiEngineState, PlaybackRoute } from '../../types/hifi';
+import { useAudioSettingsStore } from '../../stores/useAudioSettingsStore';
 import { useHifiSettingsStore } from '../../stores/useHifiSettingsStore';
 import { setAudioSrc, setPlaybackRoute, usePlaybackStore } from '../../stores/usePlaybackStore';
 import { getPlaybackSongKey } from '../../utils/appPlaybackGuards';
@@ -16,6 +17,7 @@ import {
     withoutRouteGuard,
 } from './hifiRouteGuard';
 import { createSourceKey } from './hifiSourceResponder';
+import { setHifiSpectrumSource } from './hifiSpectrumTap';
 import { applyHifiClock, applyHifiEngineState } from './hifiTrackDriver';
 import {
     deferHifiLoad,
@@ -68,6 +70,13 @@ export type BeginHifiTrackOptions = {
     stillWanted?: () => boolean;
 };
 
+/** 是否因“允许 HiFi 启用 EQ + 均衡器总开关开启”而需要走 Web Audio EQ 链路。 */
+export const isHifiEqualizerRoutingToWeb = (): boolean => {
+    const settings = useHifiSettingsStore.getState();
+    if (settings.bypassEqualizer) return false;
+    return useAudioSettingsStore.getState().audioEqualizerSettings.enabled === true;
+};
+
 /** 一首本地或 Navidrome 歌曲该走哪套引擎，按设置、运行时、熔断和本次会话的回落记录判定。 */
 export const hifiRouteFor = (kind: 'local' | 'navidrome', songKey: string): PlaybackRoute => {
     const settings = useHifiSettingsStore.getState();
@@ -79,6 +88,7 @@ export const hifiRouteFor = (kind: 'local' | 'navidrome', songKey: string): Play
         runtimeAvailable: engine.runtime?.available === true,
         circuitOpen: engine.circuitOpen,
         forcedWeb: hifiEngine.isSongForcedWeb(songKey),
+        equalizerActive: isHifiEqualizerRoutingToWeb(),
     });
 };
 
@@ -139,6 +149,7 @@ const adoptRunningTrack = (
         { positionSec: snapshot.positionSec, paused: snapshot.paused, durationSec: snapshot.durationSec },
         { loadState: 'ready' },
     );
+    setHifiSpectrumSource(source);
     applyHifiEngineState(snapshot);
     loadSourceSpec(attempt, source);
     // 上一个窗口排在它后面的下一首：那个文件登记在上一个窗口里，这个窗口读不到它。撤掉，这个窗口自己再排。
@@ -172,6 +183,8 @@ export const beginHifiTrack = async ({
     stillWanted = () => true,
 }: BeginHifiTrackOptions): Promise<BeginHifiTrackOutcome> => {
     const songKey = getPlaybackSongKey(song);
+    // 频谱旁路：把这一首的可分析源交给离线 PCM 分析（后台解码，不阻塞起播）。
+    setHifiSpectrumSource(source);
     // 认领在第一个 await 之前同步落定：onPlay* 紧接着写播放器状态，桥据此把它摆回“在放”。
     const promoted = useHifiTrackStore.getState().current;
     if (promoted?.promotedByGapless && promoted.songKey === songKey && promoted.origin === source.kind && isHifiRoute()) {

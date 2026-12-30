@@ -17,6 +17,10 @@ import { onTrackProfile } from '../../../../services/automix/profileService';
 import { onPlayWrapped } from '../../../../services/volumeBalance/balanceMeter';
 import { createBalancePlay } from '../../../../services/volumeBalance/balancePlay';
 import { onBalanceRecord } from '../../../../services/volumeBalance/balanceRecords';
+import { getBalanceRecord, loadBalanceRecord, typicalGains } from '../../../../services/volumeBalance/balanceRecords';
+import { chooseBalance, typicalGainDb } from '../../../../services/volumeBalance/balanceRules';
+import { toFiniteNumber } from '../../../../utils/replayGain';
+import { getPlaybackSourceRef } from '../../../../utils/appPlaybackGuards';
 import { sayStatusResult } from '../../../../stores/useStatusMessageStore';
 import { useAudioSettingsStore } from '../../../../stores/useAudioSettingsStore';
 import { setPlayerState, setReplayGainAppliedDb, setReplayGainEstimated } from '../../../../stores/usePlaybackStore';
@@ -105,7 +109,7 @@ export function usePlaybackAudioBridge({
 
     // Recalculates source-specific gain after the audio graph or playback settings become ready.
     const applyReplayGain = useCallback(() => {
-        if (!currentSong || !gainNodeRef.current || !audioContextRef.current) return;
+        if (!currentSong) return;
 
         let replayGainInfo: ReplayGainInfo | undefined;
         const localSongId = (currentSong as SongResult & { localRef?: { songId: string } }).localRef?.songId;
@@ -131,6 +135,40 @@ export function usePlaybackAudioBridge({
             replayGainInfo = currentSong.replayGain;
         }
 
+        const hasWebAudio = Boolean(gainNodeRef.current && audioContextRef.current);
+        if (!hasWebAudio) {
+            // HiFi 直通或音频图尚未建立时，也同步计算增益并写入 store，供 mpv 实时下发。
+            if (replayGainMode === 'off') {
+                balancePlayRef.current!.reset();
+                setReplayGainAppliedDb(0);
+                setReplayGainEstimated(false);
+                return;
+            }
+            if (replayGainMode === 'auto') {
+                void loadBalanceRecord(currentSong);
+                const record = getBalanceRecord(currentSong);
+                const source = getPlaybackSourceRef(currentSong);
+                const trackGain = toFiniteNumber(replayGainInfo?.trackGain);
+                const choice = chooseBalance({
+                    file: record?.file,
+                    played: record?.played,
+                    tag: (source.kind === 'local' || source.kind === 'navidrome') && trackGain !== undefined
+                        ? { gainDb: trackGain, peak: toFiniteNumber(replayGainInfo?.trackPeak) }
+                        : null,
+                    platformDb: source.kind === 'online' ? trackGain ?? null : null,
+                    typicalDb: typicalGainDb(typicalGains()),
+                });
+                setReplayGainAppliedDb(choice?.effectiveGainDb ?? 0);
+                setReplayGainEstimated(choice?.estimated ?? false);
+                return;
+            }
+            balancePlayRef.current!.reset();
+            setReplayGainEstimated(false);
+            const calculation = calculateReplayGain(replayGainInfo, replayGainMode);
+            setReplayGainAppliedDb(calculation.effectiveGainDb);
+            return;
+        }
+
         try {
             // Onto the deck rather than the shared output: loudness compensation is a per-track
             // value, so during a blend the two decks legitimately need different ones.
@@ -141,7 +179,7 @@ export function usePlaybackAudioBridge({
                     song: currentSong,
                     info: replayGainInfo,
                     chain: activeChain,
-                    context: audioContextRef.current,
+                    context: audioContextRef.current!,
                     transitionAudible: isTransitionAudibleRef.current?.() ?? false,
                 });
                 // With no deck to take it nothing is applied, and the last song's figure must not stay shown.
@@ -153,7 +191,7 @@ export function usePlaybackAudioBridge({
             setReplayGainEstimated(false);
             const calculation = calculateReplayGain(replayGainInfo, replayGainMode);
             if (activeChain) {
-                rampGain(audioContextRef.current, activeChain.replayGain, calculation.linearGain, 0.1);
+                rampGain(audioContextRef.current!, activeChain.replayGain, calculation.linearGain, 0.1);
                 setReplayGainAppliedDb(calculation.effectiveGainDb);
             }
 

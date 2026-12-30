@@ -1,4 +1,4 @@
-import React, { useCallback, useLayoutEffect, useRef } from 'react';
+import React, { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { MotionValue, useMotionValueEvent } from 'framer-motion';
 import { FoliumProgressButtons, FoliumProgressLayers, useFoliumProgressContext } from '../mods/folium/registries/progress';
 import { getProgressFillStep, getProgressFillStepFraction } from './progressFillStep';
@@ -64,6 +64,8 @@ const ProgressBar: React.FC<ProgressBarProps> = ({
     const timeRef = useRef<HTMLSpanElement>(null);
     const inputRef = useRef<HTMLInputElement>(null);
     const isDraggingRef = useRef(false);
+    // 拖动/滑动的视觉反馈（轨道放大、光晕、拖动圆点）用一次性的状态切换，不随每帧移动写 React 状态。
+    const [isDragging, setIsDragging] = useState(false);
     const lastDisplayedSecondRef = useRef<number | null>(null);
     const lastInputSecondRef = useRef<number | null>(null);
     const trackDeviceWidthRef = useRef(0);
@@ -163,14 +165,16 @@ const ProgressBar: React.FC<ProgressBarProps> = ({
     const handleSeekStart = (e: React.PointerEvent<HTMLInputElement>) => {
         if (disabled) return;
         isDraggingRef.current = true;
+        setIsDragging(true);
         e.currentTarget.setPointerCapture(e.pointerId);
         onSeekStart?.();
     };
 
     const handleSeekEnd = (e: React.PointerEvent<HTMLInputElement>) => {
+        isDraggingRef.current = false;
+        setIsDragging(false);
         if (disabled) return;
         const value = Number(e.currentTarget.value);
-        isDraggingRef.current = false;
         updateUI(value, true);
         onSeek(value);
         onSeekEnd?.();
@@ -178,6 +182,7 @@ const ProgressBar: React.FC<ProgressBarProps> = ({
 
     const handleSeekCancel = () => {
         isDraggingRef.current = false;
+        setIsDragging(false);
         updateUI(currentTime.get(), true);
         onSeekEnd?.();
     };
@@ -211,8 +216,9 @@ const ProgressBar: React.FC<ProgressBarProps> = ({
             </span>
 
             <div
-                className={`relative flex-1 flex items-center group bg-[var(--folium-progress-track)] ${isLine ? 'h-[3px]' : 'h-1.5'} ${edgeStyle === 'rounded' ? 'rounded-sm md:rounded-full' : ''} ${disabled ? 'cursor-not-allowed opacity-60' : 'cursor-pointer'}`}
+                className={`relative flex-1 flex items-center group bg-[var(--folium-progress-track)] transition-transform duration-150 ${isLine ? 'h-[3px]' : 'h-1.5'} ${edgeStyle === 'rounded' ? 'rounded-sm md:rounded-full' : ''} ${disabled ? 'cursor-not-allowed opacity-60' : 'cursor-pointer'} ${isDragging ? 'scale-y-[1.75]' : ''}`}
                 data-folium-part="progress.track"
+                style={isDragging ? { boxShadow: '0 0 0 3px color-mix(in srgb, var(--folium-progress-fill) 20%, transparent), 0 0 14px color-mix(in srgb, var(--folium-progress-fill) 45%, transparent)' } : undefined}
             >
                 <div
                     ref={progressRef}
@@ -244,6 +250,19 @@ const ProgressBar: React.FC<ProgressBarProps> = ({
                         className="absolute top-1/2 left-0 w-3 h-3 -translate-x-1/2 -translate-y-1/2 rounded-full opacity-0 bg-[var(--folium-progress-fill)]"
                         data-folium-part="progress.thumb"
                     />
+                    {/* 拖动/滑动时跟随当前位置的光晕圆点：按下的瞬间放大，松手淡出。 */}
+                    <div
+                        aria-hidden="true"
+                        className="absolute top-1/2 left-0 pointer-events-none rounded-full bg-[var(--folium-progress-fill)]"
+                        style={{
+                            width: 12,
+                            height: 12,
+                            transform: `translate(-50%, -50%) scale(${isDragging ? 1.2 : 0.6})`,
+                            opacity: isDragging ? 1 : 0,
+                            transition: 'transform 150ms ease, opacity 150ms ease',
+                            boxShadow: '0 0 0 4px color-mix(in srgb, var(--folium-progress-fill) 22%, transparent), 0 0 14px var(--folium-progress-fill)',
+                        }}
+                    />
                 </div>
                 <input
                     ref={inputRef}
@@ -258,7 +277,9 @@ const ProgressBar: React.FC<ProgressBarProps> = ({
                     onInput={handleInput}
                     onChange={() => { }} // React requires this
                     onClick={(e) => e.stopPropagation()}
-                    className={`absolute w-full opacity-0 ${isLine ? 'inset-x-0 -top-1.5 h-[calc(100%+12px)]' : 'inset-0 h-full'} ${disabled ? 'cursor-not-allowed' : 'cursor-pointer'}`}
+                    // 触屏横向滑 seek：禁止浏览器把手势当滚动/缩放而触发 pointercancel；长按也不弹菜单打断拖动。
+                    onContextMenu={(e) => e.preventDefault()}
+                    className={`absolute w-full opacity-0 touch-none select-none ${isLine ? 'inset-x-0 -top-1.5 h-[calc(100%+12px)]' : 'inset-0 h-full'} ${disabled ? 'cursor-not-allowed' : 'cursor-pointer'}`}
                 />
                 <SongNoteMarks duration={duration} onSeek={onSeek} disabled={disabled} />
                 <FoliumProgressLayers ctx={foliumCtx} />

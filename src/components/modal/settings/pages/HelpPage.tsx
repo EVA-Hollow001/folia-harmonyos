@@ -26,6 +26,8 @@ import ContributorsWindow from '../../../contributors/ContributorsWindow';
 
 const REPOSITORY_URL = 'https://github.com/chthollyphile/folia-major';
 const REPOSITORY_NAME = 'chthollyphile/folia-major';
+const OHOS_CUSTOM_AUTHOR = 'Jay Chan';
+const OHOS_DONATE_URL = 'https://37s5l35j0gcrt26nxtv.traesite.cn/';
 const BUILD_KIND = getBuildKind();
 const VERSION_INFO = (__DOCKER_STACK_VERSION__
     ? `${__APP_VERSION_LABEL__} v${__APP_VERSION__} · Stack ${__DOCKER_STACK_VERSION__} · ${__COMMIT_HASH__}`
@@ -114,7 +116,25 @@ const HelpPage: React.FC<HelpPageProps> = ({ onOpenReleaseNotes, onOpenAiHelp, o
 
     return (
         <>
-            <div className={`${COLUMNS_CLASS} mt-5 gap-y-3`}>
+            <div className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-xl bg-[color-mix(in_srgb,var(--st-accent)_12%,var(--st-card))] px-4 py-3.5 shadow-[0_0_0_1px_color-mix(in_srgb,var(--st-accent)_30%,var(--st-line))]">
+                <div className="min-w-0 flex-1 basis-[200px]">
+                    <div className="text-sm font-semibold leading-5 text-[color:var(--st-t1)]">
+                        Folia HarmonyOS 定制版 · {OHOS_CUSTOM_AUTHOR}
+                    </div>
+                    <div className="mt-0.5 text-xs leading-[18px] text-[color:var(--st-t2)]">
+                        HarmonyOS 定制构建 · {OHOS_CUSTOM_AUTHOR} · 永久免费、无广告、无内购
+                    </div>
+                </div>
+                <div className="flex shrink-0 flex-wrap items-center gap-2">
+                    <CopyButton text={OHOS_DONATE_URL} />
+                    <Button variant="primary" onClick={() => openOutsideLink(OHOS_DONATE_URL)}>
+                        支持 Folia HarmonyOS 定制
+                        <ExternalLink size={12} />
+                    </Button>
+                </div>
+            </div>
+
+            <div className={`${COLUMNS_CLASS} mt-3 gap-y-3`}>
                 <Tile
                     testId="help-release-notes"
                     icon={Sparkles}
@@ -187,6 +207,18 @@ const HelpPage: React.FC<HelpPageProps> = ({ onOpenReleaseNotes, onOpenAiHelp, o
                         {REPOSITORY_NAME}
                         <ExternalLink size={12} />
                     </Button>
+                </Row>
+                <Row label="鸿蒙定制署名">
+                    <span className="text-sm font-semibold text-[color:var(--st-t1)]">{OHOS_CUSTOM_AUTHOR}</span>
+                </Row>
+                <Row label="支持 Folia HarmonyOS 定制" hint={OHOS_DONATE_URL}>
+                    <span className="inline-flex items-center gap-2">
+                        <CopyButton text={OHOS_DONATE_URL} />
+                        <Button variant="quiet" onClick={() => openOutsideLink(OHOS_DONATE_URL)}>
+                            打开打赏页
+                            <ExternalLink size={12} />
+                        </Button>
+                    </span>
                 </Row>
                 {HAS_CONTRIBUTORS && (
                     <Row label={iconLabel(Users, t('help.contributors'))} onClick={openContributors} />

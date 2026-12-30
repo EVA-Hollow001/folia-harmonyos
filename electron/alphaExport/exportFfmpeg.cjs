@@ -118,6 +118,17 @@ const createExportFfmpegResolver = ({
             checked.push({ path: manualPath, problem: result.problem, version: result.version });
             logger.warn?.(`[VideoExportFfmpeg] the chosen ffmpeg cannot export transparent video (${result.problem}); searching instead`);
         }
+        if (process.platform === 'openharmony' && global.__ohosFfmpegBridge?.isAvailable?.()) {
+            const st = global.__ohosFfmpegBridge.getStatus();
+            if (st && st.available) {
+                logger.info?.(`[VideoExportFfmpeg] using HarmonyOS embedded encoder ${st.version} (${st.backend})`);
+                return {
+                    available: true, source: 'auto', path: st.path, version: st.version,
+                    formats: Array.isArray(st.formats) ? st.formats : ['qtrle'],
+                    manualPath, manualProblem, checked, candidates: [st.path],
+                };
+            }
+        }
         const candidates = listAutoCandidates();
         for (const candidate of candidates) {
             if (!exists(candidate)) continue;

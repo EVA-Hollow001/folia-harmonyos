@@ -103,6 +103,7 @@ export const verdictDescription = (path: HifiSignalPath, t: TFunction, platform:
         // PipeWire 没报设备的采样率：不推断它重采样了。
         if (path.system && path.system.deviceRate === null) return t('hifi.signal.verdictDesc.sharedMixerUnknownRate');
         if (path.system) return t('hifi.signal.verdictDesc.sharedMixerPipewire');
+        if (platform === 'openharmony') return '鸿蒙 ohaudio 输出与系统其他应用共用音频混音服务（支持通知/多应用同时发声）；48 kHz 音源通常无损透传，其他采样率可能由系统混音器重采样。';
         if (platform === 'linux') return t('hifi.signal.verdictDesc.sharedMixerLinux');
         if (path.output.exclusive) return t('hifi.signal.verdictDesc.sharedMixerExclusiveOn');
     }
@@ -321,6 +322,9 @@ export const describeStage = (
         return t(origin === 'navidrome' ? 'hifi.signal.transportNavidrome' : 'hifi.signal.transportLocal');
     }
     if (stage.id === 'process' && stage.status === 'bypassed') return t('hifi.signal.processBypassed');
+    if (stage.id === 'process' && stage.status === 'converted' && stage.detail?.includes('ReplayGain')) {
+        return '已应用 ReplayGain 回放增益（可切换为绕过以保持位精确）';
+    }
     if (stage.id === 'output' && stage.status !== 'unknown') {
         // 只看这一级实际有没有经过系统混音器，不看独占开关：PipeWire、PulseAudio 开着独占也照样混音，
         // ALSA 的 hw: 直连关着独占也不经过混音器。Linux 上没有独占这回事，不经过混音器就是直连了设备。

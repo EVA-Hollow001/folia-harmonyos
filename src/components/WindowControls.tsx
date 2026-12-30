@@ -21,8 +21,11 @@ export default function WindowControls({
     const [isMaximized, setIsMaximized] = useState(false);
     const [isFullscreen, setIsFullscreen] = useState(false);
     const useNativeMacFullscreenButton = usePlayerChromeSettingsStore(state => state.useNativeMacFullscreenButton);
-    // 窗口带系统红绿灯时，最小化/最大化/关闭由系统接管，这里只剩遥控和全屏。
+    // 三态：null 还没问过窗口，先不画自绘按钮（可能和系统红绿灯并存成两个关闭键）；
+    // false 才由这里接管最小化/最大化/关闭；true 交给系统，这里只剩遥控和全屏。
     const nativeTrafficLights = useNativeTrafficLights();
+    const showDrawnStandardControls = nativeTrafficLights === false;
+    const controlsKnown = nativeTrafficLights !== null;
     const electron = window.electron;
     const isMac = electron?.platform === 'darwin';
     const usesNativeFullscreen = isMac && (useNativeMacFullscreenButton || isFullscreen);
@@ -94,7 +97,7 @@ export default function WindowControls({
             <Radio size={15} />
         </button>
     );
-    const fullscreenControl = hideFullscreenButton ? null : (
+    const fullscreenControl = hideFullscreenButton || !controlsKnown ? null : (
         <button
             className={btnClass}
             tabIndex={standardControlsVisible ? 0 : -1}
@@ -157,8 +160,8 @@ export default function WindowControls({
             } as React.CSSProperties}
         >
             {side === 'left'
-                ? <>{!nativeTrafficLights && <>{closeControl}{minimizeControl}{maximizeControl}</>}{fullscreenControl}{remoteControl}</>
-                : <>{remoteControl}{fullscreenControl}{!nativeTrafficLights && <>{minimizeControl}{maximizeControl}{closeControl}</>}</>}
+                ? <>{showDrawnStandardControls && <>{closeControl}{minimizeControl}{maximizeControl}</>}{fullscreenControl}{remoteControl}</>
+                : <>{remoteControl}{fullscreenControl}{showDrawnStandardControls && <>{minimizeControl}{maximizeControl}{closeControl}</>}</>}
         </div>
     );
 }

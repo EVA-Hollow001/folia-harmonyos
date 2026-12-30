@@ -1,6 +1,7 @@
 import React, { useId } from 'react';
 import { motion } from 'framer-motion';
 import { useReducedMotionFor } from '../../../../hooks/useReducedMotionFor';
+import { useOhosSwipeSelect } from '../../../../hooks/useOhosSwipeSelect';
 import { pillChromeClassesFor as gridChromeClassesFor } from '../../../../components/shared/pillChrome';
 
 // src/library/suites/grid/home/GridViewTabs.tsx
@@ -46,9 +47,23 @@ export const GridViewTabs: React.FC<GridViewTabsProps> = ({ tabs, isDaylight, on
     const calm = useReducedMotionFor('uiMicroMotion');
     const transition = calm ? { duration: 0 } : SPRING;
     const chrome = gridChromeClassesFor(isDaylight);
+    const { ref: stripRef, handlers: stripHandlers } = useOhosSwipeSelect<HTMLDivElement>({
+        axis: 'x',
+        itemSelector: 'button[data-grid-view-tab]',
+        onSelectByEl: (el) => {
+            const tabId = el.dataset.gridViewTab;
+            const found = tabs.find(item => item.id === tabId);
+            if (found && !found.disabled && !found.active) { found.onClick(); return; }
+            el.click();
+        },
+    });
 
     return (
-        <div className={`pointer-events-auto flex h-7 items-center rounded-full p-0.5 backdrop-blur-md ${chrome.pill}`}>
+        <div
+            ref={stripRef}
+            {...stripHandlers}
+            className={`ohos-immersive-strip ohos-immersive-clip pointer-events-auto flex h-7 touch-pan-y items-center rounded-full p-0.5 backdrop-blur-md ${chrome.pill}`}
+        >
             {onOpenMap && (
                 <button
                     type="button"

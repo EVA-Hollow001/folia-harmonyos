@@ -4,6 +4,7 @@ import { getPlaybackSongKey } from '../../utils/appPlaybackGuards';
 import { hifiEngine } from './hifiEngine';
 import { isHifiRoute } from './hifiRouteGuard';
 import { createSourceKey } from './hifiSourceResponder';
+import { setHifiSpectrumSource } from './hifiSpectrumTap';
 import { loadSourceSpec, retireHifiSourceKey, toSourceRequest, type HifiTrackSource } from './hifiTrackLoad';
 import { nextHifiAttempt, showHifiTrack, useHifiTrackStore, type HifiNextTrack } from './hifiTrackStore';
 
@@ -131,6 +132,8 @@ export const promoteHifiNextIfStarted = (state: HifiEngineState): boolean => {
     if (!slot || !current || current.trackKey === slot.trackKey) return false;
     const attempt = nextHifiAttempt();
     const { source, ...track } = slot;
+    // 频谱旁路：无缝接上的这一首也换上它的可分析源。
+    setHifiSpectrumSource(source);
     showHifiTrack(
         { ...track, promotedByGapless: true },
         { positionSec: state.positionSec, paused: state.paused, durationSec: state.durationSec },

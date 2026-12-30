@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useSyncExternalStore } from 'react';
+import { useEffect, useMemo, useRef, useSyncExternalStore } from 'react';
 import { getI18n } from 'react-i18next';
 import { useFoliumRegistryEntries } from '../../../mods/runtime/registry';
 import { closeFoliumHomeTab, homeTabsRegistry, selectFoliumHomeTab, useFoliumHomeTabStore } from '../../../mods/folium/registries/homeTabs';
@@ -6,6 +6,7 @@ import { resolveFoliumLabel } from '../../../mods/params/params';
 import type { LibraryHomeExtraTab } from '../../../library/core/suite/suite.contract';
 import type { LibraryHomeTabKey } from '../../../library/core/home/homeModel.contract';
 import { useLibraryHomeSurfaceStore } from '../../../library/core/home/useLibraryHomeSurfaceStore';
+import { useHomeLayoutSettingsStore } from '../../../stores/useHomeLayoutSettingsStore';
 import { useSearchNavigationStore } from '../../../stores/useSearchNavigationStore';
 
 // src/components/app/home/useFoliumHomeNavigation.ts
@@ -33,6 +34,21 @@ export function useFoliumHomeNavigation() {
             select: () => { selectFoliumHomeTab(entry.id); } })), [activeId, entries, language]);
     const activeEntry = entries.find(entry => entry.id === activeId) ?? null;
     const pageOpen = activeEntry !== null;
+    const appliedStartupModRef = useRef(false);
+    // 启动默认首页为模组主页（mod:<tabId>）时，等条目注册完成自动切过去一次。
+    useEffect(() => {
+        if (appliedStartupModRef.current) return;
+        const startupTab = useHomeLayoutSettingsStore.getState().startupHomeTab;
+        if (!startupTab.startsWith('mod:')) {
+            appliedStartupModRef.current = true;
+            return;
+        }
+        const targetId = startupTab.slice(4);
+        const match = entries.find(entry => entry.id === targetId);
+        if (!match) return;
+        appliedStartupModRef.current = true;
+        selectFoliumHomeTab(match.id);
+    }, [entries]);
     // Native commands continue to select the original music-source tabs, dismissing an owned page.
     // 只在有页面开着时监听。监听挂在外壳（而不是 FoliumHomePage）上：首页在播放页下整个藏起时页面组件已经卸载，
     // 这时命令面板选原生页签只会写 homeViewTab（首页 surface 不在，没有页签句柄），回到首页仍要看到选的那个页签。

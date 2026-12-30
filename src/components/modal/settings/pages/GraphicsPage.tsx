@@ -13,6 +13,7 @@ import { LYRIC_RENDER_SCALES } from '../../../../utils/lyricRenderQuality';
 import { lyricAntialiasChoices, lyricRenderScaleChoices } from '../../../visualizer/renderQuality/LyricRenderQualityRows';
 import { NATIVE_BLUR_SUPPORTED } from '../../../../utils/nativeBlurSupport';
 import { openPerfCheck } from '../../../perfCheck/openPerfCheck';
+import { setStatusMessage } from '../../../../stores/useStatusMessageStore';
 import { Button, Group, Link, Reveal, Row, Segmented, Toggle, option, useSettingsKitTheme, type SettingsGroupDef, type SettingsOptionDef } from '../kit';
 import { GpuPreferenceRow } from './graphics/GpuPreferenceRow';
 import { useSettingsPage } from './settingsPageContext';
@@ -34,6 +35,7 @@ const IS_LINUX = typeof navigator !== 'undefined' && navigator.userAgent.toLower
 
 /** The render GPU choice only does something in the Windows desktop app (electron/gpuPreference.cjs). */
 const IS_WINDOWS_DESKTOP = typeof window !== 'undefined' && window.electron?.platform === 'win32';
+const IS_OPENHARMONY = typeof window !== 'undefined' && window.electron?.platform === 'openharmony';
 
 const PERFORMANCE: SettingsGroupDef = { id: 'graphicsPerformance', titleKey: 'options.labPerformanceSection' };
 const MOTION: SettingsGroupDef = { id: 'graphicsMotion', titleKey: 'options.reduceMotionSection' };
@@ -118,14 +120,28 @@ const GraphicsPage: React.FC = () => {
                     <Toggle checked={theme.homeBackgroundOff} onChange={theme.setHomeBackgroundOff} />
                 </Row>
                 {!IS_LINUX && (
-                    <Row
-                        option={O.nativeBlur}
-                        hint={t(NATIVE_BLUR_SUPPORTED ? 'options.enablePlayerPageNativeBlurHint' : 'options.enablePlayerPageNativeBlurUnsupported')}
-                        note={t('options.enablePlayerPageNativeBlurDesc')}
-                        disabled={!NATIVE_BLUR_SUPPORTED}
-                    >
-                        <Toggle checked={nativeBlur} disabled={!NATIVE_BLUR_SUPPORTED} onChange={enabled => (enabled ? setNativeBlurAsking(true) : setNativeBlur(false))} />
-                    </Row>
+                    <>
+                        <Row
+                            option={O.nativeBlur}
+                            hint={IS_OPENHARMONY
+                                ? '鸿蒙 Electron 窗口受底层限制暂不支持透出桌面轮廓，开启后将启用零损耗「封面柔焦磨砂」背景'
+                                : t(NATIVE_BLUR_SUPPORTED ? 'options.enablePlayerPageNativeBlurHint' : 'options.enablePlayerPageNativeBlurUnsupported')}
+                            note={IS_OPENHARMONY
+                                ? '提示：当前鸿蒙 Electron 窗口（XComponent）底层不透明，无法像 Windows / macOS 那样透出后方桌面；如需透出桌面的系统级毛玻璃，后续请使用 ArkUI 原生壳版本。'
+                                : t('options.enablePlayerPageNativeBlurDesc')}
+                            disabled={!NATIVE_BLUR_SUPPORTED}
+                        >
+                            <Toggle checked={nativeBlur} disabled={!NATIVE_BLUR_SUPPORTED} onChange={enabled => (enabled ? setNativeBlurAsking(true) : setNativeBlur(false))} />
+                        </Row>
+                        {IS_OPENHARMONY && (
+                            <Reveal when={nativeBlur}>
+                                <Row
+                                    sub
+                                    notice="鸿蒙版提示：当前已启用「封面柔焦磨砂」背景（Electron 底层暂不支持透出桌面轮廓，静态离屏柔焦不会黑屏也不拖慢帧率）。"
+                                />
+                            </Reveal>
+                        )}
+                    </>
                 )}
                 <Row option={O.frameRate} hint={t('options.visualizerFrameRateDesc')}>
                     <Toggle
@@ -199,12 +215,17 @@ const GraphicsPage: React.FC = () => {
             <ConfirmDialog
                 isOpen={nativeBlurAsking}
                 isDaylight={isDaylight}
-                title={t('options.nativeBlurConfirmTitle')}
-                description={t('options.nativeBlurConfirmDesc')}
-                confirmText={t('options.nativeBlurConfirmAction')}
+                title={IS_OPENHARMONY ? '鸿蒙版毛玻璃效果说明' : t('options.nativeBlurConfirmTitle')}
+                description={IS_OPENHARMONY
+                    ? '受当前鸿蒙 Electron 窗口底层（XComponent）不透明限制，开启后无法透出系统桌面轮廓。已为您自动改用零损耗「封面柔焦磨砂」背景替代播放页动态背景，如需恢复原动态背景随时关闭即可。'
+                    : t('options.nativeBlurConfirmDesc')}
+                confirmText={IS_OPENHARMONY ? '我知道了，启用柔焦磨砂' : t('options.nativeBlurConfirmAction')}
                 onConfirm={() => {
                     setNativeBlur(true);
                     setNativeBlurAsking(false);
+                    if (IS_OPENHARMONY) {
+                        setStatusMessage({ type: 'info', text: '鸿蒙版提示：Electron 窗口暂不支持透出桌面，已启用封面柔焦磨砂背景' });
+                    }
                 }}
                 onClose={() => setNativeBlurAsking(false)}
             />

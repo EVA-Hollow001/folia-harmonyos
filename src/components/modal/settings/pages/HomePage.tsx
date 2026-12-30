@@ -13,9 +13,22 @@ import { isGridLibraryActive, useIsGridLibraryActive } from '../../../../library
 import { hasLibrarySuiteChoice } from '../../../../library/registry';
 import { omni } from '../../../../services/onlineMusic/omni';
 import { useGridViewSettingsStore } from '../../../../stores/useGridViewSettingsStore';
-import { useHomeLayoutSettingsStore } from '../../../../stores/useHomeLayoutSettingsStore';
+import { useHomeLayoutSettingsStore, type StartupHomeTab } from '../../../../stores/useHomeLayoutSettingsStore';
+import { useLibraryStore } from '../../../../stores/useLibraryStore';
 import { useOnlineProviderAccountStore } from '../../../../stores/useOnlineProviderAccountStore';
 import { SCRATCHPAD_HANDLE_STYLE_LABEL_KEYS, SCRATCHPAD_HANDLE_STYLES, useScratchpadSettingsStore } from '../../../../stores/useScratchpadSettingsStore';
+import { useFoliumRegistryEntries } from '../../../../mods/runtime/registry';
+import { homeTabsRegistry } from '../../../../mods/folium/registries/homeTabs';
+import { resolveFoliumLabel } from '../../../../mods/params/params';
+import {
+    DEFAULT_SPLASH_CUSTOMIZATION,
+    compressImageFileToDataUrl,
+    previewSplashOverlay,
+    readSplashCustomization,
+    writeSplashCustomization,
+    type SplashCustomization,
+    type SplashMode,
+} from '../../../../services/splashCustomization';
 import { Button, Chips, Group, PictureChoice, Reveal, Row, Segmented, Slider, Toggle, option, type SettingsGroupDef, type SettingsOptionDef } from '../kit';
 import { BRAVAIS_WALL_OPTIONS, BravaisWallGroup } from './BravaisWallGroup';
 import { GridCardsPreview, HomeCardStylePicture, ScratchpadHandleStylePicture } from './pictures';
@@ -39,6 +52,8 @@ const SCRATCHPAD: SettingsGroupDef = { id: 'scratchpadSettings', titleKey: 'opti
 
 const O = {
     suite: option(SUITE, 'librarySuiteChoice', 'options.librarySuite'),
+    startupHomeTab: option(HOME, 'startupHomeTab', 'options.startupHomeTab'),
+    splashMode: option(HOME, 'splashMode', 'options.splashMode'),
     tabs: option(HOME, 'homeTabsVisibility', 'options.homeTabsVisibility'),
     tabFolia: option(HOME, 'showHomeTabFolia', 'options.showHomeTabFolia'),
     onlineTabs: option(HOME, 'homeOnlineTabsVisibility', 'options.homeOnlineTabsVisibility'),
@@ -63,10 +78,34 @@ export const OPTIONS: SettingsOptionDef[] = [...Object.values(O), ...BRAVAIS_WAL
 const percent = (value: number) => `${Math.round(value * 100)}%`;
 
 const HomePage: React.FC = () => {
-    const { t } = useTranslation();
+    const { t, i18n } = useTranslation();
     const activeSuiteId = useActiveLibrarySuiteId();
     const isGridActive = useIsGridLibraryActive();
+    const navidromeEnabled = useLibraryStore(state => state.navidromeEnabled);
+    const modHomeEntries = useFoliumRegistryEntries(homeTabsRegistry);
+    const [splashCfg, setSplashCfg] = React.useState<SplashCustomization>(() => readSplashCustomization());
+    const fileInputRef = React.useRef<HTMLInputElement | null>(null);
+    const updateSplash = React.useCallback((patch: Partial<SplashCustomization>) => {
+        setSplashCfg(prev => {
+            const next = { ...prev, ...patch };
+            writeSplashCustomization(next);
+            return next;
+        });
+    }, []);
+    const handlePickSplashBg = React.useCallback(async (e: React.ChangeEvent<HTMLInputElement>) => {
+        const file = e.target.files?.[0];
+        e.target.value = '';
+        if (!file) return;
+        try {
+            const compressed = await compressImageFileToDataUrl(file, 1280, 0.82);
+            updateSplash({ bgImage: compressed, mode: 'custom' });
+        } catch {
+            // ignore bad image
+        }
+    }, [updateSplash]);
     const home = useHomeLayoutSettingsStore(useShallow(state => ({
+        startupHomeTab: state.startupHomeTab,
+        setStartupHomeTab: state.handleSetStartupHomeTab,
         tabFolia: state.showHomeTabFolia,
         tabPlaylist: state.showHomeTabPlaylist,
         tabRadio: state.showHomeTabRadio,
@@ -123,6 +162,140 @@ const HomePage: React.FC = () => {
             <BravaisWallGroup />
 
             <Group def={HOME}>
+                <Row
+                    option={O.startupHomeTab}
+                    label="启动默认首页"
+                    hint="选择每次打开 Folia 时默认进入的页面（含内置页签、直达播放页与任意已注册主页模组）。"
+                >
+                    <div className="flex flex-col gap-2 w-full">
+                        <Segmented<StartupHomeTab>
+                            value={home.startupHomeTab}
+                            options={[
+                                { value: 'last', label: '上次打开' },
+                                { value: 'navidrome', label: 'Navidrome', disabled: !navidromeEnabled },
+                                { value: 'folia', label: 'Folia' },
+                                { value: 'playlist', label: '在线歌单' },
+                                { value: 'local', label: '本地曲库' },
+                                { value: 'player', label: '播放页' },
+                            ]}
+                            onChange={home.setStartupHomeTab}
+                        />
+                        {modHomeEntries.length > 0 && (
+                            <div className="flex flex-wrap gap-1.5 pt-1">
+                                {modHomeEntries.map(entry => {
+                                    const key = `mod:${entry.id}`;
+                                    const active = home.startupHomeTab === key;
+                                    const label = resolveFoliumLabel(entry.def.label, i18n.language ?? '', entry.name);
+                                    return (
+                                        <button
+                                            key={key}
+                                            type="button"
+                                            onClick={() => home.setStartupHomeTab(key)}
+                                            className={`px-2.5 py-1 rounded-full text-xs border transition-colors ${active ? 'bg-white/20 border-white/40 text-white' : 'bg-white/5 border-white/10 text-white/70 hover:bg-white/10'}`}
+                                        >
+                                            {label}
+                                        </button>
+                                    );
+                                })}
+                            </div>
+                        )}
+                    </div>
+                </Row>
+                <Row
+                    option={O.splashMode}
+                    label="开屏画面"
+                    hint="默认保持官方四色 F 拼块动画（精准卡满一轮淡出）；也可自定义文字与背景图，或选择秒进。"
+                >
+                    <div className="flex flex-col gap-2.5 w-full">
+                        <div className="flex flex-wrap items-center gap-2">
+                            <Segmented<SplashMode>
+                                value={splashCfg.mode}
+                                options={[
+                                    { value: 'default', label: '默认动画' },
+                                    { value: 'custom', label: '自定义开屏' },
+                                    { value: 'skip', label: '跳过秒进' },
+                                ]}
+                                onChange={(mode) => updateSplash({ mode })}
+                            />
+                            <Button variant="quiet" onClick={() => previewSplashOverlay(splashCfg)}>
+                                预览开屏
+                            </Button>
+                            <Button
+                                variant="quiet"
+                                icon={RotateCcw}
+                                onClick={() => {
+                                    const def = { ...DEFAULT_SPLASH_CUSTOMIZATION };
+                                    setSplashCfg(def);
+                                    writeSplashCustomization(def);
+                                }}
+                            >
+                                恢复默认
+                            </Button>
+                        </div>
+                        <Reveal when={splashCfg.mode === 'custom'}>
+                            <div className="flex flex-col gap-2 pt-1">
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                    <input
+                                        type="text"
+                                        value={splashCfg.title}
+                                        onChange={(e) => updateSplash({ title: e.target.value })}
+                                        placeholder="开屏主标题（如 Folia）"
+                                        className="px-2.5 py-1.5 rounded-lg text-xs bg-white/5 border border-white/15 text-white outline-none"
+                                    />
+                                    <input
+                                        type="text"
+                                        value={splashCfg.subtitle}
+                                        onChange={(e) => updateSplash({ subtitle: e.target.value })}
+                                        placeholder="开屏副标题（如 HarmonyOS 定制版）"
+                                        className="px-2.5 py-1.5 rounded-lg text-xs bg-white/5 border border-white/15 text-white outline-none"
+                                    />
+                                </div>
+                                <div className="flex flex-wrap items-center gap-2">
+                                    <input
+                                        type="text"
+                                        value={splashCfg.bgImage.startsWith('data:') ? '' : splashCfg.bgImage}
+                                        onChange={(e) => updateSplash({ bgImage: e.target.value })}
+                                        placeholder="背景图片 URL（或点击右侧上传本地图片）"
+                                        className="flex-1 min-w-[180px] px-2.5 py-1.5 rounded-lg text-xs bg-white/5 border border-white/15 text-white outline-none"
+                                    />
+                                    <input
+                                        ref={fileInputRef}
+                                        type="file"
+                                        accept="image/*"
+                                        onChange={handlePickSplashBg}
+                                        className="hidden"
+                                    />
+                                    <Button variant="quiet" onClick={() => fileInputRef.current?.click()}>
+                                        上传图片
+                                    </Button>
+                                    {splashCfg.bgImage && (
+                                        <Button variant="quiet" onClick={() => updateSplash({ bgImage: '' })}>
+                                            清除背景
+                                        </Button>
+                                    )}
+                                </div>
+                                <div className="flex items-center justify-between gap-3">
+                                    <span className="text-xs text-white/70 shrink-0">背景透明度</span>
+                                    <div className="flex-1 max-w-[220px]">
+                                        <Slider
+                                            value={splashCfg.bgOpacity}
+                                            min={0}
+                                            max={1}
+                                            step={0.05}
+                                            onChange={(v) => updateSplash({ bgOpacity: v })}
+                                            format={percent}
+                                        />
+                                    </div>
+                                    <span className="text-xs text-white/70 shrink-0 ml-2">显示 F 拼块</span>
+                                    <Toggle
+                                        checked={splashCfg.showLogoBlocks}
+                                        onChange={(v) => updateSplash({ showLogoBlocks: v })}
+                                    />
+                                </div>
+                            </div>
+                        </Reveal>
+                    </div>
+                </Row>
                 {/* The home tabs come in two levels, and so do these: the first row is the groups that can be hidden (the
                     online group goes when all of its pages are off, Navidrome follows its own switch), the second the
                     pages of the online group. Each is a chip, named and ordered as the home screen has them. The stored

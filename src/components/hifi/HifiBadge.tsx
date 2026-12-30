@@ -1,10 +1,10 @@
-import React from 'react';
-import { BadgeCheck, BadgeInfo, CircleHelp, Merge, TriangleAlert, type LucideIcon } from 'lucide-react';
+import React, { useLayoutEffect, useRef, useState } from 'react';
+import { BadgeCheck, BadgeInfo, CircleHelp, Merge, SlidersHorizontal, TriangleAlert, type LucideIcon } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { HifiSignalVerdict } from '../../types/hifi';
 import { openHifiSignalPath } from './hifiPanelStore';
 import { formatHifiBadge, isValuePreservingPath, signalPathTone, type HifiVerdictTone } from './hifiSignalText';
-import { useHifiSignalPath, useHifiTrackDeferred } from './useHifiSignalPath';
+import { useHifiSignalPath, useHifiTrackDeferred, useIsHifiEqualizerWebFallback } from './useHifiSignalPath';
 
 // src/components/hifi/HifiBadge.tsx
 // 播放胶囊进度条旁的 HiFi 小牌子：结论加输出格式，如「HiFi · 原生直通 · 96 kHz / 24 bit」，点一下打开信号链路面板。
@@ -42,16 +42,66 @@ const VERDICT_ICON: Record<HifiSignalVerdict, LucideIcon> = {
 };
 
 /**
- * 小牌子按所在那一行（@container）有多宽换长短，不看窗口宽度：胶囊最宽也就 32rem，窗口再宽这一行也只有三百来像素。
+ * 小牌子按所在那一行有多宽换长短，不看窗口宽度：胶囊最宽也就 32rem，窗口再宽这一行也只有三百来像素。
  * 不到 24rem 只写图标加 HiFi，24–28rem 写「HiFi · 结论」，28rem 起才带上格式。读屏软件总是听到全称。
+ * 用 ResizeObserver 量所在行的宽度只渲染匹配的那一档文本（容器查询变体在本项目没有启用，
+ * 三档同时显示会叠在一起）。
  */
+type HifiBadgeTier = 'chip' | 'short' | 'full';
+const HIFI_BADGE_CHIP_MAX_WIDTH_PX = 24 * 16;
+const HIFI_BADGE_SHORT_MAX_WIDTH_PX = 28 * 16;
+const resolveHifiBadgeTier = (width: number): HifiBadgeTier => (
+    width < HIFI_BADGE_CHIP_MAX_WIDTH_PX ? 'chip' : width < HIFI_BADGE_SHORT_MAX_WIDTH_PX ? 'short' : 'full'
+);
+
 const HifiBadge: React.FC<HifiBadgeProps> = ({ isDaylight = false, disabled = false }) => {
     const { t, i18n } = useTranslation();
     const path = useHifiSignalPath();
+    const isHifiEqFallback = useIsHifiEqualizerWebFallback();
     const deferred = useHifiTrackDeferred();
+    const buttonRef = useRef<HTMLButtonElement | null>(null);
+    const [tier, setTier] = useState<HifiBadgeTier>('chip');
+
+    useLayoutEffect(() => {
+        if (!path) return undefined;
+        const button = buttonRef.current;
+        const container = button?.parentElement;
+        if (!container) return undefined;
+        const measure = () => setTier(resolveHifiBadgeTier(container.getBoundingClientRect().width));
+        measure();
+        if (typeof ResizeObserver === 'undefined') {
+            window.addEventListener('resize', measure);
+            return () => window.removeEventListener('resize', measure);
+        }
+        const observer = new ResizeObserver((entries) => {
+            const entry = entries[0];
+            if (entry) setTier(resolveHifiBadgeTier(entry.contentRect.width));
+        });
+        observer.observe(container);
+        return () => observer.disconnect();
+    }, [path]);
 
     if (!path) {
-        return null;
+        if (!isHifiEqFallback) {
+            return null;
+        }
+        const eqTone = TONE_CLASS.accent[isDaylight ? 'day' : 'night'];
+        return (
+            <button
+                type="button"
+                aria-haspopup="dialog"
+                aria-label="HiFi 均衡器模式（Web Audio 32-bit 浮点）"
+                disabled={disabled}
+                onClick={(event) => {
+                    event.stopPropagation();
+                    openHifiSignalPath();
+                }}
+                className={`flex min-w-0 items-center gap-1 overflow-hidden whitespace-nowrap rounded-md px-1.5 py-0.5 text-[10px] font-semibold leading-4 tabular-nums transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${eqTone}`}
+            >
+                <SlidersHorizontal size={11} strokeWidth={2.2} aria-hidden className="shrink-0" />
+                <span className="truncate">HiFi · EQ</span>
+            </button>
+        );
     }
 
     const { text, shortText, chipText } = formatHifiBadge(path, t, i18n.language, { deferred });
@@ -61,6 +111,7 @@ const HifiBadge: React.FC<HifiBadgeProps> = ({ isDaylight = false, disabled = fa
 
     return (
         <button
+            ref={buttonRef}
             type="button"
             aria-haspopup="dialog"
             aria-label={t('hifi.player.badgeAria', { badge: text })}
@@ -72,10 +123,10 @@ const HifiBadge: React.FC<HifiBadgeProps> = ({ isDaylight = false, disabled = fa
             }}
             className={`flex min-w-0 items-center gap-1 overflow-hidden whitespace-nowrap rounded-md px-1.5 py-0.5 text-[10px] font-semibold leading-4 tabular-nums transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${tone}`}
         >
-            {Icon && <Icon size={11} strokeWidth={2.4} aria-hidden className="shrink-0 @sm:hidden" />}
-            <span className="truncate @sm:hidden">{chipText}</span>
-            <span className="hidden truncate @sm:block @md:hidden">{shortText}</span>
-            <span className="hidden truncate @md:block">{text}</span>
+            {Icon && tier === 'chip' && <Icon size={11} strokeWidth={2.4} aria-hidden className="shrink-0" />}
+            <span className="truncate">
+                {tier === 'chip' ? chipText : tier === 'short' ? shortText : text}
+            </span>
         </button>
     );
 };
@@ -94,7 +145,7 @@ type HifiProgressRowProps = {
  * 共 88px，条本身至少 72px），小牌子在更窄的地方自己截断，挤不掉进度条。
  */
 export const HifiProgressRow: React.FC<HifiProgressRowProps> = ({ className, isDaylight, disabled, children }) => (
-    <div className={`${className} @container flex items-center gap-2`}>
+    <div className={`${className} flex items-center gap-2`}>
         <div className="min-w-40 flex-1">{children}</div>
         <HifiBadge isDaylight={isDaylight} disabled={disabled} />
     </div>

@@ -13,6 +13,7 @@ import BravaisListPanel, { type BravaisPanelActions } from './BravaisListPanel';
 import BravaisSeamFormView from './BravaisSeamFormView';
 import BravaisSeamHome from './BravaisSeamHome';
 import BravaisSeamHomeWide from './BravaisSeamHomeWide';
+import BravaisSeamHomeMod from './BravaisSeamHomeMod';
 import BravaisSeamSearch from './BravaisSeamSearch';
 import BravaisDirectoryPanel from './BravaisDirectoryPanel';
 import BravaisSeamArtist from './BravaisSeamArtist';
@@ -189,6 +190,7 @@ const BravaisSeamContent: React.FC<BravaisSeamContentProps> = ({ variant, row = 
         case 'home': return <BravaisSeamHome layer={layer} compact={false} setLevel={actions.setLevel} openShortcut={actions.openShortcut} />;
         case 'home-spine': return <BravaisSeamHome layer={layer} compact setLevel={actions.setLevel} openShortcut={actions.openShortcut} />;
         case 'home-wide': return <BravaisSeamHomeWide layer={layer} setLevel={actions.setLevel} openShortcut={actions.openShortcut} />;
+        case 'home-mod': return <BravaisSeamHomeMod layer={layer} setLevel={actions.setLevel} openShortcut={actions.openShortcut} />;
         case 'search': return <BravaisSeamSearch layer={layer} />;
         case 'full': return <FullSeam layer={layer} depth={depth} actions={actions} />;
         case 'poster': return layer.seam.album

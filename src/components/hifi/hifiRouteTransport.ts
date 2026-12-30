@@ -130,6 +130,21 @@ export const moveHifiTrackToWeb = (playSong: HifiPlaySong, track: HifiTrack, lab
 };
 
 /**
+ * 把当前正因 EQ 走在 Web 引擎上的本地 / Navidrome 歌曲切回 HiFi（mpv）路线：从当前播放秒继续，保持播放/暂停态。
+ */
+export const moveWebTrackToHifi = (playSong: HifiPlaySong, song: SongResult, label: string) => {
+    const rawSec = currentTime.get();
+    const startAtSec = Number.isFinite(rawSec) && rawSec > 0 ? rawSec : 0;
+    const playing = usePlaybackStore.getState().playerState === PlayerState.PLAYING;
+    Promise.resolve(playSong(song, [], usePlaybackStore.getState().isFmMode, {
+        shouldNavigateToPlayer: false,
+        startAtSec,
+        autoplay: playing,
+        quietLoadedToast: true,
+    })).catch(error => console.warn(`[HiFi] ${label} failed`, error));
+};
+
+/**
  * 载入一直报 DEVICE_BUSY（别的程序独占着设备）：这一首留在 HiFi 路线上停着，不交给 Web 引擎。Windows、macOS 上 Web 引擎
  * 在同一台设备上也出不了声：实测 Chromium 要么改从系统默认设备出声，要么卡在 0:00，设备放开后也不会自己恢复。
  * 意图用掉，状态写成暂停；之后按播放由 resumeHifiPlayback 再载一次。

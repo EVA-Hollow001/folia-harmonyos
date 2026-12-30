@@ -1,5 +1,7 @@
 import React, { useMemo, useRef, useSyncExternalStore } from 'react';
+import { motion } from 'framer-motion';
 import { useTranslation } from 'react-i18next';
+import { kitTransition, useKitReducedMotion } from '@/components/modal/settings/kit/motion';
 import type { Theme } from '@/types';
 import { colorWithAlpha } from '@/utils/colorMix';
 import type { FoliumLabel, FoliumMount, FoliumSetting, FoliumSettingAccess, FoliumSettingsPanelContext } from '../folium/contract';
@@ -8,6 +10,7 @@ import { isFoliumSecretParam, resolveFoliumLabel } from './params';
 import { FoliumParamFields, type FoliumParamFieldToken } from './FoliumParamFields';
 import { FoliumSecretField, useFoliumSecretsState } from './FoliumSecretField';
 import { FoliumMountHost, foliumEntryAttributes, type FoliumEntryKind } from '../runtime/FoliumMountHost';
+import { FOLIA_PANEL_TAB_ENTER } from '../runtime/foliumPanelMotion';
 import type { FoliumHostContext } from '../folium/helpers';
 import { useFoliumListeners, useFoliumNotifyOnChange } from '../runtime/listeners';
 
@@ -79,6 +82,7 @@ export const FoliumSettingsCard: React.FC<FoliumSettingsCardProps> = ({
     description,
 }) => {
     const { t, i18n } = useTranslation();
+    const reduced = useKitReducedMotion();
     const values = useFoliumParamValues(access);
     const panelContext = useSettingsPanelContext(access, i18n.language, theme, isDaylight);
     const hasSecrets = access.schema.some(isFoliumSecretParam);
@@ -128,7 +132,10 @@ export const FoliumSettingsCard: React.FC<FoliumSettingsCardProps> = ({
     const handleChange = (param: FoliumSetting, value: unknown) => access.set({ [param.key]: value });
 
     return (
-        <div
+        <motion.div
+            initial={reduced ? false : FOLIA_PANEL_TAB_ENTER.initial}
+            animate={FOLIA_PANEL_TAB_ENTER.animate}
+            transition={kitTransition('unfold', reduced)}
             className="rounded-[24px] border p-4 space-y-4"
             style={{ backgroundColor: controlCardBg, borderColor: fieldBorder }}
             {...foliumEntryAttributes(modId, entryKind, entryId)}
@@ -182,6 +189,6 @@ export const FoliumSettingsCard: React.FC<FoliumSettingsCardProps> = ({
                     {t('options.modVisualizerSettingsReset')}
                 </button>
             ) : null}
-        </div>
+        </motion.div>
     );
 };

@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { getNavidromeConfig, navidromeApi } from '../services/navidromeService';
+import { getNavidromeConfig, isNavidromeEnabled, navidromeApi } from '../services/navidromeService';
 import type { HomeOnlineViewTab, HomeViewTab, LocalSong, SongResult, UnifiedSong } from '../types';
 import type { OmniCollection, OmniSearchKind, OnlineProviderId } from '../types/onlineMusic';
 import {
@@ -395,6 +395,13 @@ const isHomeOnlineViewTab = (tab: unknown): tab is HomeOnlineViewTab => (
 const getInitialHomeViewTab = (): HomeViewTab => {
     if (typeof window === 'undefined') {
         return 'playlist';
+    }
+    const startupTab = localStorage.getItem('folia_startup_home_tab');
+    if (startupTab === 'navidrome' && isNavidromeEnabled()) {
+        return 'navidrome';
+    }
+    if (startupTab === 'folia' || startupTab === 'playlist' || startupTab === 'local') {
+        return startupTab;
     }
     const savedTab = localStorage.getItem(LAST_HOME_VIEW_TAB_KEY);
     return isHomeOnlineViewTab(savedTab) || savedTab === 'local' || savedTab === 'navidrome' || savedTab === 'folia'

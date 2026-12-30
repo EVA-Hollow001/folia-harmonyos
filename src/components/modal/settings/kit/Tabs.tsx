@@ -1,6 +1,7 @@
 import React, { useId, useLayoutEffect, useRef } from 'react';
 import { motion } from 'framer-motion';
 import { kitTransition, useKitReducedMotion } from './motion';
+import { useOhosSwipeSelect } from '../../../../hooks/useOhosSwipeSelect';
 
 // src/components/modal/settings/kit/Tabs.tsx
 // A strip of text tabs, closed by a hairline. The chosen tab carries a line in the accent colour,
@@ -37,6 +38,18 @@ export const Tabs: React.FC<TabsProps> = ({ tabs, activeId, onSelect, action, co
     const reduced = useKitReducedMotion();
     const stripRef = useRef<HTMLDivElement>(null);
     const activeRef = useRef<HTMLButtonElement>(null);
+    const { bindRef: bindSwipeRef, handlers: swipeHandlers } = useOhosSwipeSelect<HTMLDivElement>({
+        axis: 'x',
+        itemSelector: 'button[data-tab-id]',
+        onSelectByEl: (el) => {
+            const nextId = el.dataset.tabId;
+            if (nextId && nextId !== activeId) onSelect(nextId);
+        },
+    });
+    const setStripRefs = (node: HTMLDivElement | null) => {
+        stripRef.current = node;
+        bindSwipeRef(node);
+    };
     const id = useId();
     // One line per set of tabs: it slides between the tabs of a set, not over from the last set's tab.
     const markId = `${id}${tabs[0]?.id ?? ''}`;
@@ -73,18 +86,20 @@ export const Tabs: React.FC<TabsProps> = ({ tabs, activeId, onSelect, action, co
         <div className="flex border-b border-[var(--st-line)]">
             {/* layoutScroll: the line is measured inside a strip that may be scrolled sideways. */}
             <motion.div
-                ref={stripRef}
+                ref={setStripRefs}
+                {...swipeHandlers}
                 layoutScroll
                 role={contents ? undefined : 'tablist'}
                 aria-label={label}
                 onKeyDown={handleKeyDown}
-                className={`relative flex min-w-0 flex-1 gap-[18px] overflow-x-auto [scrollbar-width:none] md:gap-[22px] ${className}`}
+                className={`ohos-immersive-strip relative flex min-w-0 flex-1 touch-pan-y gap-[18px] overflow-x-auto [scrollbar-width:none] md:gap-[22px] ${className}`}
             >
                 {tabs.map((tab) => {
                     const current = tab.id === activeId;
                     return (
                         <button
                             key={tab.id}
+                            data-tab-id={tab.id}
                             ref={current ? activeRef : undefined}
                             type="button"
                             // The mark is a line and a colour; assistive tech and tests need the state said out loud.

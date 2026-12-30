@@ -1,0 +1,418 @@
+import { common, Want } from '@kit.AbilityKit';
+import { vibrator } from '@kit.SensorServiceKit';
+import { BusinessError } from '@kit.BasicServicesKit';
+import { webview } from '@kit.ArkWeb';
+import { HttpProxyRequest, NetProxyService } from './NetProxyService';
+import { AvSessionManager, AvSessionPayload } from './AvSessionManager';
+import { BackgroundTaskManager } from './BackgroundTaskManager';
+import { LocalAudioBridge } from './LocalAudioBridge';
+import { PreferencesVault } from './PreferencesVault';
+import { MobileHifiConfig, MobileHifiLoadReq, MobileHifiService } from './MobileHifiService';
+import { MobileHifiHttpProxy } from './MobileHifiHttpProxy';
+import { MobileMnnService } from './MobileMnnService';
+import { MobileModBundleItem, MobileModStore } from './MobileModStore';
+
+export interface CastAnchorRect {
+  visible: boolean;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+interface BridgeResult {
+  ok: boolean;
+  data?: Object | null;
+  error?: string;
+}
+
+interface VibratePayload {
+  durationMs?: number;
+}
+
+interface ExternalPayload {
+  url?: string;
+}
+
+interface BgPayload {
+  playing?: boolean;
+}
+
+interface VaultPayload {
+  key?: string;
+  value?: string;
+}
+
+interface PickPayload {
+  maxSelect?: number;
+  extensions?: string[];
+}
+
+interface WebCookiePayload {
+  url?: string;
+  cookie?: string;
+}
+
+interface ImportModsBundlePayload {
+  mods?: MobileModBundleItem[];
+}
+
+interface ReadSlicePayload {
+  id?: string;
+  offset?: number;
+  length?: number;
+}
+
+export class FoliaMobileBridge {
+  private context: common.UIAbilityContext;
+  private webController: webview.WebviewController;
+  public netProxy: NetProxyService = new NetProxyService();
+  private avSession: AvSessionManager = new AvSessionManager();
+  private bgTask: BackgroundTaskManager = new BackgroundTaskManager();
+  public localAudio: LocalAudioBridge = new LocalAudioBridge();
+  private vault: PreferencesVault = new PreferencesVault();
+  public hifi: MobileHifiService;
+  private hifiProxy: MobileHifiHttpProxy;
+  public mnn: MobileMnnService = new MobileMnnService();
+  public mods: MobileModStore = new MobileModStore();
+  private onCastAnchorChange: (rect: CastAnchorRect) => void;
+  private onDebugLog: ((line: string) => void) | null = null;
+
+  constructor(
+    context: common.UIAbilityContext,
+    webController: webview.WebviewController,
+    onCastAnchorChange: (rect: CastAnchorRect) => void,
+    onDebugLog?: (line: string) => void
+  ) {
+    this.context = context;
+    this.webController = webController;
+    this.onCastAnchorChange = onCastAnchorChange;
+    this.onDebugLog = onDebugLog ?? null;
+    this.hifiProxy = new MobileHifiHttpProxy(this.onDebugLog ?? undefined);
+    this.hifi = new MobileHifiService((event: string, dataJson: string) => {
+      this.emitEvent(event, dataJson);
+    }, this.onDebugLog ?? undefined);
+    this.mnn.init(context);
+    this.mods.init(context);
+    this.bgTask.init(context);
+    void this.vault.init(context).then(() => {
+      this.localAudio.init(context, this.vault);
+    });
+    this.avSession.init(context, (event: string, dataJson: string) => {
+      this.emitEvent(`avsession:${event}`, dataJson);
+    });
+  }
+
+  emitEvent(eventName: string, dataJson: string): void {
+    const safeName = JSON.stringify(eventName);
+    const script = `if (window.__foliaNativeEvent) { window.__foliaNativeEvent(${safeName}, ${dataJson}); }`;
+    try {
+      this.webController.runJavaScript(script);
+    } catch {
+      // ignore if page not ready
+    }
+  }
+
+  private resolveCall(callId: string, res: BridgeResult): void {
+    const safeId = JSON.stringify(callId);
+    const safePayload = JSON.stringify(res);
+    const script = `if (window.__foliaNativeResolve) { window.__foliaNativeResolve(${safeId}, ${safePayload}); }`;
+    try {
+      this.webController.runJavaScript(script);
+    } catch {
+      // ignore
+    }
+  }
+
+  // Called synchronously by JS via javaScriptProxy; async work resolves via __foliaNativeResolve
+  callAsync(callId: string, action: string, payloadJson: string): void {
+    void this.dispatch(callId, action, payloadJson);
+  }
+
+  getSafeAreaJson(): string {
+    const top = AppStorage.get<number>('safeAreaTop') ?? 0;
+    const bottom = AppStorage.get<number>('safeAreaBottom') ?? 0;
+    return JSON.stringify({ top, bottom });
+  }
+
+  private async dispatch(callId: string, action: string, payloadJson: string): Promise<void> {
+    try {
+      if (action === 'httpFetch') {
+        const req = JSON.parse(payloadJson) as HttpProxyRequest;
+        const resp = await this.netProxy.fetch(req);
+        this.resolveCall(callId, { ok: true, data: resp as Object });
+        return;
+      }
+      if (action === 'syncAvSession') {
+        const payload = JSON.parse(payloadJson) as AvSessionPayload;
+        const ok = await this.avSession.sync(payload);
+        if (payload.playing === true) {
+          await this.bgTask.startAudioPlayback();
+        }
+        this.resolveCall(callId, { ok, data: null });
+        return;
+      }
+      if (action === 'setBackgroundPlaying') {
+        const p = JSON.parse(payloadJson) as BgPayload;
+        if (p.playing) {
+          const ok = await this.bgTask.startAudioPlayback();
+          this.resolveCall(callId, { ok, data: null });
+        } else {
+          await this.bgTask.stopAudioPlayback();
+          this.resolveCall(callId, { ok: true, data: null });
+        }
+        return;
+      }
+      if (action === 'pickLocalAudio') {
+        const p: PickPayload = payloadJson ? (JSON.parse(payloadJson) as PickPayload) : { maxSelect: 50 };
+        const items = await this.localAudio.pickAudioFiles(p.maxSelect ?? 50);
+        this.resolveCall(callId, { ok: true, data: items as Object });
+        return;
+      }
+      if (action === 'pickLocalAudioFolder') {
+        const p: PickPayload = payloadJson ? (JSON.parse(payloadJson) as PickPayload) : { maxSelect: 1000 };
+        const items = await this.localAudio.pickAudioFolder(p.maxSelect ?? 1000);
+        this.resolveCall(callId, { ok: true, data: items as Object });
+        return;
+      }
+      if (action === 'pickTextFiles') {
+        const p: PickPayload = payloadJson ? (JSON.parse(payloadJson) as PickPayload) : { maxSelect: 50 };
+        const items = await this.localAudio.pickTextFiles(p.maxSelect ?? 50, p.extensions);
+        this.resolveCall(callId, { ok: true, data: items as Object });
+        return;
+      }
+      if (action === 'setWebCookie') {
+        const p = JSON.parse(payloadJson) as WebCookiePayload;
+        if (p.url && p.cookie) {
+          webview.WebCookieManager.configCookieSync(p.url, p.cookie);
+        }
+        this.resolveCall(callId, { ok: true, data: null });
+        return;
+      }
+      if (action === 'listLocalAudio') {
+        const items = this.localAudio.listEntries();
+        this.resolveCall(callId, { ok: true, data: items as Object });
+        return;
+      }
+      if (action === 'readLocalAudioSlice') {
+        const p = JSON.parse(payloadJson) as ReadSlicePayload;
+        const b64 = this.localAudio.readSliceBase64(p.id ?? '', p.offset ?? 0, p.length ?? 262144);
+        this.resolveCall(callId, { ok: b64 !== null, data: b64, error: b64 === null ? 'read failed' : undefined });
+        return;
+      }
+      if (action === 'vaultGet') {
+        const p = JSON.parse(payloadJson) as VaultPayload;
+        const v = await this.vault.get(p.key ?? '');
+        this.resolveCall(callId, { ok: true, data: v });
+        return;
+      }
+      if (action === 'vaultSet') {
+        const p = JSON.parse(payloadJson) as VaultPayload;
+        const ok = await this.vault.set(p.key ?? '', p.value ?? '');
+        this.resolveCall(callId, { ok, data: null });
+        return;
+      }
+      if (action === 'vaultRemove') {
+        const p = JSON.parse(payloadJson) as VaultPayload;
+        const ok = await this.vault.remove(p.key ?? '');
+        this.resolveCall(callId, { ok, data: null });
+        return;
+      }
+      if (action === 'vaultGetAll') {
+        const all = await this.vault.getAll();
+        this.resolveCall(callId, { ok: true, data: all as Object });
+        return;
+      }
+      if (action === 'vibrate') {
+        const p: VibratePayload = payloadJson ? (JSON.parse(payloadJson) as VibratePayload) : { durationMs: 15 };
+        await this.triggerVibrate(p.durationMs ?? 15);
+        this.resolveCall(callId, { ok: true, data: null });
+        return;
+      }
+      if (action === 'openExternal') {
+        const p = JSON.parse(payloadJson) as ExternalPayload;
+        const ok = await this.openExternalUrl(p.url ?? '');
+        this.resolveCall(callId, { ok, data: null });
+        return;
+      }
+      if (action === 'setCastAnchor') {
+        const rect = JSON.parse(payloadJson) as CastAnchorRect;
+        this.onCastAnchorChange({
+          visible: rect.visible === true,
+          x: Number.isFinite(rect.x) ? rect.x : 0,
+          y: Number.isFinite(rect.y) ? rect.y : 0,
+          width: Number.isFinite(rect.width) ? rect.width : 0,
+          height: Number.isFinite(rect.height) ? rect.height : 0,
+        });
+        this.resolveCall(callId, { ok: true, data: null });
+        return;
+      }
+      if (action === 'openCastPicker') {
+        this.resolveCall(callId, { ok: true, data: null });
+        return;
+      }
+      if (action === 'getSafeArea') {
+        const top = AppStorage.get<number>('safeAreaTop') ?? 0;
+        const bottom = AppStorage.get<number>('safeAreaBottom') ?? 0;
+        const info: Record<string, number> = { 'top': top, 'bottom': bottom };
+        this.resolveCall(callId, { ok: true, data: info as Object });
+        return;
+      }
+      if (action === 'getNativeCapabilities') {
+        const caps = this.hifi.getCapabilities();
+        this.resolveCall(callId, { ok: true, data: caps as Object });
+        return;
+      }
+      if (action === 'mnnStatus') {
+        const status = this.mnn.getStatus();
+        this.resolveCall(callId, { ok: true, data: status as Object });
+        return;
+      }
+      if (action === 'hifiConfigure') {
+        const cfg = JSON.parse(payloadJson) as MobileHifiConfig;
+        this.hifi.configure(cfg);
+        this.resolveCall(callId, { ok: true, data: null });
+        return;
+      }
+      if (action === 'hifiLoad') {
+        const req = JSON.parse(payloadJson) as MobileHifiLoadReq;
+        if (req.localAudioId) {
+          const localPath = this.localAudio.copyToPlayablePath(req.localAudioId);
+          if (!localPath) {
+            this.resolveCall(callId, { ok: false, error: 'local audio copy failed' });
+            return;
+          }
+          req.url = localPath;
+          req.sourceKind = 'local';
+        } else if (req.url && req.url.toLowerCase().startsWith('https://')) {
+          const proxyPort = await this.hifiProxy.ensureStarted();
+          if (proxyPort > 0) {
+            const mapped = this.hifiProxy.registerStream(req.url, req.headers);
+            if (this.onDebugLog) {
+              this.onDebugLog(`[FoliaHifiProxy] mapped https -> ${mapped}`);
+            }
+            req.url = mapped;
+            req.headers = undefined;
+          }
+        }
+        const ok = this.hifi.load(req);
+        if (ok) await this.bgTask.startAudioPlayback();
+        this.resolveCall(callId, { ok, data: this.hifi.getSnapshot() as Object });
+        return;
+      }
+      if (action === 'hifiPlay') {
+        this.hifi.play();
+        await this.bgTask.startAudioPlayback();
+        this.resolveCall(callId, { ok: true, data: null });
+        return;
+      }
+      if (action === 'hifiPause') {
+        this.hifi.pause();
+        this.resolveCall(callId, { ok: true, data: null });
+        return;
+      }
+      if (action === 'hifiSeek') {
+        const p = JSON.parse(payloadJson) as Record<string, number>;
+        this.hifi.seek(Number(p['positionSec'] ?? 0));
+        this.resolveCall(callId, { ok: true, data: null });
+        return;
+      }
+      if (action === 'hifiStop') {
+        this.hifi.stop();
+        this.resolveCall(callId, { ok: true, data: null });
+        return;
+      }
+      if (action === 'hifiSnapshot') {
+        this.resolveCall(callId, { ok: true, data: this.hifi.getSnapshot() as Object });
+        return;
+      }
+      if (action === 'listMobileMods') {
+        this.resolveCall(callId, { ok: true, data: this.mods.listMods() as Object });
+        return;
+      }
+      if (action === 'setMobileModEnabled') {
+        const p = JSON.parse(payloadJson) as Record<string, Object>;
+        const list = this.mods.setModEnabled(String(p['modId'] ?? ''), p['enabled'] === true);
+        this.resolveCall(callId, { ok: true, data: list as Object });
+        return;
+      }
+      if (action === 'installMobileModZip') {
+        const res = await this.mods.installFromPickedZip();
+        this.resolveCall(callId, { ok: res.ok, data: res as Object, error: res.error });
+        return;
+      }
+      if (action === 'uninstallMobileMod') {
+        const p = JSON.parse(payloadJson) as Record<string, Object>;
+        const list = this.mods.uninstallMod(String(p['modId'] ?? ''));
+        this.resolveCall(callId, { ok: true, data: list as Object });
+        return;
+      }
+      if (action === 'exportMobileModsBundle') {
+        const bundle = this.mods.exportModsBundle();
+        this.resolveCall(callId, { ok: true, data: bundle as Object });
+        return;
+      }
+      if (action === 'importMobileModsBundle') {
+        const p = JSON.parse(payloadJson) as ImportModsBundlePayload;
+        const res = this.mods.importModsBundle(Array.isArray(p.mods) ? p.mods : []);
+        this.resolveCall(callId, { ok: res.ok, data: res as Object });
+        return;
+      }
+      if (action === 'setContinuationState') {
+        AppStorage.setOrCreate<string>('foliaContinuationState', payloadJson || '{}');
+        this.resolveCall(callId, { ok: true, data: null });
+        return;
+      }
+      if (action === 'moveToBackground') {
+        await this.context.moveAbilityToBackground();
+        this.resolveCall(callId, { ok: true, data: null });
+        return;
+      }
+      this.resolveCall(callId, { ok: false, error: `Unknown action: ${action}` });
+    } catch (err) {
+      const e = err as BusinessError;
+      const errMsg = e?.message ?? String(err);
+      if (this.onDebugLog) {
+        this.onDebugLog(`[FoliaBridgeErr] action=${action} err=${errMsg}`);
+      }
+      this.resolveCall(callId, { ok: false, error: errMsg });
+    }
+  }
+
+  private async triggerVibrate(durationMs: number): Promise<void> {
+    try {
+      await vibrator.startVibration(
+        { type: 'time', duration: Math.max(5, Math.min(200, durationMs)) },
+        { id: 0, usage: 'touch' }
+      );
+    } catch {
+      // ignore on devices without vibrator
+    }
+  }
+
+  private async openExternalUrl(url: string): Promise<boolean> {
+    if (!url || (!url.startsWith('http://') && !url.startsWith('https://'))) {
+      return false;
+    }
+    try {
+      const want: Want = {
+        action: 'ohos.want.action.viewData',
+        entities: ['entity.system.browsable'],
+        uri: url,
+      };
+      await this.context.startAbility(want);
+      return true;
+    } catch (err) {
+      const e = err as BusinessError;
+      console.warn(`[FoliaExternal] open failed: ${e?.code} ${e?.message}`);
+      return false;
+    }
+  }
+
+  async destroy(): Promise<void> {
+    this.hifiProxy.destroy();
+    this.hifi.destroy();
+    await this.avSession.destroy();
+    await this.bgTask.stopAudioPlayback();
+  }
+}

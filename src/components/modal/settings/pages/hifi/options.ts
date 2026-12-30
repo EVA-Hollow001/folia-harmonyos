@@ -27,6 +27,8 @@ export const O = {
     // with --audio-exclusive=no there and the page does not draw the switch (the saved value stays).
     exclusive: option(OUTPUT, 'hifiExclusive', 'hifi.settings.exclusive', { available: () => HIFI_PLATFORM !== 'linux' }),
     softwareVolume: option(OUTPUT, 'hifiSoftwareVolume', 'hifi.settings.softwareVolume'),
+    bypassReplayGain: option(OUTPUT, 'hifiBypassReplayGain', 'hifi.settings.bypassReplayGain'),
+    bypassEqualizer: option(OUTPUT, 'hifiBypassEqualizer', 'hifi.settings.bypassEqualizer'),
     // DoP only works on Windows; elsewhere DSD is always converted to PCM and there is nothing to
     // choose, unless a DoP choice was saved there, which stays visible so it can be switched back.
     dsdMode: option(OUTPUT, 'hifiDsdMode', 'hifi.settings.dsdMode', {

@@ -2,6 +2,7 @@ import React from 'react';
 import ReactDOM from 'react-dom/client';
 import './i18n/config';
 import './index.css';
+import './styles/harmonyMobile.css';
 import App from './App';
 import AppSplashGate from './components/AppSplashGate';
 import RemoteControlApp from './components/remote/RemoteControlApp';
@@ -17,6 +18,8 @@ import { installSongNoteTagCommands } from './components/command-palette/songNot
 import { isModsBridgeAvailable } from './mods/ipc';
 import { FOLIUM_SHARED_LIMITS } from './mods/folium/shared';
 import { registerWebSources } from './services/onlineMusic/web';
+import { registerMobileSources } from './services/mobile/sources/registerMobileSources';
+import { isHarmonyMobile } from './services/mobile/harmonyMobileHost';
 import { startExternalWebSources } from './services/onlineMusic/web/externalWebSources';
 import { noteFoliumFirstScreenMounted, startFoliumForMainWindow } from './mods/runtime/mainWindowStart';
 import { installLyricFallbackPolicy } from './services/lyricFallback/policy';
@@ -105,9 +108,15 @@ const renderApp = () => root.render(
 // registry, so the commands are put into its list here, before anything renders (main window only,
 // like the mod commands below). A clashing execute shortcut throws here, at startup.
 if (isMainApp) installLibrarySuiteChromeCommands();
-// The web build has no mod runtime: its three platforms are registered here, in every window, before
+// The web build has no mod runtime: its platforms are registered here, in every window, before
 // anything renders (Folium 2.0 plan §8, services/onlineMusic/web/). The desktop gets them from their source mods.
-if (!isModsBridgeAvailable()) registerWebSources();
+// HarmonyOS Mobile installs its internal QQ fetch interceptor and backend-free sources BEFORE registerWebSources()
+// so no source probe ever races ahead of the interceptor.
+if (isHarmonyMobile()) {
+    document.documentElement.setAttribute('data-harmony-mobile', '1');
+    registerMobileSources();
+}
+if (!isModsBridgeAvailable() || isHarmonyMobile()) registerWebSources();
 // Then the external web sources the deployer configured (services/onlineMusic/web/externalWebSources.ts): they
 // register once their modules arrive, and the first screen waits for them as long as the desktop's waits for its
 // source mods.

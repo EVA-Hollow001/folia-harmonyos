@@ -90,19 +90,33 @@ const validateLoadRequest = request => {
     return { trackKey, songKey, source, startSec, paused, loopFile };
 };
 
+const REPLAY_GAIN_MODES = new Set(['off', 'auto', 'track', 'album']);
+
 /**
  * HifiEngineConfig 的校验；不合格时为 null。设备名不像 mpv 列得出的（带 |、引号、$ 这些，或会写文件、跑命令的 ALSA 插件）
  * 换成 'auto'，其余设置照用：存着的旧设备名不该让整条设置下发不了。会话还会再核对一次 mpv 的设备表。
  */
 const validateEngineConfig = config => {
     if (!isPlainObject(config)) return null;
-    const { mpvPath, exclusive, dsdMode, softwareVolume, volume, muted } = config;
+    const { mpvPath, exclusive, dsdMode, softwareVolume, volume, muted, replayGainMode, replayGainDb } = config;
     if (mpvPath !== null && !(isText(mpvPath) && !CONTROL_CHARS.test(mpvPath))) return null;
     if (!isText(config.audioDevice)) return null;
     const audioDevice = sanitizeAudioDevice(config.audioDevice);
     if (typeof exclusive !== 'boolean' || typeof softwareVolume !== 'boolean' || typeof muted !== 'boolean') return null;
     if (dsdMode !== 'pcm' && dsdMode !== 'dop') return null;
     if (!isFiniteNumber(volume) || volume < 0 || volume > 100) return null;
+    let normalizedRgMode = 'off';
+    if (replayGainMode !== undefined) {
+        if (typeof replayGainMode !== 'string' || !REPLAY_GAIN_MODES.has(replayGainMode)) return null;
+        normalizedRgMode = replayGainMode;
+    }
+    let normalizedRgDb = 0;
+    if (replayGainDb !== undefined) {
+        if (!isFiniteNumber(replayGainDb)) return null;
+        normalizedRgDb = normalizedRgMode === 'off'
+            ? 0
+            : Math.round(Math.min(12, Math.max(-24, replayGainDb)) * 100) / 100;
+    }
     return {
         mpvPath: mpvPath !== null && mpvPath.trim() !== '' ? mpvPath : null,
         audioDevice,
@@ -111,6 +125,8 @@ const validateEngineConfig = config => {
         softwareVolume,
         volume,
         muted,
+        replayGainMode: normalizedRgMode,
+        replayGainDb: normalizedRgDb,
     };
 };
 

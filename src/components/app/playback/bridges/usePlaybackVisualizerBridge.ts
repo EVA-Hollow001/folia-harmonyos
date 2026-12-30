@@ -20,7 +20,8 @@ import { tickBeatFx } from '../../../../services/beatFx/beatFxLive';
 import { useBeatFxTrack } from '../../../../hooks/useBeatFxTrack';
 import { readIncomingLyricClock } from './incomingLyricClock';
 import { isBackgroundLyricHeld, setHeldLyricTime, useBackgroundLyricHoldStore } from '../../backgroundThrottling/backgroundLyricHoldStore';
-import { getHifiPosition } from '../../../../services/hifi/hifiPlayback';
+import { getHifiPosition, hifiPlaybackClock } from '../../../../services/hifi/hifiPlayback';
+import { frameHifiSpectrum } from '../../../../services/hifi/hifiSpectrumTap';
 import { getExternalPosition, isExternalPlaybackSounding } from '../../../../services/onlineMusic/externalPlayback';
 
 // src/components/app/playback/bridges/usePlaybackVisualizerBridge.ts
@@ -31,6 +32,9 @@ import { getExternalPosition, isExternalPlaybackSounding } from '../../../../ser
  * where frames stop.
  */
 const HELD_TICK_MS = 250;
+
+/** 把 0..255 的频段能量按固定幂次做视觉归一化（Web 的 AnalyserNode 分支与 HiFi 的离线 PCM 分支共用同一尺度）。 */
+const normalizeBand = (value: number, boost = 2) => Math.pow(value / 255, boost) * 255;
 
 type UsePlaybackVisualizerBridgeParams = {
 
@@ -252,8 +256,23 @@ export function usePlaybackVisualizerBridge({
         // a visible stutter at exactly the moment meant to be seamless.
         const hasAudibleSignal = isActuallyPlaying || isTransitionAudible();
 
+        // HiFi：mpv 自己发声，Web 的 AnalyserNode 听不到它，HiFi 在放时也不许起 AudioContext（整个 Web 引擎已让位挂起，
+        // 避免抢占输出设备）。旁路用离线解码的 PCM 按 mpv 时钟位置复刻同一套 Blink Analyser 分析；PCM 还没就绪时
+        // 继续走下面的呼吸值，暂停时平滑态衰减到 0。
+        const hifiFrame = !backgroundHold && isHifiActive
+            ? frameHifiSpectrum(getHifiPosition(), hifiPlaybackClock.state().paused)
+            : null;
+
         if (backgroundHold) {
             // The bands keep their last values: nothing draws from them while held.
+        } else if (hifiFrame) {
+            audioBands.spectrum?.set(hifiFrame.spectrum);
+            audioPower.set(normalizeBand((hifiFrame.bass + hifiFrame.lowMid) / 2, 3));
+            audioBands.bass.set(normalizeBand(hifiFrame.bass, 1.8));
+            audioBands.lowMid.set(normalizeBand(hifiFrame.lowMid, 2));
+            audioBands.mid.set(normalizeBand(hifiFrame.mid, 2));
+            audioBands.vocal.set(normalizeBand(hifiFrame.vocal, 1.5));
+            audioBands.treble.set(normalizeBand(hifiFrame.treble, 2));
         } else if (hasAudibleSignal && analyserRef.current) {
             const bufferLength = analyserRef.current.frequencyBinCount;
             const dataArray = new Uint8Array(bufferLength);

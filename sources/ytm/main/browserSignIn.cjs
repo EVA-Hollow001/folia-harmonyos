@@ -317,6 +317,70 @@ function cookieHeaderOf(cookies) {
 // this is the test.
 const isSignedIn = cookies => cookies.some(cookie => cookie.name === 'SAPISID' && cookie.domain === ACCOUNT_DOMAIN && cookie.value !== '');
 
+function extractYoutubeCookiesFromText(rawText) {
+  const text = String(rawText || '').trim();
+  if (!text) return [];
+  const toCookie = (name, value, domain = ACCOUNT_DOMAIN, pathVal = '/') => ({
+    name: String(name || '').trim(),
+    value: String(value || '').trim(),
+    domain: domain && domain.startsWith('.') ? domain : (domain ? `.${domain}` : ACCOUNT_DOMAIN),
+    path: typeof pathVal === 'string' && pathVal ? pathVal : '/',
+  });
+  const fromHeader = (headerStr) => {
+    const cleaned = String(headerStr || '').replace(/^\s*cookie\s*:\s*/i, '').trim();
+    return cleaned.split(/;\s*/).map(pair => {
+      const eq = pair.indexOf('=');
+      if (eq <= 0) return null;
+      const name = pair.slice(0, eq).trim();
+      const value = pair.slice(eq + 1).trim();
+      if (!name || !value || /[\s\r\n]/.test(name)) return null;
+      return toCookie(name, value, ACCOUNT_DOMAIN, '/');
+    }).filter(Boolean);
+  };
+
+  // 1) JSON array (Cookie-Editor export)
+  if (text.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(text);
+      if (Array.isArray(parsed)) {
+        const list = youtubeCookies(parsed.map(c => toCookie(c?.name, c?.value, c?.domain || ACCOUNT_DOMAIN, c?.path || '/')));
+        if (isSignedIn(list)) return list;
+      }
+    } catch {}
+  }
+
+  // 2) DevTools Copy as cURL (-H 'cookie: ...' or -b '...')
+  const curlHeader = text.match(/-H\s+['"]cookie:\s*([^'"]+)['"]/i) || text.match(/(?:^|\s)(?:-b|--cookie)\s+['"]([^'"]+)['"]/i);
+  if (curlHeader && curlHeader[1]) {
+    const list = fromHeader(curlHeader[1]);
+    if (isSignedIn(list)) return list;
+  }
+
+  // 3) DevTools Copy as fetch ("cookie": "...")
+  const fetchCookie = text.match(/["']cookie["']\s*:\s*["']([^"']+)["']/i);
+  if (fetchCookie && fetchCookie[1]) {
+    const list = fromHeader(fetchCookie[1]);
+    if (isSignedIn(list)) return list;
+  }
+
+  // 4) Netscape cookies.txt (tab separated 7 columns)
+  if (text.includes('\t')) {
+    const list = youtubeCookies(text.split(/\r?\n/).map(line => {
+      if (!line || line.startsWith('#')) return null;
+      const cols = line.split('\t');
+      if (cols.length < 7) return null;
+      return toCookie(cols[5], cols[6], cols[0], cols[2]);
+    }).filter(Boolean));
+    if (isSignedIn(list)) return list;
+  }
+
+  // 5) Raw Cookie header or `a=b; c=d`
+  const direct = fromHeader(text);
+  return isSignedIn(direct) ? direct : [];
+}
+
+let lastExternalCapturedCookies = [];
+
 function createBrowserSignIn({
   spawn = childProcess.spawn, exists = fs.existsSync, platform = process.platform, env = process.env, now = Date.now,
   log = (...args) => console.log(...args), warn = (...args) => console.warn(...args),
@@ -346,10 +410,18 @@ function createBrowserSignIn({
   // null when there is none. The log names the browser: on Windows Chrome's channels, Chromium
   // and Helium are all chrome.exe.
   const findBrowser = async () => {
+    if (platform === 'openharmony') {
+      log('[Ytm] OpenHarmony platform detected; using external browser + clipboard cookie capture');
+      return 'external-browser';
+    }
     let found = browserPlaces({ platform, env }).find(place => exists(place.file)) ?? null;
     if (!found && platform === 'win32') found = (await registeredBrowsers()).find(place => exists(place.file)) ?? null;
     if (found) log(`[Ytm] Sign-in can use ${found.name} (${fileName(found.file)})`);
     else warn('[Ytm] No Chrome (of any channel), Edge, Chromium, Brave or Helium was found for the sign-in, installed or registered');
+    if (!found && typeof process !== 'undefined' && process.versions && process.versions.electron) {
+      log('[Ytm] No desktop browser; falling back to external browser + clipboard cookie capture');
+      return 'external-browser';
+    }
     return found?.file ?? null;
   };
 
@@ -375,6 +447,158 @@ function createBrowserSignIn({
   // The folder gets the app's mark before a browser puts anything into it (see removeProfile);
   // where it cannot be marked, no browser is started.
   const openSignIn = (browserPath, profileDir) => {
+    if (browserPath === 'external-browser') {
+      const startedAt = now();
+      let stopped = false;
+      let ended = false;
+      let timer = null;
+      let finish;
+      lastExternalCapturedCookies = [];
+      const closed = new Promise(resolve => {
+        finish = outcome => {
+          if (ended) return;
+          ended = true;
+          try { clearInterval(timer); } catch {}
+          log(`[Ytm] External browser sign-in ended after ${now() - startedAt}ms: ${outcome}`);
+          resolve(outcome);
+        };
+      });
+      try {
+        const electron = process.mainModule ? process.mainModule.require('electron') : null;
+        if (!electron) throw new Error('electron unavailable');
+        const readCandidate = () => {
+          try {
+            const clip = electron.clipboard ? electron.clipboard.readText() : '';
+            const fromClip = extractYoutubeCookiesFromText(clip);
+            if (isSignedIn(fromClip)) return fromClip;
+          } catch {}
+          try {
+            const cf = path.join(electron.app.getPath('userData'), 'ytm-cookie.txt');
+            if (fs.existsSync(cf)) {
+              const fromFile = extractYoutubeCookiesFromText(fs.readFileSync(cf, 'utf8'));
+              if (isSignedIn(fromFile)) return fromFile;
+            }
+          } catch {}
+          return [];
+        };
+        const immediate = readCandidate();
+        if (isSignedIn(immediate)) {
+          lastExternalCapturedCookies = immediate;
+          setTimeout(() => finish('closed'), 50);
+          return { closed, stop() { stopped = true; finish('stopped'); } };
+        }
+        const initialClip = (() => {
+          try { return electron.clipboard ? electron.clipboard.readText() : ''; } catch { return ''; }
+        })();
+        if (electron.shell && typeof electron.shell.openExternal === 'function') {
+          electron.shell.openExternal(SIGN_IN_URL).catch(() => {});
+          log('[Ytm] Opened system default browser (Haitai) for YouTube Music sign-in');
+        }
+        timer = setInterval(() => {
+          if (ended || stopped) return;
+          try {
+            const clip = electron.clipboard ? electron.clipboard.readText() : '';
+            if (clip && clip !== initialClip) {
+              const parsed = extractYoutubeCookiesFromText(clip);
+              if (isSignedIn(parsed)) {
+                lastExternalCapturedCookies = parsed;
+                log('[Ytm] Captured valid YouTube cookies from clipboard');
+                finish('closed');
+                return;
+              }
+            }
+            const cf = path.join(electron.app.getPath('userData'), 'ytm-cookie.txt');
+            if (fs.existsSync(cf)) {
+              const fromFile = extractYoutubeCookiesFromText(fs.readFileSync(cf, 'utf8'));
+              if (isSignedIn(fromFile)) {
+                lastExternalCapturedCookies = fromFile;
+                log('[Ytm] Captured valid YouTube cookies from ytm-cookie.txt');
+                finish('closed');
+              }
+            }
+          } catch {}
+        }, 1500);
+        if (timer.unref) timer.unref();
+      } catch (error) {
+        warn(`[Ytm] External browser sign-in failed to start (${error?.code ?? 'unknown'})`);
+        finish('at-once');
+      }
+      return {
+        closed,
+        stop() {
+          if (ended || stopped) return;
+          stopped = true;
+          finish('stopped');
+        },
+      };
+    }
+    if (browserPath === 'electron') {
+      const startedAt = now();
+      let stopping = false;
+      let ended = false;
+      let eWin = null;
+      let eTimer = null;
+      let finish;
+      const closed = new Promise(resolve => {
+        finish = outcome => {
+          if (ended) return;
+          ended = true;
+          try { clearInterval(eTimer); } catch {}
+          log(`[Ytm] The Electron sign-in window ended after ${now() - startedAt}ms: ${outcome}`);
+          resolve(outcome);
+        };
+      });
+      const partition = 'persist:ytm-signin';
+      try {
+        const electron = process.mainModule ? process.mainModule.require('electron') : null;
+        if (!electron) throw new Error('electron unavailable');
+        const ses = electron.session.fromPartition(partition);
+        if (ses && typeof ses.setProxy === 'function') {
+          ses.setProxy({ mode: 'system' }).catch(() => {});
+        }
+        eWin = new electron.BrowserWindow({
+          width: 1000,
+          height: 760,
+          autoHideMenuBar: true,
+          title: 'YouTube Music',
+          webPreferences: { partition, contextIsolation: true, nodeIntegration: false },
+        });
+        try {
+          eWin.webContents.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36');
+        } catch {}
+        eWin.on('closed', () => finish(stopping ? 'stopped' : 'closed'));
+        eWin.loadURL(SIGN_IN_URL).catch(() => {});
+        eTimer = setInterval(() => {
+          try {
+            ses.cookies.get({}).then(list => {
+              const kept = youtubeCookies(list.map(c => ({
+                name: c.name,
+                value: c.value,
+                domain: (c.domain && c.domain.startsWith('.')) ? c.domain : `.${c.domain || ''}`,
+                path: c.path || '/',
+              })));
+              if (isSignedIn(kept)) {
+                log('[Ytm] Electron sign-in saw the sign-in cookies; closing the window');
+                try { if (eWin && !eWin.isDestroyed()) eWin.close(); } catch {}
+              }
+            }).catch(() => {});
+          } catch {}
+        }, 2000);
+        if (eTimer.unref) eTimer.unref();
+        log('[Ytm] The sign-in window was opened with Electron BrowserWindow');
+      } catch (error) {
+        warn(`[Ytm] The Electron sign-in window could not be opened (${error?.code ?? 'unknown'})`);
+        finish('at-once');
+      }
+      return {
+        closed,
+        stop() {
+          if (ended || stopping) return;
+          stopping = true;
+          try { if (eWin && !eWin.isDestroyed()) eWin.close(); } catch {}
+        },
+      };
+    }
     const startedAt = now();
     let stopping = false;
     let ended = false;
@@ -431,6 +655,29 @@ function createBrowserSignIn({
   //   'timeout'     - no answer within `timeoutMs`; the process was ended by force;
   //   'protocol'    - what came over the pipe was not an answer to the question.
   const readCookies = (browserPath, profileDir, { timeoutMs = READ_LIMIT_MS } = {}) => new Promise((resolve, reject) => {
+    if (browserPath === 'external-browser') {
+      resolve(lastExternalCapturedCookies || []);
+      return;
+    }
+    if (browserPath === 'electron') {
+      try {
+        const electron = process.mainModule ? process.mainModule.require('electron') : null;
+        if (!electron) throw new Error('electron unavailable');
+        const ses = electron.session.fromPartition('persist:ytm-signin');
+        ses.cookies.get({}).then(list => {
+          const kept = youtubeCookies(list.map(c => ({
+            name: c.name,
+            value: c.value,
+            domain: (c.domain && c.domain.startsWith('.')) ? c.domain : `.${c.domain || ''}`,
+            path: c.path || '/',
+          })));
+          resolve(kept);
+        }).catch(() => reject(new BrowserSignInError('protocol')));
+      } catch {
+        reject(new BrowserSignInError('not-started'));
+      }
+      return;
+    }
     const startedAt = now();
     const refuse = code => {
       warn(`[Ytm] The browser profile could not be read after ${now() - startedAt}ms: ${code}`);
@@ -621,6 +868,6 @@ function createBrowserSignIn({
 }
 
 module.exports = {
-  createBrowserSignIn, BrowserSignInError, browserCandidates, commandExecutable, cookieHeaderOf, registeredPlaces, createPipeReader, isSignedIn, youtubeCookies, startedOn,
+  createBrowserSignIn, BrowserSignInError, browserCandidates, commandExecutable, cookieHeaderOf, registeredPlaces, createPipeReader, isSignedIn, youtubeCookies, extractYoutubeCookiesFromText, startedOn,
   FOLDER_MARK, SIGN_IN_URL,
 };

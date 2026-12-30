@@ -1,0 +1,242 @@
+// src/services/mobile/mobileModsBridge.ts
+// 鸿蒙手机版轻量 Folium 前端 Mod 运行时桥接
+
+import type { ModRuntimeInfo, ModSecretChange, ModsListPayload } from '../../mods/types';
+import { isHarmonyMobile } from './harmonyMobileHost';
+
+interface MobileModEntry {
+    id: string;
+    name: string;
+    version: string;
+    author: string | null;
+    description: string | null;
+    enabled: boolean;
+    clientUrl: string | null;
+    permissions: string[];
+    hasMain: boolean;
+    status: string;
+    error: string | null;
+    folium?: number;
+    experimental?: string[];
+    embedOrigins?: string[];
+}
+
+interface MobileModsNativeBridge {
+    listMobileMods?: () => Promise<MobileModEntry[]>;
+    setMobileModEnabled?: (modId: string, enabled: boolean) => Promise<MobileModEntry[]>;
+    installMobileModZip?: () => Promise<{ ok: boolean; id?: string; error?: string }>;
+    uninstallMobileMod?: (modId: string) => Promise<MobileModEntry[]>;
+    vaultGet?: (key: string) => Promise<string | null>;
+    vaultSet?: (key: string, value: string) => Promise<boolean>;
+    httpFetch?: (req: {
+        url: string;
+        method?: string;
+        headers?: Record<string, string>;
+        body?: string;
+        responseType?: 'text' | 'base64';
+    }) => Promise<{ ok: boolean; status: number; headers: Record<string, string>; body: string; isBase64?: boolean; error?: string }>;
+}
+
+const modsListeners = new Set<(mods: ModRuntimeInfo[]) => void>();
+const secretListeners = new Set<(change: ModSecretChange) => void>();
+
+export function subscribeMobileModsState(callback: (mods: ModRuntimeInfo[]) => void): () => void {
+    modsListeners.add(callback);
+    return () => {
+        modsListeners.delete(callback);
+    };
+}
+
+export function notifyMobileModsChanged(mods: ModRuntimeInfo[]): void {
+    modsListeners.forEach((cb) => {
+        try { cb(mods); } catch { /* ignore */ }
+    });
+}
+
+export async function notifyMobileModsReload(): Promise<ModRuntimeInfo[]> {
+    const payload = await mobileListMods();
+    notifyMobileModsChanged(payload.mods);
+    return payload.mods;
+}
+
+export function subscribeMobileModSecretChanges(callback: (change: ModSecretChange) => void): () => void {
+    secretListeners.add(callback);
+    return () => {
+        secretListeners.delete(callback);
+    };
+}
+
+const getBridge = (): MobileModsNativeBridge | undefined => (
+    typeof window !== 'undefined'
+        ? (window as unknown as { foliaMobile?: MobileModsNativeBridge }).foliaMobile
+        : undefined
+);
+
+function toRuntimeInfo(m: MobileModEntry): ModRuntimeInfo {
+    return {
+        id: m.id,
+        name: m.name,
+        version: m.version,
+        author: m.author,
+        description: m.description,
+        permissions: m.permissions,
+        status: m.status as ModRuntimeInfo['status'],
+        error: m.error,
+        enabled: m.enabled,
+        trustStale: false,
+        signature: { status: 'unsigned', reason: null, keyId: null, keyLabel: null, signedAt: null },
+        devSource: false,
+        experimental: Array.isArray(m.experimental) ? m.experimental : [],
+        embedOrigins: Array.isArray(m.embedOrigins) ? m.embedOrigins : [],
+        folia: null,
+        hasMain: m.hasMain,
+        clientUrl: m.clientUrl,
+        folium: m.folium === 2 ? 2 : 1,
+        tier: 'user',
+        kind: 'standard',
+        contexts: null,
+        locales: null,
+        sources: [],
+    };
+}
+
+export async function mobileListMods(): Promise<ModsListPayload> {
+    if (!isHarmonyMobile()) {
+        return { mods: [], ffmpeg: { available: false, path: null, version: null, candidates: [] }, directories: [], startSkipped: false };
+    }
+    const list = (await getBridge()?.listMobileMods?.()) ?? [];
+    return {
+        mods: list.map(toRuntimeInfo),
+        ffmpeg: { available: false, path: null, version: null, candidates: [] },
+        directories: ['mobile-mods'],
+        startSkipped: false,
+    };
+}
+
+export async function mobileSetModEnabled(modId: string, enabled: boolean): Promise<{ ok: boolean; mods: ModRuntimeInfo[] }> {
+    const list = (await getBridge()?.setMobileModEnabled?.(modId, enabled)) ?? [];
+    const mods = list.map(toRuntimeInfo);
+    notifyMobileModsChanged(mods);
+    return { ok: true, mods };
+}
+
+export async function mobileInstallModFromPickedZip(): Promise<{ ok: boolean; id?: string; error?: string }> {
+    const res = (await getBridge()?.installMobileModZip?.()) ?? { ok: false, error: 'mobile bridge unavailable' };
+    if (res.ok) {
+        void notifyMobileModsReload();
+    }
+    return res;
+}
+
+export async function mobileUninstallMod(modId: string): Promise<{ ok: boolean; mods: ModRuntimeInfo[] }> {
+    const list = (await getBridge()?.uninstallMobileMod?.(modId)) ?? [];
+    const mods = list.map(toRuntimeInfo);
+    notifyMobileModsChanged(mods);
+    return { ok: true, mods };
+}
+
+export async function mobileInvokeModNetFetch(
+    _modId: string,
+    url: string,
+    init: unknown,
+): Promise<{ ok: boolean; result?: unknown; error?: string }> {
+    const api = getBridge();
+    if (!api?.httpFetch) return { ok: false, error: 'mobile httpFetch unavailable' };
+    const opts = (init && typeof init === 'object') ? init as Record<string, unknown> : {};
+    const method = typeof opts.method === 'string' ? opts.method : 'GET';
+    const headers = (opts.headers && typeof opts.headers === 'object') ? opts.headers as Record<string, string> : {};
+    const body = typeof opts.body === 'string' ? opts.body : undefined;
+    const responseType: 'text' | 'base64' = opts.responseType === 'base64' ? 'base64' : 'text';
+    try {
+        const res = await api.httpFetch({ url, method, headers, body, responseType });
+        if (!res) return { ok: false, error: 'empty httpFetch response' };
+        return {
+            ok: true,
+            result: {
+                status: res.status,
+                statusText: '',
+                headers: res.headers || {},
+                body: res.isBase64 ? '' : (res.body || ''),
+                ...(res.isBase64 ? { bodyBase64: res.body || '' } : {}),
+            },
+        };
+    } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+}
+
+export async function mobileInvokeModSecrets(
+    modId: string,
+    operation: 'get' | 'has' | 'set' | 'declare' | 'state',
+    key?: string | readonly string[],
+    value?: string | null,
+): Promise<{ ok: boolean; result?: unknown; error?: string }> {
+    if (operation === 'declare') return { ok: true, result: true };
+    const storeKey = `folia_mod_secrets_${modId}`;
+    let data: Record<string, string> = {};
+    try {
+        const raw = localStorage.getItem(storeKey) || (await getBridge()?.vaultGet?.(storeKey)) || '';
+        if (raw) data = JSON.parse(raw) as Record<string, string>;
+    } catch {
+        data = {};
+    }
+    if (operation === 'state') {
+        return { ok: true, result: { persistent: true, keys: Object.keys(data) } };
+    }
+    const keyName = typeof key === 'string' ? key : '';
+    if (operation === 'get') {
+        return { ok: true, result: keyName && Object.prototype.hasOwnProperty.call(data, keyName) ? data[keyName] : null };
+    }
+    if (operation === 'has') {
+        return { ok: true, result: Boolean(keyName && Object.prototype.hasOwnProperty.call(data, keyName) && data[keyName]) };
+    }
+    if (operation === 'set' && keyName) {
+        if (value === null || value === undefined || value === '') {
+            delete data[keyName];
+        } else {
+            data[keyName] = String(value);
+        }
+        const raw = JSON.stringify(data);
+        localStorage.setItem(storeKey, raw);
+        void getBridge()?.vaultSet?.(storeKey, raw)?.catch(() => undefined);
+        secretListeners.forEach((cb) => {
+            try { cb({ modId, key: keyName }); } catch { /* ignore */ }
+        });
+        return { ok: true, result: true };
+    }
+    return { ok: true, result: null };
+}
+
+export async function mobileInvokeModStorage(
+    modId: string,
+    operation: 'get' | 'set' | 'has' | 'delete' | 'keys',
+    key?: string,
+    value?: unknown,
+): Promise<{ ok: boolean; result?: unknown }> {
+    const storeKey = `folia_mod_storage_${modId}`;
+    let data: Record<string, unknown> = {};
+    try {
+        const raw = localStorage.getItem(storeKey) || (await getBridge()?.vaultGet?.(storeKey)) || '';
+        if (raw) data = JSON.parse(raw) as Record<string, unknown>;
+    } catch {
+        data = {};
+    }
+    if (operation === 'get') return { ok: true, result: key ? data[key] : undefined };
+    if (operation === 'has') return { ok: true, result: key ? key in data : false };
+    if (operation === 'keys') return { ok: true, result: Object.keys(data) };
+    if (operation === 'set' && key) {
+        data[key] = value;
+        const raw = JSON.stringify(data);
+        localStorage.setItem(storeKey, raw);
+        void getBridge()?.vaultSet?.(storeKey, raw)?.catch(() => undefined);
+        return { ok: true, result: true };
+    }
+    if (operation === 'delete' && key) {
+        delete data[key];
+        const raw = JSON.stringify(data);
+        localStorage.setItem(storeKey, raw);
+        void getBridge()?.vaultSet?.(storeKey, raw)?.catch(() => undefined);
+        return { ok: true, result: true };
+    }
+    return { ok: true };
+}

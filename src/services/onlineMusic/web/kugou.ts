@@ -10,9 +10,12 @@ import { registerFoliumWebSource } from './foliumWebSource';
 // address configured for it (none: the source is listed as not configured), the anonymous search, the legacy play-info
 // endpoint and the covers through the lyric proxy (the platform's hosts send no CORS headers).
 
+import { MOBILE_KUGOU_API_BASE_KEY, readMobileSourceApiBase } from '../../mobile/harmonyMobileHost';
+
 // The configured address. Unit tests set it on process.env (Vite's own env is fixed when a test file loads).
 const getWebApiBase = (): string => (
-    (import.meta.env.MODE !== 'test' ? String(import.meta.env.VITE_KUGOU_API_BASE || '') : '')
+    readMobileSourceApiBase(MOBILE_KUGOU_API_BASE_KEY)
+    || (import.meta.env.MODE !== 'test' ? String(import.meta.env.VITE_KUGOU_API_BASE || '') : '')
     || (typeof process !== 'undefined' ? (process.env.VITE_KUGOU_API_BASE || '') : '')
 );
 

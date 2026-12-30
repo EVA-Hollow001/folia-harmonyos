@@ -2,6 +2,7 @@ import React, { useId } from 'react';
 import { motion } from 'framer-motion';
 import { kitTransition, useKitReducedMotion } from './motion';
 import { useRowAria } from './Row';
+import { useOhosSwipeSelect } from '../../../../hooks/useOhosSwipeSelect';
 
 // src/components/modal/settings/kit/Segmented.tsx
 // A choice between two to four short options, all of them in view. The raised mark under the
@@ -24,26 +25,38 @@ type SegmentedProps<T extends string> = {
 export const Segmented = <T extends string>({ value, options, onChange, fill, disabled }: SegmentedProps<T>): React.ReactElement => {
     const markId = useId();
     const reduced = useKitReducedMotion();
+    const { ref: stripRef, handlers: stripHandlers } = useOhosSwipeSelect<HTMLDivElement>({
+        axis: 'x',
+        itemSelector: 'button[data-seg-value]',
+        disabled,
+        onSelectByEl: (el) => {
+            const nextVal = el.dataset.segValue as T | undefined;
+            if (nextVal !== undefined && nextVal !== value) onChange(nextVal);
+        },
+    });
 
     return (
         <div
+            ref={stripRef}
+            {...stripHandlers}
             role="group"
             {...useRowAria()}
             aria-disabled={disabled || undefined}
-            className={`${fill ? 'flex w-full' : 'inline-flex max-w-full flex-wrap'} min-h-8 rounded-lg bg-[var(--st-fill)] p-0.5${disabled ? ' pointer-events-none opacity-40' : ''}`}
+            className={`ohos-immersive-strip ohos-immersive-clip ${fill ? 'flex w-full' : 'inline-flex max-w-full flex-wrap'} min-h-8 touch-pan-y rounded-lg bg-[var(--st-fill)] p-0.5${disabled ? ' pointer-events-none opacity-40' : ''}`}
         >
             {options.map(option => {
                 const selected = option.value === value;
                 return (
                     <button
                         key={option.value}
+                        data-seg-value={option.value}
                         type="button"
                         aria-pressed={selected}
                         disabled={disabled || option.disabled}
                         onClick={() => {
                             if (!selected) onChange(option.value);
                         }}
-                        className={`st-t-fast relative h-7 whitespace-nowrap rounded-md text-[13px] transition-colors disabled:cursor-not-allowed ${fill ? 'min-w-0 flex-1 px-1.5' : 'px-3'}${option.disabled ? ' opacity-40' : ''} ${selected ? 'text-[color:var(--st-t1)]' : 'text-[color:var(--st-t2)] enabled:hover:text-[color:var(--st-t1)]'}`}
+                        className={`st-t-fast relative z-10 h-7 whitespace-nowrap rounded-md text-[13px] transition-colors disabled:cursor-not-allowed ${fill ? 'min-w-0 flex-1 px-1.5' : 'px-3'}${option.disabled ? ' opacity-40' : ''} ${selected ? 'text-[color:var(--st-t1)]' : 'text-[color:var(--st-t2)] enabled:hover:text-[color:var(--st-t1)]'}`}
                     >
                         {selected && (
                             // One element shared by the options: framer-motion moves it from the old
@@ -54,7 +67,7 @@ export const Segmented = <T extends string>({ value, options, onChange, fill, di
                                 layoutId={markId}
                                 layoutDependency={value}
                                 transition={kitTransition('move', reduced)}
-                                className="absolute inset-0 bg-[var(--st-raise)]"
+                                className="ohos-immersive-pill absolute inset-0 bg-[var(--st-raise)]"
                                 style={{ borderRadius: 6, boxShadow: '0 1px 2px rgba(0, 0, 0, 0.2)' }}
                             />
                         )}

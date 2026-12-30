@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import type { HifiDsdMode, HifiEngineConfig } from '../types/hifi';
+import type { HifiDsdMode, HifiEngineConfig, HifiReplayGainMode } from '../types/hifi';
 import { getStoredBoolean, getStoredString, removeStoredKey, setStoredBoolean, setStoredString } from './storagePrimitives';
 
 // src/stores/useHifiSettingsStore.ts
@@ -31,6 +31,12 @@ export const HIFI_SOFTWARE_VOLUME_KEY = 'folia_hifi_software_volume';
 /** “HiFi 下音量固定 100%” 的确认已经点过一次。 */
 export const HIFI_VOLUME_CONFIRMED_KEY = 'folia_hifi_volume_confirmed';
 
+/** HiFi 下是否完全绕过回放增益（ReplayGain）以保持位精确直通。默认 false（启用回放增益）。 */
+export const HIFI_BYPASS_REPLAYGAIN_KEY = 'folia_hifi_bypass_replaygain';
+
+/** HiFi 下是否绕过均衡器（EQ）以保持 mpv 直通。默认 true；关闭并在音频效果中开启 EQ 时自动切至 32-bit 浮点 Web Audio 链路。 */
+export const HIFI_BYPASS_EQUALIZER_KEY = 'folia_hifi_bypass_equalizer';
+
 const DEFAULT_AUDIO_DEVICE = 'auto';
 
 const readStoredDsdMode = (): HifiDsdMode => (
@@ -49,6 +55,8 @@ export type HifiSettingsState = {
     navidrome: boolean;
     softwareVolume: boolean;
     volumeConfirmed: boolean;
+    bypassReplayGain: boolean;
+    bypassEqualizer: boolean;
     setEnabled: (enabled: boolean) => void;
     /** null 或空串回到自动检测。 */
     setMpvPath: (path: string | null) => void;
@@ -59,6 +67,8 @@ export type HifiSettingsState = {
     setNavidrome: (enabled: boolean) => void;
     setSoftwareVolume: (enabled: boolean) => void;
     setVolumeConfirmed: (confirmed: boolean) => void;
+    setBypassReplayGain: (bypass: boolean) => void;
+    setBypassEqualizer: (bypass: boolean) => void;
 };
 
 export const useHifiSettingsStore = create<HifiSettingsState>((set) => ({
@@ -71,6 +81,8 @@ export const useHifiSettingsStore = create<HifiSettingsState>((set) => ({
     navidrome: getStoredBoolean(HIFI_NAVIDROME_KEY, true),
     softwareVolume: getStoredBoolean(HIFI_SOFTWARE_VOLUME_KEY, false),
     volumeConfirmed: getStoredBoolean(HIFI_VOLUME_CONFIRMED_KEY, false),
+    bypassReplayGain: getStoredBoolean(HIFI_BYPASS_REPLAYGAIN_KEY, false),
+    bypassEqualizer: getStoredBoolean(HIFI_BYPASS_EQUALIZER_KEY, true),
 
     setEnabled: (enabled) => {
         setStoredBoolean(HIFI_ENABLED_KEY, enabled);
@@ -117,6 +129,14 @@ export const useHifiSettingsStore = create<HifiSettingsState>((set) => ({
         setStoredBoolean(HIFI_VOLUME_CONFIRMED_KEY, confirmed);
         set({ volumeConfirmed: confirmed });
     },
+    setBypassReplayGain: (bypass) => {
+        setStoredBoolean(HIFI_BYPASS_REPLAYGAIN_KEY, bypass);
+        set({ bypassReplayGain: bypass });
+    },
+    setBypassEqualizer: (bypass) => {
+        setStoredBoolean(HIFI_BYPASS_EQUALIZER_KEY, bypass);
+        set({ bypassEqualizer: bypass });
+    },
 }));
 
 /** 0–1 之间；非有限数按 0 算：软件音量下宁可无声，也不要满音量。 */
@@ -130,15 +150,30 @@ const clampUnit = (value: number) => (Number.isFinite(value) ? Math.min(1, Math.
  * 超出 0–1 的夹回来。muted 是应用里的静音，单独下发，不折进音量：不开软件音量时它也要能让 mpv 静音。
  */
 export const selectHifiEngineConfig = (
-    state: Pick<HifiSettingsState, 'mpvPath' | 'audioDevice' | 'exclusive' | 'dsdMode' | 'softwareVolume'>,
+    state: Pick<HifiSettingsState, 'mpvPath' | 'audioDevice' | 'exclusive' | 'dsdMode' | 'softwareVolume'> & { bypassReplayGain?: boolean },
     appVolume: number,
     muted: boolean,
-): HifiEngineConfig => ({
-    mpvPath: state.mpvPath.trim() ? state.mpvPath : null,
-    audioDevice: state.audioDevice || DEFAULT_AUDIO_DEVICE,
-    exclusive: state.exclusive,
-    dsdMode: state.dsdMode === 'dop' ? 'dop' : 'pcm',
-    softwareVolume: state.softwareVolume,
-    volume: Math.cbrt(clampUnit(appVolume)) * 100,
-    muted: muted === true,
-});
+    replayGainMode: HifiReplayGainMode = 'off',
+    replayGainDb = 0,
+): HifiEngineConfig => {
+    const bypassed = state.bypassReplayGain === true;
+    const mode: HifiReplayGainMode = bypassed
+        ? 'off'
+        : (replayGainMode === 'auto' || replayGainMode === 'track' || replayGainMode === 'album'
+            ? replayGainMode
+            : 'off');
+    const clampedDb = bypassed || mode === 'off' || !Number.isFinite(replayGainDb)
+        ? 0
+        : Math.round(Math.min(12, Math.max(-24, replayGainDb)) * 100) / 100;
+    return {
+        mpvPath: state.mpvPath.trim() ? state.mpvPath : null,
+        audioDevice: state.audioDevice || DEFAULT_AUDIO_DEVICE,
+        exclusive: state.exclusive,
+        dsdMode: state.dsdMode === 'dop' ? 'dop' : 'pcm',
+        softwareVolume: state.softwareVolume,
+        volume: Math.cbrt(clampUnit(appVolume)) * 100,
+        muted: muted === true,
+        replayGainMode: mode,
+        replayGainDb: clampedDb,
+    };
+};

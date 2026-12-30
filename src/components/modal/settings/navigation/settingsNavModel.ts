@@ -43,6 +43,8 @@ interface SectionSpec {
     labelKey: string;
     /** Sections that only exist on the desktop build. */
     electronOnly?: boolean;
+    /** Sections also exposed in HarmonyOS mobile ArkUI Web shell. */
+    mobileAllowed?: boolean;
 }
 
 interface GroupSpec {
@@ -70,7 +72,7 @@ export const SETTINGS_NAV_GROUP_SPECS: GroupSpec[] = [
             { id: 'lyrics', icon: TextAlignStart, labelKey: 'options.settingsPageLyrics' },
             { id: 'localLibrary', icon: FolderOpen, labelKey: 'options.settingsPageLocalLibrary' },
             // Folium 2.0 (plan §5.3): every online source's state. The states live in the desktop main process.
-            { id: 'sources', icon: Cable, labelKey: 'options.settingsPageSources', electronOnly: true },
+            { id: 'sources', icon: Cable, labelKey: 'options.settingsPageSources', electronOnly: true, mobileAllowed: true },
         ],
     },
     {
@@ -82,7 +84,7 @@ export const SETTINGS_NAV_GROUP_SPECS: GroupSpec[] = [
             { id: 'integration', icon: Link2, labelKey: 'options.settingsPageIntegration' },
             // 所有 AI 功能共用的接口与密钥：主题生成以及之后用到 AI 的地方都读这一份。
             // 网页版没有用户侧的密钥（部署自己配），所以只在桌面端出现。
-            { id: 'ai', icon: Sparkles, labelKey: 'options.settingsPageAi', electronOnly: true },
+            { id: 'ai', icon: Sparkles, labelKey: 'options.settingsPageAi', electronOnly: true, mobileAllowed: true },
             { id: 'storage', icon: Database, labelKey: 'options.settingsPageStorage' },
             { id: 'desktop', icon: Monitor, labelKey: 'options.settingsPageDesktop', electronOnly: true },
             // The Remote Control window is a desktop-app window; its settings key opens this page.
@@ -94,20 +96,20 @@ export const SETTINGS_NAV_GROUP_SPECS: GroupSpec[] = [
         labelKey: 'options.settingsGroupAdvanced',
         sections: [
             // The loader only exists in the desktop main process; on web there is nothing to switch on.
-            { id: 'mods', icon: Boxes, labelKey: 'options.settingsPageMods', electronOnly: true },
+            { id: 'mods', icon: Boxes, labelKey: 'options.settingsPageMods', electronOnly: true, mobileAllowed: true },
             { id: 'developer', icon: Terminal, labelKey: 'options.settingsPageDeveloper' },
         ],
     },
 ];
 
 /** Resolves the grouping into translated nav items, dropping desktop-only sections (and groups left empty) on web. */
-export const buildSettingsNavGroups = (t: Translate, options: { isElectron: boolean }): SettingsNavGroup[] => (
+export const buildSettingsNavGroups = (t: Translate, options: { isElectron: boolean; isMobile?: boolean }): SettingsNavGroup[] => (
     SETTINGS_NAV_GROUP_SPECS
         .map(group => ({
             id: group.id,
             label: t(group.labelKey),
             items: group.sections
-                .filter(section => !section.electronOnly || options.isElectron)
+                .filter(section => !section.electronOnly || options.isElectron || (options.isMobile === true && section.mobileAllowed === true))
                 .map(section => ({
                     id: section.id,
                     icon: section.icon,

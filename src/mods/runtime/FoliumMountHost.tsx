@@ -4,6 +4,12 @@ import { resolveThemeFontStack } from '@/utils/fontStacks';
 import { callFoliumMod } from './guard';
 import { createFoliumMountScope, type FoliumHostContext } from '../folium/helpers';
 import type { FoliumEntryKind } from '../folium/kinds';
+import {
+    FOLIA_NATIVE_PANEL_SHADOW_CSS,
+    computeOriginOffset,
+    getFoliumTriggerOrigin,
+    isFoliumSceneMod,
+} from './foliumPanelMotion';
 
 // src/mods/runtime/FoliumMountHost.tsx
 // The host-owned container every UI-shaped Folium entry mounts into. The host
@@ -62,6 +68,35 @@ interface FoliumMountHostProps<Ctx> {
     style?: React.CSSProperties;
 }
 
+const NON_PANEL_KINDS = new Set<string>(['background', 'visualizer', 'stage-layer', 'progress-layer', 'progress-button']);
+const PANEL_CLASS_HINT = /\b(modal|drawer|panel|sheet|popover)\b/i;
+
+const markPanelChild = (node: Node) => {
+    if (!(node instanceof HTMLElement)) return;
+    if (node.dataset.foliaPanelChildAnimate) return;
+    const role = node.getAttribute('role');
+    const tag = node.tagName;
+    const cls = typeof node.className === 'string' ? node.className : '';
+    let shouldAnimate = tag === 'DIALOG' || role === 'dialog' || PANEL_CLASS_HINT.test(cls);
+    if (!shouldAnimate) {
+        const style = window.getComputedStyle(node);
+        if (style.position === 'fixed' || style.position === 'absolute') {
+            const rect = node.getBoundingClientRect();
+            if (rect.width >= 180 && rect.height >= 100) shouldAnimate = true;
+        }
+    }
+    if (shouldAnimate) {
+        const origin = getFoliumTriggerOrigin();
+        const rect = node.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
+            const { dx, dy } = computeOriginOffset(origin, rect, 0.22, 96);
+            node.style.setProperty('--folia-child-from-x', `${dx}px`);
+            node.style.setProperty('--folia-child-from-y', `${dy}px`);
+        }
+        node.setAttribute('data-folia-panel-child-animate', 'in');
+    }
+};
+
 export function FoliumMountHost<Ctx>({
     modId,
     where,
@@ -83,15 +118,46 @@ export function FoliumMountHost<Ctx>({
         if (!host) return undefined;
         let container: HTMLElement = host;
         let shadowRoot: ShadowRoot | null = null;
+        const shouldApplyNativePanelMotion = !isFoliumSceneMod(modId, entryId) && !NON_PANEL_KINDS.has(entryKind);
+        let panelObserver: MutationObserver | null = null;
         if (shadow) {
             // attachShadow can only run once per element; reuse it across remounts.
             shadowRoot = host.shadowRoot ?? host.attachShadow({ mode: 'open' });
             container = document.createElement('div');
             container.style.cssText = `all: initial; display: block; width: 100%;${fill ? ' height: 100%;' : ''} pointer-events: ${pointerEvents}; font-family: var(--folium-font, inherit); color: var(--folium-primary, inherit);`;
-            shadowRoot.replaceChildren(container);
+            if (shouldApplyNativePanelMotion) {
+                const motionStyle = document.createElement('style');
+                motionStyle.setAttribute('data-folia-native-panel-motion', '1');
+                motionStyle.textContent = FOLIA_NATIVE_PANEL_SHADOW_CSS;
+                const origin = getFoliumTriggerOrigin();
+                const hostRect = host.getBoundingClientRect();
+                const fallbackRect = hostRect.width > 0 && hostRect.height > 0
+                    ? hostRect
+                    : { left: 0, top: 0, width: window.innerWidth || 1280, height: window.innerHeight || 800 };
+                const { dx, dy } = computeOriginOffset(origin, fallbackRect, 0.14, 48);
+                container.style.setProperty('--folia-from-x', `${dx}px`);
+                container.style.setProperty('--folia-from-y', `${dy}px`);
+                container.setAttribute('data-folia-panel-animate', 'in');
+                shadowRoot.replaceChildren(motionStyle, container);
+                panelObserver = new MutationObserver((mutations) => {
+                    for (const mutation of mutations) {
+                        for (const added of mutation.addedNodes) {
+                            markPanelChild(added);
+                        }
+                    }
+                });
+                panelObserver.observe(container, { childList: true, subtree: true });
+            } else {
+                shadowRoot.replaceChildren(container);
+            }
         } else {
             container = document.createElement('div');
             container.style.cssText = `position: relative; width: 100%;${fill ? ' height: 100%;' : ''} pointer-events: ${pointerEvents};`;
+            if (shouldApplyNativePanelMotion) {
+                host.setAttribute('data-folia-panel-motion', '1');
+            } else {
+                host.removeAttribute('data-folia-panel-motion');
+            }
             host.replaceChildren(container);
         }
 
@@ -110,10 +176,11 @@ export function FoliumMountHost<Ctx>({
 
         return () => {
             // The mod's own disposers first, then what it left behind.
+            panelObserver?.disconnect();
             scope.end();
             container.remove();
         };
-    }, [modId, where, entryKind, mount, ctx, shadow, fill, pointerEvents]);
+    }, [modId, where, entryKind, entryId, mount, ctx, shadow, fill, pointerEvents]);
 
     return (
         <div

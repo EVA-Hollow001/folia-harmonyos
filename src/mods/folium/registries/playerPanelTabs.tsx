@@ -1,6 +1,8 @@
 import React, { useMemo } from 'react';
+import { motion } from 'framer-motion';
 import { Puzzle } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { kitTransition, useKitReducedMotion } from '@/components/modal/settings/kit/motion';
 import { useLucideIcons } from '@/hooks/useLucideIcons';
 import { lucideExportName, resolveLucideIcon } from '@/services/lucideIconResolver';
 import type { Theme } from '@/types';
@@ -9,6 +11,7 @@ import { toFoliumTheme } from '../dto';
 import { resolveFoliumLabel } from '../../params/params';
 import { createFoliumRegistry, useFoliumRegistryEntries, type FoliumRegistryEntry } from '../../runtime/registry';
 import { FoliumMountHost } from '../../runtime/FoliumMountHost';
+import { FOLIA_PANEL_TAB_ENTER, FOLIA_SCENE_FADE, isFoliumSceneMod } from '../../runtime/foliumPanelMotion';
 import { foliumMountName } from '../kinds';
 import { useFoliumPanelContext } from './useFoliumPanelContext';
 
@@ -80,21 +83,30 @@ const FoliumPanelTabContent: React.FC<{
     isDaylight: boolean;
 }> = ({ entry, theme, isDaylight }) => {
     const { i18n } = useTranslation();
+    const reduced = useKitReducedMotion();
+    const isScene = isFoliumSceneMod(entry.modId, entry.id);
     const ctx = useFoliumPanelContext(theme, isDaylight, i18n.language);
     const foliumTheme = useMemo(() => toFoliumTheme(theme, isDaylight), [theme, isDaylight]);
     return (
-        <FoliumMountHost
-            modId={entry.modId}
-            where={`panel tab ${entry.id}`}
-            entryKind={PANEL_TAB}
-            entryId={entry.id}
-            mount={entry.def.mount}
-            ctx={ctx}
-            shadow
-            fill={false}
-            theme={foliumTheme}
+        <motion.div
+            initial={reduced ? false : (isScene ? FOLIA_SCENE_FADE.initial : FOLIA_PANEL_TAB_ENTER.initial)}
+            animate={isScene ? FOLIA_SCENE_FADE.animate : FOLIA_PANEL_TAB_ENTER.animate}
+            transition={kitTransition(isScene ? 'fast' : 'move', reduced)}
             className="w-full"
-        />
+        >
+            <FoliumMountHost
+                modId={entry.modId}
+                where={`panel tab ${entry.id}`}
+                entryKind={PANEL_TAB}
+                entryId={entry.id}
+                mount={entry.def.mount}
+                ctx={ctx}
+                shadow
+                fill={false}
+                theme={foliumTheme}
+                className="w-full"
+            />
+        </motion.div>
     );
 };
 

@@ -3,6 +3,7 @@ import { PlayerState } from '../../types';
 import type { SongResult, StageLoopMode } from '../../types';
 import type { NextTrackOptions } from '../../types/appPlayback';
 import type { HifiPlaybackStatus, PlaybackRoute } from '../../types/hifi';
+import { useAudioSettingsStore } from '../../stores/useAudioSettingsStore';
 import { useHifiSettingsStore } from '../../stores/useHifiSettingsStore';
 import { setPlayerState, usePlaybackStore } from '../../stores/usePlaybackStore';
 import { hifiEngine, useHifiEngineStore } from '../../services/hifi/hifiEngine';
@@ -130,6 +131,8 @@ export function useHifiGaplessPreload({ handleNextTrack, playSong, loopMode, isF
     // hifiRouteFor 自己读这些 store；订阅它们只是为了在设置、运行时或熔断变了时重新判一次。
     const enabled = useHifiSettingsStore(state => state.enabled);
     const navidrome = useHifiSettingsStore(state => state.navidrome);
+    const bypassEqualizer = useHifiSettingsStore(state => state.bypassEqualizer);
+    const eqEnabled = useAudioSettingsStore(state => state.audioEqualizerSettings.enabled);
     const runtimeAvailable = useHifiEngineStore(state => state.runtime?.available === true);
     const circuitOpen = useHifiEngineStore(state => state.circuitOpen);
 
@@ -141,9 +144,9 @@ export function useHifiGaplessPreload({ handleNextTrack, playSong, loopMode, isF
     const desired = useMemo(() => hifiGaplessNextSong({
         playbackRoute, current, loadState, engineTrackKey, engineStatus, playQueue, currentSong, loopMode, isFmMode,
     }),
-    // enabled、navidrome、runtimeAvailable、circuitOpen 不在函数体里，是 hifiRouteFor 读的。
+    // enabled、navidrome、bypassEqualizer、eqEnabled、runtimeAvailable、circuitOpen 不在函数体里，是 hifiRouteFor 读的。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [circuitOpen, current, currentSong, enabled, engineStatus, engineTrackKey, isFmMode, loadState, loopMode, navidrome, playQueue, playbackRoute, runtimeAvailable]);
+    [bypassEqualizer, circuitOpen, current, currentSong, enabled, engineStatus, engineTrackKey, eqEnabled, isFmMode, loadState, loopMode, navidrome, playQueue, playbackRoute, runtimeAvailable]);
     const desiredKey = desired ? getPlaybackSongKey(desired) : null;
     const desiredRef = useRef<SongResult | null>(desired);
     useEffect(() => {

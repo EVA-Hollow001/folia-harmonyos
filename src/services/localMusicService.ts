@@ -22,6 +22,8 @@ import { getLocalLyricFilePriority, isSameLocalLyricFormatOrder, normalizeLocalL
 import { readLyricFile } from '../utils/lyrics/lyricFileDecoding';
 import { isLocalFolderIgnored, normalizeLocalFolderPath, runLocalFolderMutation, setLocalFolderIgnored } from './localLibraryFolderIgnore';
 import { LOCAL_MUSIC_UPDATED_EVENT, notifyLocalMusicUpdated } from './localMusicEvents';
+import { resolveMobileLocalAudioUrl, importMobileLocalAudio } from './mobile/mobileLocalLibrary';
+import { isHarmonyMobile } from './mobile/harmonyMobileHost';
 import { handleLocalSongFilesChanged } from './localMetadataFill';
 import { autoMatchedCoverLane } from './localMetadataCoverDownloads';
 
@@ -301,6 +303,11 @@ async function getImportDirectoryHandle(expectedRootName?: string): Promise<File
         }
 
         return persistedHandle;
+    }
+
+    if (isHarmonyMobile()) {
+        await importMobileLocalAudio(200);
+        return null;
     }
 
     const availability = getLocalLibraryAvailability();
@@ -1660,6 +1667,11 @@ async function cleanupDirHandleIfUnused(rootFolderName: string): Promise<void> {
 // Get audio blob from local song using fileHandle
 // Returns blob URL if fileHandle exists, null otherwise
 export async function getAudioFromLocalSong(song: LocalSong): Promise<string | null> {
+    const mobileUrl = resolveMobileLocalAudioUrl(song);
+    if (mobileUrl) {
+        return mobileUrl;
+    }
+
     const fileHandle = await getAccessibleFileHandle(song);
 
     if (fileHandle) {
