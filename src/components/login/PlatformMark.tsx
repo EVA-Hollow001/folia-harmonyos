@@ -77,7 +77,7 @@ export const AccountPicture: React.FC<AccountPictureProps> = ({ user, size, prov
                     className="grid h-full w-full place-items-center rounded-full bg-[var(--st-fill2)] font-semibold leading-none text-[color:var(--st-t1)]"
                     style={{ fontSize: Math.round(size * 0.42) }}
                 >
-                    {[...user.nickname.trim()][0] ?? ''}
+                    {[...(user?.nickname ?? '').trim()][0] ?? ''}
                 </span>
             )}
             {providerId && (

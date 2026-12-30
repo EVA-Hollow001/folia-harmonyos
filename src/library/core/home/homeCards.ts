@@ -16,7 +16,7 @@ export const getProviderCollectionArtistLabel = (
     collection: Pick<ProviderCollection, 'artists' | 'creator'> | null | undefined,
 ): string => {
     const artists = collection?.artists
-        ?.map(artist => artist.name.trim())
+        ?.map(artist => (artist?.name ?? '').trim())
         .filter(Boolean)
         .join(', ');
     return artists || collection?.creator?.nickname || '';

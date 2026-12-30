@@ -59,11 +59,25 @@ interface StoredRegistry {
 }
 
 const REGISTRY_FILE = 'registry.json';
-const MOBILE_DEFAULT_OFF_MODS: string[] = ['lyrics-list', 'more-progress-buttons', 'control-bar-tweaks'];
+const MOBILE_DEFAULT_OFF_MODS: string[] = [
+  'lyrics-list',
+  'more-progress-buttons',
+  'control-bar-tweaks',
+  'antialias-ssaa-msaa',
+  'particles3d',
+  'molten-iron-fireworks',
+];
+const MAX_FILE_CACHE_BYTES = 256 * 1024;
+const MAX_FILE_CACHE_ENTRIES = 64;
 
 export class MobileModStore {
   private context: common.UIAbilityContext | null = null;
   private modsDir: string = '';
+  private fileCache: Map<string, ArrayBuffer> = new Map<string, ArrayBuffer>();
+
+  private clearFileCache(): void {
+    this.fileCache.clear();
+  }
 
   init(context: common.UIAbilityContext): void {
     this.context = context;
@@ -174,7 +188,8 @@ export class MobileModStore {
           if (!fs.accessSync(manifestPath)) continue;
           const m = JSON.parse(fs.readTextSync(manifestPath)) as MobileModManifest;
           if (!m || !m.id || !m.name) continue;
-          const enabled = reg.enabled[m.id] !== false;
+          const explicit = reg.enabled[m.id];
+          const enabled = explicit !== undefined ? explicit !== false : (MOBILE_DEFAULT_OFF_MODS.indexOf(m.id) < 0);
           const hasMain = Boolean(m.main);
           const clientFile = m.client ?? '';
           out.push({
@@ -212,6 +227,7 @@ export class MobileModStore {
 
   uninstallMod(modId: string): MobileModEntry[] {
     const dir = `${this.modsDir}/${modId}`;
+    this.clearFileCache();
     try {
       fs.rmdirSync(dir);
     } catch {
@@ -286,6 +302,7 @@ export class MobileModStore {
       const reg = this.readRegistry();
       reg.enabled[manifest.id] = true;
       this.writeRegistry(reg);
+      this.clearFileCache();
       const okRes: MobileModInstallResult = { ok: true, id: manifest.id };
       return okRes;
     } catch (err) {
@@ -381,12 +398,21 @@ export class MobileModStore {
       imported += 1;
     }
     this.writeRegistry(reg);
+    this.clearFileCache();
     const okRes: MobileModBundleImportResult = { ok: true, imported };
     return okRes;
   }
 
   readModFile(modId: string, relPath: string): ArrayBuffer | null {
     const cleanRel = relPath.replace(/\.\./g, '').replace(/^\/+/, '');
+    const cacheKey = `${modId}/${cleanRel}`;
+    const cached = this.fileCache.get(cacheKey);
+    if (cached) {
+      // Refresh LRU order
+      this.fileCache.delete(cacheKey);
+      this.fileCache.set(cacheKey, cached);
+      return cached.slice(0);
+    }
     const full = `${this.modsDir}/${modId}/${cleanRel}`;
     try {
       if (!fs.accessSync(full)) return null;
@@ -395,6 +421,13 @@ export class MobileModStore {
       const buf = new ArrayBuffer(stat.size);
       fs.readSync(f.fd, buf, { offset: 0, length: stat.size });
       fs.closeSync(f);
+      if (stat.size > 0 && stat.size <= MAX_FILE_CACHE_BYTES) {
+        if (this.fileCache.size >= MAX_FILE_CACHE_ENTRIES) {
+          const oldestKey = this.fileCache.keys().next().value as string | undefined;
+          if (oldestKey) this.fileCache.delete(oldestKey);
+        }
+        this.fileCache.set(cacheKey, buf.slice(0));
+      }
       return buf;
     } catch {
       return null;

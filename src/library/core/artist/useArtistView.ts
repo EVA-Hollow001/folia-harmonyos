@@ -150,7 +150,7 @@ export const useArtistView = ({
         },
     }), []);
 
-    const isFilterActive = query.trim().length > 0;
+    const isFilterActive = (query ?? '').trim().length > 0;
     const surfaceState = (): LibraryArtistSurfaceState => ({
         artistKey: sessionKey,
         availableActions: resolveArtistSurfaceActions(capabilities, declaredActions),

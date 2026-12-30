@@ -72,6 +72,7 @@ export class MobileHifiService {
   private onDebugLog: ((line: string) => void) | null = null;
   private seq: number = 0;
   private clockSeq: number = 0;
+  private lastClockTickAt: number = 0;
   private state: MobileHifiEngineState = {
     status: 'idle',
     processRunning: false,
@@ -193,6 +194,11 @@ export class MobileHifiService {
   }
 
   private pushClock(reason: 'tick' | 'seek' | 'pause' | 'resume' | 'load'): void {
+    const now = Date.now();
+    if (reason === 'tick' && now - this.lastClockTickAt < 200) {
+      return;
+    }
+    this.lastClockTickAt = now;
     this.clockSeq += 1;
     this.emit('hifi:clock', JSON.stringify({
       trackKey: this.state.trackKey,
@@ -200,7 +206,7 @@ export class MobileHifiService {
       paused: this.state.paused,
       reason,
       seq: this.clockSeq,
-      sampledAtMs: Date.now(),
+      sampledAtMs: now,
     }));
   }
 

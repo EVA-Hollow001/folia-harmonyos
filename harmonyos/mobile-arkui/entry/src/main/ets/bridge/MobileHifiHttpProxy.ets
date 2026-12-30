@@ -14,6 +14,13 @@ interface ParsedProxyRequest {
   range: string;
 }
 
+interface ProxyConnState {
+  closed: boolean;
+}
+
+const MAX_CONCURRENT_CONNS = 6;
+const MAX_PENDING_BYTES = 2 * 1024 * 1024;
+
 /**
  * 本地 HTTPS -> HTTP 流式 Range 代理（127.0.0.1:18931..18945）。
  * 手机端 libmpv.so 编译时仅含 ff_http_protocol，无 ff_https_protocol/ff_tls_protocol，
@@ -25,6 +32,7 @@ export class MobileHifiHttpProxy {
   private started: boolean = false;
   private seq: number = 0;
   private entries: Map<string, ProxyStreamEntry> = new Map<string, ProxyStreamEntry>();
+  private activeCleanups: Array<() => void> = [];
   private textDecoder: util.TextDecoder = util.TextDecoder.create('utf-8', { ignoreBOM: true });
   private textEncoder: util.TextEncoder = new util.TextEncoder();
   private onDebugLog: ((line: string) => void) | null = null;
@@ -125,15 +133,37 @@ export class MobileHifiHttpProxy {
     return this.sendBytes(conn, ab);
   }
 
+  private registerConnCleanup(fn: () => void): void {
+    this.activeCleanups.push(fn);
+    while (this.activeCleanups.length > MAX_CONCURRENT_CONNS) {
+      const oldest = this.activeCleanups.shift();
+      if (oldest) {
+        try {
+          oldest();
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  private removeConnCleanup(fn: () => void): void {
+    const idx = this.activeCleanups.indexOf(fn);
+    if (idx >= 0) {
+      this.activeCleanups.splice(idx, 1);
+    }
+  }
+
   private handleConnection(conn: socket.TCPSocketConnection): void {
     let headerBuf = '';
     let handled = false;
-    let closed = false;
+    const state: ProxyConnState = { closed: false };
     let client: http.HttpRequest | null = null;
 
     const cleanup = (): void => {
-      if (closed) return;
-      closed = true;
+      if (state.closed) return;
+      state.closed = true;
+      this.removeConnCleanup(cleanup);
       if (client) {
         try {
           client.destroy();
@@ -149,16 +179,10 @@ export class MobileHifiHttpProxy {
       }
     };
 
+    this.registerConnCleanup(cleanup);
+
     conn.on('close', () => {
-      closed = true;
-      if (client) {
-        try {
-          client.destroy();
-        } catch {
-          // ignore
-        }
-        client = null;
-      }
+      cleanup();
     });
 
     conn.on('error', () => {
@@ -166,7 +190,7 @@ export class MobileHifiHttpProxy {
     });
 
     conn.on('message', (msg: socket.SocketMessageInfo) => {
-      if (handled || closed) return;
+      if (handled || state.closed) return;
       const chunk = new Uint8Array(msg.message);
       headerBuf += this.textDecoder.decodeToString(chunk);
       const endIdx = headerBuf.indexOf('\r\n\r\n');
@@ -199,7 +223,7 @@ export class MobileHifiHttpProxy {
         return;
       }
       client = http.createHttp();
-      this.pumpUpstream(conn, client, entry, parsed, cleanup);
+      this.pumpUpstream(conn, client, entry, parsed, state, cleanup);
     });
   }
 
@@ -208,6 +232,7 @@ export class MobileHifiHttpProxy {
     client: http.HttpRequest,
     entry: ProxyStreamEntry,
     parsed: ParsedProxyRequest,
+    state: ProxyConnState,
     cleanup: () => void,
   ): void {
     const reqHeaders: Record<string, string> = {};
@@ -222,10 +247,10 @@ export class MobileHifiHttpProxy {
 
     let sendChain: Promise<void> = Promise.resolve();
     let headersSent = false;
-    let aborted = false;
+    let pendingBytes = 0;
 
     client.on('headersReceive', (rawHeaders: Object) => {
-      if (headersSent || aborted) return;
+      if (headersSent || state.closed) return;
       headersSent = true;
       const norm: Record<string, string> = {};
       const keys = Object.keys(rawHeaders);
@@ -252,26 +277,46 @@ export class MobileHifiHttpProxy {
         respHead += `Content-Length: ${contentLength}\r\n`;
       }
       respHead += 'Connection: close\r\n\r\n';
-      sendChain = sendChain.then(() => this.sendText(conn, respHead)).catch(() => {
-        aborted = true;
+      sendChain = sendChain.then(() => {
+        if (state.closed) return;
+        return this.sendText(conn, respHead);
+      }).catch(() => {
         cleanup();
       });
+      if (parsed.method === 'HEAD') {
+        sendChain = sendChain.finally(() => {
+          cleanup();
+        });
+      }
     });
 
     client.on('dataReceive', (data: ArrayBuffer) => {
-      if (aborted) return;
+      if (state.closed || parsed.method === 'HEAD') return;
+      const byteLen = data.byteLength;
+      if (pendingBytes + byteLen > MAX_PENDING_BYTES) {
+        this.log(`[FoliaHifiProxy] backpressure abort pending=${pendingBytes} add=${byteLen}`);
+        cleanup();
+        return;
+      }
       const copy = data.slice(0);
       if (!headersSent) {
         headersSent = true;
         const fallbackHead = 'HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\nConnection: close\r\n\r\n';
-        sendChain = sendChain.then(() => this.sendText(conn, fallbackHead)).catch(() => {
-          aborted = true;
+        sendChain = sendChain.then(() => {
+          if (state.closed) return;
+          return this.sendText(conn, fallbackHead);
+        }).catch(() => {
           cleanup();
         });
       }
-      sendChain = sendChain.then(() => this.sendBytes(conn, copy)).catch(() => {
-        aborted = true;
+      pendingBytes += byteLen;
+      sendChain = sendChain.then(() => {
+        if (state.closed) return;
+        return this.sendBytes(conn, copy);
+      }).catch(() => {
         cleanup();
+      }).finally(() => {
+        pendingBytes = Math.max(0, pendingBytes - byteLen);
       });
     });
 
@@ -290,16 +335,16 @@ export class MobileHifiHttpProxy {
       remoteValidation: 'skip',
     };
     void client.requestInStream(entry.url, opts).then((code: number) => {
-      if (code >= 400 && !headersSent) {
+      if (code >= 400 && !headersSent && !state.closed) {
         this.log(`[FoliaHifiProxy] upstream HTTP ${code}`);
         void this.sendText(conn, `HTTP/1.1 ${code} Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`).finally(cleanup);
       }
     }).catch((err: BusinessError) => {
       const msg = err?.message ?? String(err);
-      if (!aborted && msg.indexOf('Failed to write the received data') < 0) {
+      if (!state.closed && msg.indexOf('Failed to write the received data') < 0) {
         this.log(`[FoliaHifiProxy] stream err: ${msg}`);
       }
-      if (!headersSent) {
+      if (!headersSent && !state.closed) {
         void this.sendText(conn, 'HTTP/1.1 502 Bad Gateway\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\nContent-Length: 0\r\n\r\n').finally(cleanup);
       } else {
         cleanup();
@@ -308,6 +353,15 @@ export class MobileHifiHttpProxy {
   }
 
   destroy(): void {
+    const copy = this.activeCleanups.slice();
+    this.activeCleanups = [];
+    for (let i = 0; i < copy.length; i++) {
+      try {
+        copy[i]();
+      } catch {
+        // ignore
+      }
+    }
     this.entries.clear();
     if (this.server) {
       try {

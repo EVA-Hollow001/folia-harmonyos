@@ -12,6 +12,7 @@ let directModeEnabled = false;
 let fallbackInstalled = false;
 let lastHidEvent = null;
 let lastOpenInfo = null;
+let lastFallbackDispatch = { action: '', at: 0 };
 
 function loadNative() {
   if (nativeMod) return nativeMod;
@@ -47,7 +48,17 @@ function mainWindow() {
 function dispatchHidAction(evt) {
   if (!evt || !evt.action) return { ok: false };
   const action = String(evt.action);
-  lastHidEvent = Object.assign({ at: Date.now() }, evt);
+  const src = String(evt.source || 'usb-hid');
+  const now = Date.now();
+  // 80ms 源间去重：仅对 before-input-event 来源防抖，避免和渲染进程 keydown 重复触发音量翻倍；
+  // 真实 USB HID 连发由 C++ 层 110ms 控制不被误伤。
+  if (src === 'before-input-event' && action === lastFallbackDispatch.action && now - lastFallbackDispatch.at < 80) {
+    return { ok: true, deduped: true };
+  }
+  if (src === 'before-input-event') {
+    lastFallbackDispatch = { action, at: now };
+  }
+  lastHidEvent = Object.assign({ at: now }, evt);
   if (action === 'raw') {
     console.info('[ohos-usb-hid] raw report: ' + (evt.rawHex || ''));
     return { ok: true, ignored: true };
@@ -58,16 +69,31 @@ function dispatchHidAction(evt) {
   const syncHwVolume = (res) => {
     try {
       if (!res || typeof res !== 'object') return;
+      const isMuteAction = action === 'toggle-mute' && typeof res.muted === 'boolean';
+      const isVolAction = (action === 'volume-up' || action === 'volume-down') && typeof res.volume === 'number';
+      if (!isMuteAction && !isVolAction) return;
+      const muted = Boolean(res.muted);
+      const pct = muted && isMuteAction ? 0 : Math.round((typeof res.volume === 'number' ? res.volume : 1) * 100);
+      let hwOk = false;
       const m = loadNative();
-      if (!m || typeof m.setHardwareVolume !== 'function') return;
-      if (!lastOpenInfo || !lastOpenInfo.hasFeatureUnit) return;
-      if (action === 'toggle-mute' && typeof res.muted === 'boolean') {
-        const pct = res.muted ? 0 : Math.round((typeof res.volume === 'number' ? res.volume : 1) * 100);
-        m.setHardwareVolume(pct);
-      } else if ((action === 'volume-up' || action === 'volume-down') && typeof res.volume === 'number') {
-        m.setHardwareVolume(Math.round(res.volume * 100));
+      if (m && typeof m.setHardwareVolume === 'function') {
+        const st = getStatus();
+        const hasFU = Boolean((lastOpenInfo && lastOpenInfo.hasFeatureUnit) || (st && st.hasFeatureUnit));
+        if (hasFU) {
+          const r = m.setHardwareVolume(pct, muted);
+          const parsed = parseJson(r, { ok: false });
+          hwOk = Boolean(parsed && parsed.ok);
+          if (hwOk) console.info('[ohos-usb-hid] syncHwVolume -> ' + r);
+        }
       }
-    } catch (_) {}
+      // 在 ohaudio 共享/系统音频模式下（acClaimed=false），实时把 W2 物理音量键同步至活跃 libmpv 输出响度
+      if (!hwOk && typeof global.__ohosHifiSetLiveVolume === 'function') {
+        const lr = global.__ohosHifiSetLiveVolume(pct, muted);
+        console.info('[ohos-usb-hid] syncLiveMpvVolume -> ' + JSON.stringify(lr));
+      }
+    } catch (e) {
+      console.warn('[ohos-usb-hid] syncHwVolume err: ' + String(e));
+    }
   };
 
   try {
@@ -121,15 +147,30 @@ let autoHidTimer = null;
 function autoAttachAuthorizedHid() {
   try {
     const st = getStatus();
-    if (st && st.open && st.hidClaimed) return;
     const listed = listDevices();
-    if (!listed || !Array.isArray(listed.devices) || listed.devices.length === 0) return;
+    const devices = (listed && Array.isArray(listed.devices)) ? listed.devices : [];
+
+    // 热插拔自愈：若已打开但检测到断连，或当前 USB 列表里已无该设备名，立即释放旧句柄
+    if (st && st.open) {
+      const stillPresent = devices.some((d) => d && d.deviceName === st.deviceName);
+      if (st.hidDisconnected || !stillPresent) {
+        console.info('[ohos-usb-hid] stale/disconnected device released: ' + st.deviceName + ' disconnected=' + Boolean(st.hidDisconnected) + ' present=' + stillPresent);
+        const keepDirect = directModeEnabled;
+        release();
+        directModeEnabled = keepDirect;
+      }
+    }
+
+    if (devices.length === 0) return;
+    const cur = getStatus();
     // 只挂载已获得系统授权且包含 HID 接口的 USB 声卡，绝不抢占 Audio 接口 0/1
-    const permDev = listed.devices.find((d) => d && d.hasPermission && d.hasHid);
+    const permDev = devices.find((d) => d && d.hasPermission && d.hasHid);
     if (!permDev) return;
-    const res = ensureOpen(permDev.deviceName);
-    if (res && res.ok) {
-      console.info('[ohos-usb-hid] auto-attached authorized HID device: ' + permDev.deviceName + ' hidClaimed=' + res.hidClaimed);
+    if (!cur.open || cur.deviceName !== permDev.deviceName || (!cur.hidClaimed && !cur.hidKernelRebound)) {
+      const res = ensureOpen(permDev.deviceName);
+      if (res && res.ok) {
+        console.info('[ohos-usb-hid] auto-attached authorized HID device: ' + permDev.deviceName + ' hidClaimed=' + res.hidClaimed + ' hidMode=' + (res.hidMode || ''));
+      }
     }
   } catch (e) {
     console.warn('[ohos-usb-hid] autoAttach err: ' + String(e));
@@ -146,14 +187,21 @@ function installMediaKeyFallback() {
     MediaStop: 'pause',
     MediaTrackNext: 'next',
     MediaTrackPrevious: 'previous',
+    AudioVolumeUp: 'volume-up',
+    VolumeUp: 'volume-up',
+    AudioVolumeDown: 'volume-down',
+    VolumeDown: 'volume-down',
+    AudioVolumeMute: 'toggle-mute',
+    VolumeMute: 'toggle-mute',
   };
   const attach = (wc) => {
     if (!wc || wc.isDestroyed() || wc.__ohosMediaKeyAttached) return;
     wc.__ohosMediaKeyAttached = true;
-    wc.on('before-input-event', (_event, input) => {
+    wc.on('before-input-event', (event, input) => {
       if (!input || input.type !== 'keyDown') return;
       const action = map[input.key] || map[input.code];
       if (!action) return;
+      if (event && typeof event.preventDefault === 'function') event.preventDefault();
       dispatchHidAction({ action, source: 'before-input-event', key: input.key });
     });
   };
@@ -162,8 +210,8 @@ function installMediaKeyFallback() {
     try { attach(w.webContents); } catch (_) {}
   }
   if (!autoHidTimer) {
-    setTimeout(autoAttachAuthorizedHid, 5000);
-    autoHidTimer = setInterval(autoAttachAuthorizedHid, 12000);
+    setTimeout(autoAttachAuthorizedHid, 3500);
+    autoHidTimer = setInterval(autoAttachAuthorizedHid, 5000);
   }
   console.info('[ohos-usb-dac] MediaKey fallback & auto HID attach installed');
 }
@@ -220,7 +268,9 @@ function ensureOpen(deviceName) {
     if (evt) dispatchHidAction(evt);
   });
   const res = parseJson(raw, { ok: false });
-  if (res && res.ok) lastOpenInfo = res;
+  if (res && res.ok) {
+    lastOpenInfo = (res.alreadyOpen && lastOpenInfo) ? Object.assign({}, lastOpenInfo, res) : res;
+  }
   console.info('[ohos-usb-dac] ensureOpen(' + target + ') -> ' + JSON.stringify(res));
   return res;
 }
@@ -268,6 +318,14 @@ async function setDirectEnabled(enabled, deviceName) {
   return { ok: true, directModeEnabled: true, permission: perm, status: getStatus() };
 }
 
+function setHardwareVolume(percent, muted) {
+  const m = loadNative();
+  if (!m || typeof m.setHardwareVolume !== 'function') return { ok: false, error: nativeLoadErr || 'unavailable' };
+  const pct = Math.max(0, Math.min(100, Math.round(Number(percent) || 0)));
+  const isMuted = typeof muted === 'boolean' ? muted : pct === 0;
+  return parseJson(m.setHardwareVolume(pct, isMuted), { ok: false });
+}
+
 function getStatus() {
   const m = loadNative();
   const base = m ? parseJson(m.getStatus(), { ok: false }) : { ok: false, usbLibLoaded: false, error: nativeLoadErr };
@@ -289,6 +347,7 @@ module.exports = {
   release,
   setDirectEnabled,
   getStatus,
+  setHardwareVolume,
   dispatchHidAction,
   installMediaKeyFallback,
   isDirectEnabled: () => directModeEnabled,

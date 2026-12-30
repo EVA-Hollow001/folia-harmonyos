@@ -21,9 +21,15 @@ let gainNode: GainNode | null = null;
 let currentIdentity: Blob | string | null = null;
 let objectUrl: string | null = null;
 let blockedUntil = 0;
+let mobileTapErrorUntil = 0;
 let lastSyncAt = 0;
 let lastPaused = true;
 let gestureHookInstalled = false;
+
+const isMobileHost = () => (
+    typeof window !== 'undefined'
+    && Boolean((window as unknown as { foliaMobile?: unknown }).foliaMobile)
+);
 
 const isExclusiveOutput = () => {
     try {
@@ -57,10 +63,20 @@ const ensureGraph = (): boolean => {
     if (isExclusiveOutput()) return false;
     try {
         const el = document.createElement('audio');
-        el.preload = 'auto';
+        el.preload = 'metadata';
         el.volume = 1;
         el.muted = false;
         el.style.display = 'none';
+        el.addEventListener('error', () => {
+            if (!isMobileHost()) return;
+            mobileTapErrorUntil = performance.now() + 30000;
+            try {
+                el.pause();
+                el.removeAttribute('src');
+                el.load();
+            } catch { /* noop */ }
+            console.info('[HiFi][Spectrum] 手机端旁路音频加载失败，30 秒内使用平滑律动兜底');
+        });
         document.body.appendChild(el);
         audioEl = el;
         const AudioContextClass = window.AudioContext
@@ -86,6 +102,7 @@ const ensureGraph = (): boolean => {
 
 /** 起播/无缝换曲/冷启动接管时换上当前 HiFi 音轨的旁路源；仅在建图成功后记录身份避免失败短路。 */
 export const setHifiSpectrumSource = (source: HifiTrackSource) => {
+    if (isMobileHost() && performance.now() < mobileTapErrorUntil) return;
     const identity = source.kind === 'local' ? source.file : source.streamUrl;
     if (identity === currentIdentity && audioEl && audioEl.getAttribute('src')) return;
     if (!ensureGraph() || !audioEl) return;

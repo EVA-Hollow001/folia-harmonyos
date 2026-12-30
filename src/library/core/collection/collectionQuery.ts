@@ -26,7 +26,7 @@ export const getTrackSearchText = (track: SongResult): string => {
         .toLowerCase();
 };
 
-export const normalizeTrackQuery = (query: string): string => query.trim().toLowerCase();
+export const normalizeTrackQuery = (query: string): string => (query ?? '').trim().toLowerCase();
 
 /**
  * 命中 query 的下标（保持原顺序）。query 为空时返回 null，表示「没有筛选」，

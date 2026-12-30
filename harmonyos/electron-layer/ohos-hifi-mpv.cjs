@@ -20,6 +20,26 @@ let selectedOhosExclusive = false;
 let appliedOhosDevice = null;
 let appliedOhosExclusive = false;
 let lastOhosDeviceList = { devices: [], enhancedRoutingSupported: false };
+let activeMpvHandle = null;
+let activeMpvBridgeApi = null;
+
+function setLiveVolume(percent, muted) {
+  if (!activeMpvHandle || !activeMpvBridgeApi || typeof activeMpvBridgeApi.setPropAsync !== 'function') {
+    return { ok: false, reason: 'no_active_mpv' };
+  }
+  const pct = Math.max(0, Math.min(100, Number(percent)));
+  const isMuted = Boolean(muted);
+  // 与上游 Folia 一致：mpv 的 volume 按立方根曲线映射（应用 50% -> mpv 79.37）
+  const mpvVol = isMuted ? 0 : Math.cbrt(pct / 100) * 100;
+  try {
+    const rcV = activeMpvBridgeApi.setPropAsync(activeMpvHandle, 990001, 'volume', toArgStr(mpvVol));
+    const rcM = activeMpvBridgeApi.setPropAsync(activeMpvHandle, 990002, 'mute', isMuted ? 'yes' : 'no');
+    return { ok: rcV >= 0 && rcM >= 0, mpvVol: Number(mpvVol.toFixed(2)), muted: isMuted, rcV, rcM };
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e) };
+  }
+}
+global.__ohosHifiSetLiveVolume = setLiveVolume;
 
 function loadAudioRoute() {
   if (audioRoute || audioRouteErr) return audioRoute;
@@ -412,6 +432,10 @@ function ohosSpawnMpv(cmd, args, opts) {
   const cleanupMpv = () => {
     if (destroyed) return;
     destroyed = true;
+    if (activeMpvHandle === handle) {
+      activeMpvHandle = null;
+      activeMpvBridgeApi = null;
+    }
     if (handle && bridgeApi) {
       try { bridgeApi.destroy(handle); } catch (e) { log('destroy err: ' + String(e)); }
     }
@@ -514,6 +538,8 @@ function ohosSpawnMpv(cmd, args, opts) {
   try {
     handle = bridgeApi.create();
     if (!handle) throw new Error('mpv_create returned null');
+    activeMpvHandle = handle;
+    activeMpvBridgeApi = bridgeApi;
 
     const skipKeys = new Set(['input-ipc-client', 'input-ipc-server', 'config', 'no-config']);
     for (const a of (args || [])) {
@@ -737,4 +763,4 @@ function install() {
   };
 }
 
-module.exports = { install, runtimeStatus, ohosSpawnMpv, robustFetchFn, loadAudioRoute, getOhosOutputDevices, applyOhosDeviceAndExclusive };
+module.exports = { install, runtimeStatus, ohosSpawnMpv, robustFetchFn, loadAudioRoute, getOhosOutputDevices, applyOhosDeviceAndExclusive, setLiveVolume };

@@ -737,7 +737,7 @@ struct Index {
             const src = event.message.getSourceId();
             const ln = event.message.getLineNumber();
             console.info(`[FoliaJS:${lv}] ${msg} (${src}:${ln})`);
-            if (lv >= 2 || msg.indexOf('[Folia') >= 0 || msg.indexOf('[QQ') >= 0 || msg.indexOf('[HiFi') >= 0 || msg.indexOf('[LocalMusic') >= 0) {
+            if (lv >= 3 || msg.indexOf('[FoliaHifi') >= 0 || msg.indexOf('[FoliaMobile]') >= 0 || msg.indexOf('[FoliaWebErr]') >= 0) {
               this.appendDebugLog(`[FoliaJS:${lv}] ${msg} (${src}:${ln})`);
             }
           }

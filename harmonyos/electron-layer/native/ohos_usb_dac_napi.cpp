@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -163,6 +164,12 @@ struct ExclusiveState {
     int acInterface = -1;
     uint8_t clockId = 0;
     uint8_t featureUnitId = 0;
+    int16_t volMinDb = static_cast<int16_t>(-60 * 256);
+    int16_t volMaxDb = 0;
+    int16_t volResDb = 256;
+    int16_t volCurDb = 0;
+    int volRangeRc = -999;
+    int volCurRc = -999;
     std::vector<uint32_t> sampleRates;
     std::vector<AltSettingInfo> altSettings;
 
@@ -171,12 +178,31 @@ struct ExclusiveState {
     uint8_t hidEp = 0;
     uint16_t hidMaxPacket = 8;
     uint8_t hidInterval = 4;
-    bool hidClaimed = false;
+    std::atomic<bool> hidClaimed{false};
+    std::atomic<bool> hidDisconnected{false};
+    std::atomic<bool> hidKernelRebound{false};
     std::vector<HidConsumerMapping> hidMappings;
     std::atomic<bool> hidStop{false};
     std::thread hidThread;
     napi_threadsafe_function hidTsfn = nullptr;
     std::atomic<uint64_t> hidEventCount{0};
+    std::atomic<uint64_t> hidReadCalls{0};
+    std::atomic<uint64_t> hidPacketCount{0};
+    std::atomic<uint64_t> hidErrorCount{0};
+    std::atomic<int> hidLastErrno{0};
+    std::atomic<int> hidLastUrbStatus{0};
+    std::atomic<int> hidSetIdleRc{0};
+    std::atomic<int> hidGetReportRc{0};
+    std::mutex hidDiagMu;
+    std::string hidMode{"idle"};
+    std::string hidLastRawHex;
+    std::string hidNonZeroRawHex;
+
+    // Cross-thread URB handoff (prevents ISO & HID from stealing each other's REAPURBNDELAY)
+    std::mutex urbDispatchMu;
+    std::condition_variable urbDispatchCv;
+    struct usbdevfs_urb* pendingHidReapedUrb = nullptr;
+    std::vector<struct usbdevfs_urb*> pendingIsoReapedUrbs;
 
     // ISO stream state
     bool acClaimed = false;
@@ -197,6 +223,42 @@ struct ExclusiveState {
 };
 
 ExclusiveState g_st;
+constexpr uintptr_t kHidUrbTag = 0x48494455ULL;
+
+void SetHidMode(const std::string& mode) {
+    std::lock_guard<std::mutex> lk(g_st.hidDiagMu);
+    g_st.hidMode = mode;
+}
+
+void SetHidLastRaw(const std::string& hex, bool nonZero) {
+    std::lock_guard<std::mutex> lk(g_st.hidDiagMu);
+    g_st.hidLastRawHex = hex;
+    if (nonZero) g_st.hidNonZeroRawHex = hex;
+}
+
+void GetHidDiagStrings(std::string& mode, std::string& lastHex, std::string& nonZeroHex) {
+    std::lock_guard<std::mutex> lk(g_st.hidDiagMu);
+    mode = g_st.hidMode;
+    lastHex = g_st.hidLastRawHex;
+    nonZeroHex = g_st.hidNonZeroRawHex;
+}
+
+void ResetHidDiag() {
+    g_st.hidEventCount.store(0);
+    g_st.hidReadCalls.store(0);
+    g_st.hidPacketCount.store(0);
+    g_st.hidErrorCount.store(0);
+    g_st.hidLastErrno.store(0);
+    g_st.hidLastUrbStatus.store(0);
+    g_st.hidSetIdleRc.store(0);
+    g_st.hidGetReportRc.store(0);
+    g_st.hidDisconnected.store(false);
+    g_st.hidKernelRebound.store(false);
+    std::lock_guard<std::mutex> lk(g_st.hidDiagMu);
+    g_st.hidMode = "idle";
+    g_st.hidLastRawHex.clear();
+    g_st.hidNonZeroRawHex.clear();
+}
 
 int UsbControl(int fd, uint8_t reqType, uint8_t req, uint16_t val, uint16_t idx, void* data, uint16_t len, uint32_t timeoutMs = 500) {
     struct usbdevfs_ctrltransfer ctrl;
@@ -227,10 +289,17 @@ int DisconnectAndClaim(int fd, unsigned int iface) {
     return ioctl(fd, USBDEVFS_CLAIMINTERFACE, &iface);
 }
 
-void ReleaseIface(int fd, int iface) {
+void ReleaseIface(int fd, int iface, bool rebindKernel = true) {
     if (fd >= 0 && iface >= 0) {
         unsigned int u = static_cast<unsigned int>(iface);
         ioctl(fd, USBDEVFS_RELEASEINTERFACE, &u);
+        if (rebindKernel) {
+            struct usbdevfs_ioctl cmd;
+            cmd.ifno = iface;
+            cmd.ioctl_code = USBDEVFS_CONNECT;
+            cmd.data = nullptr;
+            ioctl(fd, USBDEVFS_IOCTL, &cmd);
+        }
     }
 }
 
@@ -380,6 +449,59 @@ void QuerySampleRates(int fd, ExclusiveState& st) {
     std::sort(st.sampleRates.begin(), st.sampleRates.end());
 }
 
+void QueryFeatureUnitVolumeRange(int fd, ExclusiveState& st) {
+    st.volMinDb = static_cast<int16_t>(-60 * 256);
+    st.volMaxDb = 0;
+    st.volResDb = 256;
+    st.volCurDb = 0;
+    st.volRangeRc = -999;
+    st.volCurRc = -999;
+    if (st.featureUnitId == 0 || st.acInterface < 0) return;
+    uint16_t wIndex = static_cast<uint16_t>((st.featureUnitId << 8) | (st.acInterface & 0xFF));
+    if (st.uacVersion == 2) {
+        uint8_t rbuf[16] = {0};
+        // UAC2 RANGE = 0x02, FU_VOLUME_CONTROL = 0x02 -> wValue = 0x0200 (Master)
+        int rrc = UsbControl(fd, 0xA1, 0x02, 0x0200, wIndex, rbuf, sizeof(rbuf), 300);
+        st.volRangeRc = rrc;
+        if (rrc >= 8) {
+            uint16_t numSub = static_cast<uint16_t>(rbuf[0] | (rbuf[1] << 8));
+            if (numSub >= 1) {
+                int16_t mn = static_cast<int16_t>(rbuf[2] | (rbuf[3] << 8));
+                int16_t mx = static_cast<int16_t>(rbuf[4] | (rbuf[5] << 8));
+                int16_t rs = static_cast<int16_t>(rbuf[6] | (rbuf[7] << 8));
+                if (mx > mn && rs > 0) {
+                    st.volMinDb = mn;
+                    st.volMaxDb = mx;
+                    st.volResDb = rs;
+                }
+            }
+        }
+        uint8_t cbuf[2] = {0};
+        int crc = UsbControl(fd, 0xA1, 0x01, 0x0200, wIndex, cbuf, 2, 300);
+        st.volCurRc = crc;
+        if (crc >= 2) {
+            st.volCurDb = static_cast<int16_t>(cbuf[0] | (cbuf[1] << 8));
+        }
+    } else {
+        uint8_t b[2] = {0};
+        int rMn = UsbControl(fd, 0xA1, 0x82, 0x0200, wIndex, b, 2, 250);
+        int16_t mn = static_cast<int16_t>(b[0] | (b[1] << 8));
+        int rMx = UsbControl(fd, 0xA1, 0x83, 0x0200, wIndex, b, 2, 250);
+        int16_t mx = static_cast<int16_t>(b[0] | (b[1] << 8));
+        int rRs = UsbControl(fd, 0xA1, 0x84, 0x0200, wIndex, b, 2, 250);
+        int16_t rs = static_cast<int16_t>(b[0] | (b[1] << 8));
+        st.volRangeRc = (rMn >= 2 && rMx >= 2 && rRs >= 2) ? 6 : -1;
+        if (st.volRangeRc > 0 && mx > mn && rs > 0) {
+            st.volMinDb = mn;
+            st.volMaxDb = mx;
+            st.volResDb = rs;
+        }
+        int crc = UsbControl(fd, 0xA1, 0x81, 0x0200, wIndex, b, 2, 250);
+        st.volCurRc = crc;
+        if (crc >= 2) st.volCurDb = static_cast<int16_t>(b[0] | (b[1] << 8));
+    }
+}
+
 // ---- HID Report Descriptor parser (Consumer Page 0x0C) ----
 const char* ConsumerUsageToAction(uint16_t usage) {
     switch (usage) {
@@ -523,7 +645,127 @@ void EmitHidKey(const std::string& action, uint16_t usage, const std::string& ra
     }
 }
 
-void HidThreadLoop(int fd, uint8_t ep, uint16_t maxPkt, std::string devName, std::vector<HidConsumerMapping> mappings) {
+void ProcessHidReport(
+    const uint8_t* data,
+    size_t act,
+    const std::string& devName,
+    const std::vector<HidConsumerMapping>& mappings,
+    std::vector<uint8_t>& prevBuf,
+    bool& hasPrev,
+    uint16_t& heldVolUsage,
+    std::string& heldVolRawHex,
+    std::chrono::steady_clock::time_point& heldStart,
+    std::chrono::steady_clock::time_point& lastRepeat
+) {
+    std::string rawHex = HexStr(data, act);
+    bool nonZero = false;
+    for (size_t i = 0; i < act; i++) {
+        if (data[i] != 0) { nonZero = true; break; }
+    }
+    SetHidLastRaw(rawHex, nonZero);
+
+    bool matchedAny = false;
+    uint16_t curHeldVol = 0;
+
+    if (!mappings.empty()) {
+        for (const auto& m : mappings) {
+            const uint8_t* payload = data;
+            size_t pLen = act;
+            const uint8_t* prevPayload = prevBuf.data();
+            size_t prevLen = prevBuf.size();
+            if (m.reportId != 0) {
+                if (act < 2 || data[0] != m.reportId) continue;
+                payload = data + 1;
+                pLen = act - 1;
+                if (hasPrev && prevLen >= 2 && prevBuf[0] == m.reportId) {
+                    prevPayload = prevBuf.data() + 1;
+                    prevLen = prevLen - 1;
+                } else {
+                    prevPayload = nullptr;
+                    prevLen = 0;
+                }
+            }
+            uint32_t curVal = ExtractBits(payload, pLen, m.bitOffset, m.bitSize);
+            uint32_t oldVal = prevPayload ? ExtractBits(prevPayload, prevLen, m.bitOffset, m.bitSize) : 0;
+            if (m.isArray) {
+                if (curVal == 0xE9 || curVal == 0xEA) curHeldVol = static_cast<uint16_t>(curVal);
+                if (curVal != 0 && curVal != oldVal) {
+                    const char* actStr = ConsumerUsageToAction(static_cast<uint16_t>(curVal));
+                    if (actStr) {
+                        EmitHidKey(actStr, static_cast<uint16_t>(curVal), rawHex, devName);
+                        matchedAny = true;
+                    }
+                }
+            } else {
+                if (curVal != 0 && (m.usage == 0xE9 || m.usage == 0xEA)) curHeldVol = m.usage;
+                if (curVal != 0 && oldVal == 0) {
+                    const char* actStr = ConsumerUsageToAction(m.usage);
+                    if (actStr) {
+                        EmitHidKey(actStr, m.usage, rawHex, devName);
+                        matchedAny = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback for non-standard 1-3 byte consumer reports when descriptor mapping missed
+    if (!matchedAny && act <= 4) {
+        uint16_t candidateUsage = 0;
+        if (act == 2) candidateUsage = data[0] | (data[1] << 8);
+        else if (act == 3) candidateUsage = data[1] | (data[2] << 8);
+        if (candidateUsage == 0xE9 || candidateUsage == 0xEA) curHeldVol = candidateUsage;
+        const char* actStr = ConsumerUsageToAction(candidateUsage);
+        uint16_t prevUsage = 0;
+        if (hasPrev && prevBuf.size() == act) {
+            if (act == 2) prevUsage = prevBuf[0] | (prevBuf[1] << 8);
+            else if (act == 3) prevUsage = prevBuf[1] | (prevBuf[2] << 8);
+        }
+        if (actStr && candidateUsage != prevUsage) {
+            EmitHidKey(actStr, candidateUsage, rawHex, devName);
+            matchedAny = true;
+        }
+    }
+
+    if (curHeldVol != 0) {
+        if (curHeldVol != heldVolUsage) {
+            heldVolUsage = curHeldVol;
+            heldVolRawHex = rawHex;
+            heldStart = std::chrono::steady_clock::now();
+            lastRepeat = heldStart;
+        }
+    } else {
+        heldVolUsage = 0;
+        heldVolRawHex.clear();
+    }
+
+    if (!matchedAny && nonZero && (!hasPrev || act != prevBuf.size() || memcmp(data, prevBuf.data(), act) != 0)) {
+        EmitHidKey("raw", 0, rawHex, devName);
+    }
+
+    prevBuf.assign(data, data + act);
+    hasPrev = true;
+}
+
+void MaybeRepeatHeldVolume(
+    uint16_t heldVolUsage,
+    const std::string& heldVolRawHex,
+    const std::string& devName,
+    const std::chrono::steady_clock::time_point& heldStart,
+    std::chrono::steady_clock::time_point& lastRepeat
+) {
+    if (heldVolUsage == 0) return;
+    auto now = std::chrono::steady_clock::now();
+    auto heldMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - heldStart).count();
+    auto sinceLastMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastRepeat).count();
+    if (heldMs >= 320 && sinceLastMs >= 110) {
+        const char* actStr = ConsumerUsageToAction(heldVolUsage);
+        if (actStr) EmitHidKey(actStr, heldVolUsage, heldVolRawHex, devName);
+        lastRepeat = now;
+    }
+}
+
+void HidThreadLoop(int fd, int hidIface, uint8_t ep, uint16_t maxPkt, std::string devName, std::vector<HidConsumerMapping> mappings) {
     if (maxPkt == 0 || maxPkt > 256) maxPkt = 64;
     std::vector<uint8_t> buf(maxPkt, 0);
     std::vector<uint8_t> prevBuf;
@@ -535,145 +777,207 @@ void HidThreadLoop(int fd, uint8_t ep, uint16_t maxPkt, std::string devName, std
     auto heldStart = std::chrono::steady_clock::now();
     auto lastRepeat = heldStart;
 
+    // Mode 1: synchronous USBDEVFS_BULK (bypasses async_completed queue -> zero contention with ISO thread)
+    SetHidMode("bulk-sync");
+    bool useUrb = false;
+    int consecErr = 0;
+    int pipeRetries = 0;
+
     while (!g_st.hidStop.load()) {
+        memset(buf.data(), 0, buf.size());
+        struct usbdevfs_bulktransfer bt;
+        memset(&bt, 0, sizeof(bt));
+        bt.ep = ep;
+        bt.len = static_cast<unsigned int>(buf.size());
+        bt.timeout = static_cast<unsigned int>(heldVolUsage != 0 ? 40 : 120);
+        bt.data = buf.data();
+
+        g_st.hidReadCalls.fetch_add(1);
+        int r = ioctl(fd, USBDEVFS_BULK, &bt);
+        if (r > 0) {
+            g_st.hidPacketCount.fetch_add(1);
+            g_st.hidLastErrno.store(0);
+            consecErr = 0;
+            pipeRetries = 0;
+            ProcessHidReport(buf.data(), static_cast<size_t>(r), devName, mappings, prevBuf, hasPrev, heldVolUsage, heldVolRawHex, heldStart, lastRepeat);
+            MaybeRepeatHeldVolume(heldVolUsage, heldVolRawHex, devName, heldStart, lastRepeat);
+            continue;
+        }
+        if (r == 0) {
+            g_st.hidLastErrno.store(0);
+            consecErr = 0;
+            MaybeRepeatHeldVolume(heldVolUsage, heldVolRawHex, devName, heldStart, lastRepeat);
+            continue;
+        }
+
+        int e = errno;
+        g_st.hidLastErrno.store(e);
+        if (e == ETIMEDOUT || e == EAGAIN || e == EWOULDBLOCK || e == EINTR) {
+            consecErr = 0;
+            MaybeRepeatHeldVolume(heldVolUsage, heldVolRawHex, devName, heldStart, lastRepeat);
+            continue;
+        }
+        if (e == ENODEV || e == ESHUTDOWN || e == EBADF || e == ENXIO) {
+            g_st.hidDisconnected.store(true);
+            SetHidMode("disconnected");
+            return;
+        }
+        g_st.hidErrorCount.fetch_add(1);
+        if (e == EPIPE) {
+            if (pipeRetries < 2) {
+                pipeRetries++;
+                unsigned int epArg = ep;
+                ioctl(fd, USBDEVFS_CLEAR_HALT, &epArg);
+                usleep(20000);
+                continue;
+            }
+            useUrb = true;
+            break;
+        }
+        if (e == EINVAL || e == ENOTTY || e == ENOSYS || e == EOPNOTSUPP) {
+            useUrb = true;
+            break;
+        }
+        consecErr++;
+        if (consecErr >= 15) {
+            useUrb = true;
+            break;
+        }
+        usleep(20000);
+    }
+
+    if (!useUrb || g_st.hidStop.load()) return;
+
+    // Mode 2: interrupt URB with cross-thread reap handoff
+    SetHidMode("int-urb");
+    int urbConsecErr = 0;
+    while (!g_st.hidStop.load()) {
+        {
+            std::lock_guard<std::mutex> lk(g_st.urbDispatchMu);
+            g_st.pendingHidReapedUrb = nullptr;
+        }
+        memset(buf.data(), 0, buf.size());
         struct usbdevfs_urb urb;
         memset(&urb, 0, sizeof(urb));
         urb.type = USBDEVFS_URB_TYPE_INTERRUPT;
         urb.endpoint = ep;
         urb.buffer = buf.data();
         urb.buffer_length = static_cast<int>(buf.size());
+        urb.usercontext = reinterpret_cast<void*>(kHidUrbTag);
 
+        g_st.hidReadCalls.fetch_add(1);
         if (ioctl(fd, USBDEVFS_SUBMITURB, &urb) < 0) {
-            if (errno == EINTR) continue;
-            usleep(50000);
+            int e = errno;
+            g_st.hidLastErrno.store(e);
+            if (e == EINTR) continue;
+            if (e == ENODEV || e == ESHUTDOWN || e == EBADF || e == ENXIO) {
+                g_st.hidDisconnected.store(true);
+                SetHidMode("disconnected");
+                return;
+            }
+            g_st.hidErrorCount.fetch_add(1);
+            urbConsecErr++;
+            if (urbConsecErr >= 15) break;
+            usleep(30000);
             continue;
         }
 
         bool reaped = false;
         while (!g_st.hidStop.load()) {
-            struct pollfd pfd;
-            pfd.fd = fd;
-            pfd.events = POLLOUT | POLLERR;
-            pfd.revents = 0;
-            int timeoutMs = (heldVolUsage != 0) ? 40 : 150;
-            int pr = poll(&pfd, 1, timeoutMs);
-            if (pr > 0) {
-                void* reapedPtr = nullptr;
-                if (ioctl(fd, USBDEVFS_REAPURBNDELAY, &reapedPtr) == 0 && reapedPtr == &urb) {
+            {
+                std::lock_guard<std::mutex> lk(g_st.urbDispatchMu);
+                if (g_st.pendingHidReapedUrb == &urb) {
+                    g_st.pendingHidReapedUrb = nullptr;
                     reaped = true;
                     break;
                 }
-            } else if (heldVolUsage != 0) {
-                auto now = std::chrono::steady_clock::now();
-                auto heldMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - heldStart).count();
-                auto sinceLastMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastRepeat).count();
-                if (heldMs >= 320 && sinceLastMs >= 110) {
-                    const char* actStr = ConsumerUsageToAction(heldVolUsage);
-                    if (actStr) EmitHidKey(actStr, heldVolUsage, heldVolRawHex, devName);
-                    lastRepeat = now;
+            }
+            struct pollfd pfd;
+            pfd.fd = fd;
+            pfd.events = POLLOUT | POLLIN | POLLERR;
+            pfd.revents = 0;
+            int timeoutMs = (heldVolUsage != 0) ? 40 : 120;
+            int pr = poll(&pfd, 1, timeoutMs);
+            if (pr > 0) {
+                for (int tries = 0; tries < 16; tries++) {
+                    void* reapedPtr = nullptr;
+                    if (ioctl(fd, USBDEVFS_REAPURBNDELAY, &reapedPtr) != 0 || !reapedPtr) break;
+                    if (reapedPtr == &urb) {
+                        reaped = true;
+                        break;
+                    }
+                    struct usbdevfs_urb* other = static_cast<struct usbdevfs_urb*>(reapedPtr);
+                    if (reinterpret_cast<uintptr_t>(other->usercontext) != kHidUrbTag) {
+                        std::lock_guard<std::mutex> lk(g_st.urbDispatchMu);
+                        g_st.pendingIsoReapedUrbs.push_back(other);
+                        g_st.urbDispatchCv.notify_all();
+                    }
+                }
+                if (reaped) break;
+            } else {
+                MaybeRepeatHeldVolume(heldVolUsage, heldVolRawHex, devName, heldStart, lastRepeat);
+            }
+            {
+                std::lock_guard<std::mutex> lk(g_st.urbDispatchMu);
+                if (g_st.pendingHidReapedUrb == &urb) {
+                    g_st.pendingHidReapedUrb = nullptr;
+                    reaped = true;
+                    break;
                 }
             }
         }
         if (!reaped) {
             ioctl(fd, USBDEVFS_DISCARDURB, &urb);
-            void* reapedPtr = nullptr;
             for (int i = 0; i < 10; i++) {
-                if (ioctl(fd, USBDEVFS_REAPURBNDELAY, &reapedPtr) == 0) break;
-                usleep(5000);
+                void* reapedPtr = nullptr;
+                if (ioctl(fd, USBDEVFS_REAPURBNDELAY, &reapedPtr) != 0) {
+                    usleep(5000);
+                    continue;
+                }
+                if (reapedPtr == &urb) break;
+                if (reapedPtr) {
+                    struct usbdevfs_urb* other = static_cast<struct usbdevfs_urb*>(reapedPtr);
+                    if (reinterpret_cast<uintptr_t>(other->usercontext) != kHidUrbTag) {
+                        std::lock_guard<std::mutex> lk(g_st.urbDispatchMu);
+                        g_st.pendingIsoReapedUrbs.push_back(other);
+                    }
+                }
             }
-            break;
+            return;
         }
 
-        if (urb.status != 0 || urb.actual_length <= 0) {
+        g_st.hidLastUrbStatus.store(urb.status);
+        if (urb.status == -ENODEV || urb.status == -ESHUTDOWN || urb.status == -ENXIO) {
+            g_st.hidLastErrno.store(-urb.status);
+            g_st.hidDisconnected.store(true);
+            SetHidMode("disconnected");
+            return;
+        }
+        if (urb.status == 0 && urb.actual_length > 0) {
+            g_st.hidPacketCount.fetch_add(1);
+            g_st.hidLastErrno.store(0);
+            urbConsecErr = 0;
+            ProcessHidReport(buf.data(), static_cast<size_t>(urb.actual_length), devName, mappings, prevBuf, hasPrev, heldVolUsage, heldVolRawHex, heldStart, lastRepeat);
+            MaybeRepeatHeldVolume(heldVolUsage, heldVolRawHex, devName, heldStart, lastRepeat);
             continue;
         }
-
-        size_t act = static_cast<size_t>(urb.actual_length);
-        std::string rawHex = HexStr(buf.data(), act);
-        bool matchedAny = false;
-        uint16_t curHeldVol = 0;
-
-        if (!mappings.empty()) {
-            for (const auto& m : mappings) {
-                const uint8_t* payload = buf.data();
-                size_t pLen = act;
-                const uint8_t* prevPayload = prevBuf.data();
-                size_t prevLen = prevBuf.size();
-                if (m.reportId != 0) {
-                    if (act < 2 || buf[0] != m.reportId) continue;
-                    payload = buf.data() + 1;
-                    pLen = act - 1;
-                    if (hasPrev && prevLen >= 2 && prevBuf[0] == m.reportId) {
-                        prevPayload = prevBuf.data() + 1;
-                        prevLen = prevLen - 1;
-                    } else {
-                        prevPayload = nullptr;
-                        prevLen = 0;
-                    }
-                }
-                uint32_t curVal = ExtractBits(payload, pLen, m.bitOffset, m.bitSize);
-                uint32_t oldVal = prevPayload ? ExtractBits(prevPayload, prevLen, m.bitOffset, m.bitSize) : 0;
-                if (m.isArray) {
-                    if (curVal == 0xE9 || curVal == 0xEA) curHeldVol = static_cast<uint16_t>(curVal);
-                    if (curVal != 0 && curVal != oldVal) {
-                        const char* actStr = ConsumerUsageToAction(static_cast<uint16_t>(curVal));
-                        if (actStr) {
-                            EmitHidKey(actStr, static_cast<uint16_t>(curVal), rawHex, devName);
-                            matchedAny = true;
-                        }
-                    }
-                } else {
-                    if (curVal != 0 && (m.usage == 0xE9 || m.usage == 0xEA)) curHeldVol = m.usage;
-                    if (curVal != 0 && oldVal == 0) {
-                        const char* actStr = ConsumerUsageToAction(m.usage);
-                        if (actStr) {
-                            EmitHidKey(actStr, m.usage, rawHex, devName);
-                            matchedAny = true;
-                        }
-                    }
-                }
-            }
+        if (urb.status == 0 || urb.status == -ENOENT || urb.status == -ECONNRESET || urb.status == -EAGAIN || urb.status == -ETIMEDOUT) {
+            MaybeRepeatHeldVolume(heldVolUsage, heldVolRawHex, devName, heldStart, lastRepeat);
+            continue;
         }
+        g_st.hidErrorCount.fetch_add(1);
+        g_st.hidLastErrno.store(urb.status < 0 ? -urb.status : urb.status);
+        urbConsecErr++;
+        if (urbConsecErr >= 15) break;
+        usleep(20000);
+    }
 
-        // Fallback for non-standard 1-3 byte consumer reports when descriptor mapping missed
-        if (!matchedAny && act <= 4) {
-            uint16_t candidateUsage = 0;
-            if (act == 2) candidateUsage = buf[0] | (buf[1] << 8);
-            else if (act == 3) candidateUsage = buf[1] | (buf[2] << 8);
-            if (candidateUsage == 0xE9 || candidateUsage == 0xEA) curHeldVol = candidateUsage;
-            const char* actStr = ConsumerUsageToAction(candidateUsage);
-            uint16_t prevUsage = 0;
-            if (hasPrev && prevBuf.size() == act) {
-                if (act == 2) prevUsage = prevBuf[0] | (prevBuf[1] << 8);
-                else if (act == 3) prevUsage = prevBuf[1] | (prevBuf[2] << 8);
-            }
-            if (actStr && candidateUsage != prevUsage) {
-                EmitHidKey(actStr, candidateUsage, rawHex, devName);
-                matchedAny = true;
-            }
-        }
-
-        if (curHeldVol != 0) {
-            if (curHeldVol != heldVolUsage) {
-                heldVolUsage = curHeldVol;
-                heldVolRawHex = rawHex;
-                heldStart = std::chrono::steady_clock::now();
-                lastRepeat = heldStart;
-            }
-        } else {
-            heldVolUsage = 0;
-            heldVolRawHex.clear();
-        }
-
-        if (!matchedAny && (!hasPrev || act != prevBuf.size() || memcmp(buf.data(), prevBuf.data(), act) != 0)) {
-            // Only emit non-zero raw diagnostic events
-            bool nonZero = false;
-            for (size_t i = 0; i < act; i++) if (buf[i] != 0) { nonZero = true; break; }
-            if (nonZero) EmitHidKey("raw", 0, rawHex, devName);
-        }
-
-        prevBuf.assign(buf.data(), buf.data() + act);
-        hasPrev = true;
+    // Mode 3: fallback — hand HID interface back to kernel usbhid driver so system media keys keep working
+    if (urbConsecErr >= 15 && !g_st.hidStop.load() && hidIface >= 0) {
+        ReleaseIface(fd, hidIface, true);
+        g_st.hidClaimed.store(false);
+        g_st.hidKernelRebound.store(true);
+        SetHidMode("kernel-usbhid");
     }
 }
 
@@ -695,6 +999,10 @@ void StopIsoLocked() {
     g_st.activeAsInterface = -1;
     g_st.activeAltSetting = 0;
     g_st.activeSampleRate = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_st.urbDispatchMu);
+        g_st.pendingIsoReapedUrbs.clear();
+    }
 }
 
 void CloseExclusiveLocked() {
@@ -705,10 +1013,16 @@ void CloseExclusiveLocked() {
         napi_release_threadsafe_function(g_st.hidTsfn, napi_tsfn_release);
         g_st.hidTsfn = nullptr;
     }
-    if (g_st.fd >= 0 && g_st.hidClaimed && g_st.hidInterface >= 0) {
-        ReleaseIface(g_st.fd, g_st.hidInterface);
+    if (g_st.fd >= 0 && g_st.hidClaimed.load() && g_st.hidInterface >= 0) {
+        ReleaseIface(g_st.fd, g_st.hidInterface, true);
     }
-    g_st.hidClaimed = false;
+    g_st.hidClaimed.store(false);
+    {
+        std::lock_guard<std::mutex> lk(g_st.urbDispatchMu);
+        g_st.pendingHidReapedUrb = nullptr;
+        g_st.pendingIsoReapedUrbs.clear();
+    }
+    ResetHidDiag();
     if (g_st.open && g_usb.closePipe) {
         g_usb.closePipe(&g_st.pipe);
     }
@@ -827,6 +1141,26 @@ void IsoThreadLoop(int fd, std::string fifoPath, uint8_t outEp, uint32_t sampleR
         if (fifoFd < 0 && !fifoPath.empty()) {
             fifoFd = open(fifoPath.c_str(), O_RDONLY | O_NONBLOCK);
         }
+        // Drain any ISO URBs reaped by the HID thread in int-urb mode
+        std::vector<struct usbdevfs_urb*> handedOff;
+        {
+            std::lock_guard<std::mutex> lk(g_st.urbDispatchMu);
+            if (!g_st.pendingIsoReapedUrbs.empty()) {
+                handedOff.swap(g_st.pendingIsoReapedUrbs);
+            }
+        }
+        for (struct usbdevfs_urb* hUrb : handedOff) {
+            UrbSlot* slot = static_cast<UrbSlot*>(hUrb->usercontext);
+            if (slot) {
+                slot->inFlight = false;
+                if (!fillAndSubmit(*slot)) {
+                    g_st.isoStop.store(true);
+                    break;
+                }
+            }
+        }
+        if (g_st.isoStop.load()) break;
+
         struct pollfd pfd;
         pfd.fd = fd;
         pfd.events = POLLOUT | POLLERR;
@@ -837,6 +1171,12 @@ void IsoThreadLoop(int fd, std::string fifoPath, uint8_t outEp, uint32_t sampleR
             void* reapedPtr = nullptr;
             if (ioctl(fd, USBDEVFS_REAPURBNDELAY, &reapedPtr) != 0 || !reapedPtr) break;
             struct usbdevfs_urb* rUrb = static_cast<struct usbdevfs_urb*>(reapedPtr);
+            if (reinterpret_cast<uintptr_t>(rUrb->usercontext) == kHidUrbTag) {
+                std::lock_guard<std::mutex> lk(g_st.urbDispatchMu);
+                g_st.pendingHidReapedUrb = rUrb;
+                g_st.urbDispatchCv.notify_all();
+                continue;
+            }
             UrbSlot* slot = static_cast<UrbSlot*>(rUrb->usercontext);
             if (slot) {
                 slot->inFlight = false;
@@ -856,7 +1196,13 @@ void IsoThreadLoop(int fd, std::string fifoPath, uint8_t outEp, uint32_t sampleR
     }
     for (int tries = 0; tries < 20; tries++) {
         void* p = nullptr;
-        if (ioctl(fd, USBDEVFS_REAPURBNDELAY, &p) != 0) break;
+        if (ioctl(fd, USBDEVFS_REAPURBNDELAY, &p) != 0 || !p) break;
+        struct usbdevfs_urb* rUrb = static_cast<struct usbdevfs_urb*>(p);
+        if (reinterpret_cast<uintptr_t>(rUrb->usercontext) == kHidUrbTag) {
+            std::lock_guard<std::mutex> lk(g_st.urbDispatchMu);
+            g_st.pendingHidReapedUrb = rUrb;
+            g_st.urbDispatchCv.notify_all();
+        }
     }
     if (fifoFd >= 0) close(fifoFd);
 }
@@ -1071,12 +1417,41 @@ napi_value OpenExclusiveDevice(napi_env env, napi_callback_info info) {
     }
 
     std::lock_guard<std::mutex> lk(g_st.mu);
-    if (g_st.open && g_st.deviceName == devName) {
+    if (g_st.open && g_st.deviceName == devName && !g_st.hidDisconnected.load()) {
+        std::ostringstream rs;
+        rs << "[";
+        for (size_t i = 0; i < g_st.sampleRates.size(); i++) {
+            if (i > 0) rs << ",";
+            rs << g_st.sampleRates[i];
+        }
+        rs << "]";
+        std::string mode, lastHex, nonZeroHex;
+        GetHidDiagStrings(mode, lastHex, nonZeroHex);
         std::ostringstream o;
         o << "{\"ok\":true,\"alreadyOpen\":true,\"deviceName\":\"" << EscapeJson(g_st.deviceName)
           << "\",\"productName\":\"" << EscapeJson(g_st.productName)
           << "\",\"uacVersion\":" << g_st.uacVersion
-          << ",\"hidClaimed\":" << (g_st.hidClaimed ? "true" : "false")
+          << ",\"sampleRates\":" << rs.str()
+          << ",\"altSettingsCount\":" << g_st.altSettings.size()
+          << ",\"hasClockSource\":" << (g_st.clockId != 0 ? "true" : "false")
+          << ",\"clockId\":" << static_cast<int>(g_st.clockId)
+          << ",\"hasFeatureUnit\":" << (g_st.featureUnitId != 0 ? "true" : "false")
+          << ",\"featureUnitId\":" << static_cast<int>(g_st.featureUnitId)
+          << ",\"acClaimed\":" << (g_st.acClaimed ? "true" : "false")
+          << ",\"volMinDb\":" << static_cast<int>(g_st.volMinDb)
+          << ",\"volMaxDb\":" << static_cast<int>(g_st.volMaxDb)
+          << ",\"volResDb\":" << static_cast<int>(g_st.volResDb)
+          << ",\"volCurDb\":" << static_cast<int>(g_st.volCurDb)
+          << ",\"volRangeRc\":" << g_st.volRangeRc
+          << ",\"volCurRc\":" << g_st.volCurRc
+          << ",\"hidClaimed\":" << (g_st.hidClaimed.load() ? "true" : "false")
+          << ",\"hidEndpoint\":" << static_cast<int>(g_st.hidEp)
+          << ",\"hidUsageCount\":" << g_st.hidMappings.size()
+          << ",\"hidMode\":\"" << EscapeJson(mode) << "\""
+          << ",\"hidDisconnected\":" << (g_st.hidDisconnected.load() ? "true" : "false")
+          << ",\"hidKernelRebound\":" << (g_st.hidKernelRebound.load() ? "true" : "false")
+          << ",\"hidSetIdleRc\":" << g_st.hidSetIdleRc.load()
+          << ",\"hidGetReportRc\":" << g_st.hidGetReportRc.load()
           << ",\"fd\":" << g_st.fd << "}";
         return MakeString(env, o.str());
     }
@@ -1164,15 +1539,30 @@ napi_value OpenExclusiveDevice(napi_env env, napi_callback_info info) {
                 cfgBuf.resize(static_cast<size_t>(bn));
                 ParseConfigDescriptor(cfgBuf, g_st);
                 QuerySampleRates(fd, g_st);
+                QueryFeatureUnitVolumeRange(fd, g_st);
             }
         }
     }
 
     // Claim HID interface and start interrupt listener thread
     g_st.hidMappings.clear();
+    ResetHidDiag();
     if (hidIface >= 0 && hidEp != 0) {
         if (DisconnectAndClaim(fd, static_cast<unsigned int>(hidIface)) == 0) {
-            g_st.hidClaimed = true;
+            g_st.hidClaimed.store(true);
+            SetHidMode("starting");
+            // Clear any stale endpoint stall before starting reads
+            unsigned int epArg = hidEp;
+            ioctl(fd, USBDEVFS_CLEAR_HALT, &epArg);
+            // Standard HID SET_IDLE(duration=0, reportId=0) -> prompt some USB audio bridges to start reporting
+            int idleRc = UsbControl(fd, 0x21, 0x0A, 0x0000, static_cast<uint16_t>(hidIface), nullptr, 0, 300);
+            g_st.hidSetIdleRc.store(idleRc);
+            // Warm-up GET_REPORT(Input, reportId=0)
+            uint8_t probeBuf[16] = {0};
+            uint16_t probeLen = static_cast<uint16_t>(std::min<uint16_t>(hidMaxPkt > 0 ? hidMaxPkt : 8, sizeof(probeBuf)));
+            int grRc = UsbControl(fd, 0xA1, 0x01, 0x0100, static_cast<uint16_t>(hidIface), probeBuf, probeLen, 250);
+            g_st.hidGetReportRc.store(grRc);
+
             uint8_t rptDesc[1024] = {0};
             int rn = UsbControl(fd, 0x81, 0x06, 0x2200, static_cast<uint16_t>(hidIface), rptDesc, sizeof(rptDesc), 500);
             if (rn > 0) {
@@ -1187,7 +1577,10 @@ napi_value OpenExclusiveDevice(napi_env env, napi_callback_info info) {
                 }
             }
             g_st.hidStop.store(false);
-            g_st.hidThread = std::thread(HidThreadLoop, fd, hidEp, hidMaxPkt, devName, g_st.hidMappings);
+            g_st.hidThread = std::thread(HidThreadLoop, fd, hidIface, hidEp, hidMaxPkt, devName, g_st.hidMappings);
+        } else {
+            g_st.hidLastErrno.store(errno);
+            SetHidMode("claim-failed");
         }
     }
 
@@ -1198,6 +1591,8 @@ napi_value OpenExclusiveDevice(napi_env env, napi_callback_info info) {
         rs << g_st.sampleRates[i];
     }
     rs << "]";
+    std::string mode, lastHex, nonZeroHex;
+    GetHidDiagStrings(mode, lastHex, nonZeroHex);
 
     std::ostringstream o;
     o << "{\"ok\":true"
@@ -1210,9 +1605,21 @@ napi_value OpenExclusiveDevice(napi_env env, napi_callback_info info) {
       << ",\"clockId\":" << static_cast<int>(g_st.clockId)
       << ",\"hasFeatureUnit\":" << (g_st.featureUnitId != 0 ? "true" : "false")
       << ",\"featureUnitId\":" << static_cast<int>(g_st.featureUnitId)
-      << ",\"hidClaimed\":" << (g_st.hidClaimed ? "true" : "false")
+      << ",\"acClaimed\":" << (g_st.acClaimed ? "true" : "false")
+      << ",\"volMinDb\":" << static_cast<int>(g_st.volMinDb)
+      << ",\"volMaxDb\":" << static_cast<int>(g_st.volMaxDb)
+      << ",\"volResDb\":" << static_cast<int>(g_st.volResDb)
+      << ",\"volCurDb\":" << static_cast<int>(g_st.volCurDb)
+      << ",\"volRangeRc\":" << g_st.volRangeRc
+      << ",\"volCurRc\":" << g_st.volCurRc
+      << ",\"hidClaimed\":" << (g_st.hidClaimed.load() ? "true" : "false")
       << ",\"hidEndpoint\":" << static_cast<int>(g_st.hidEp)
       << ",\"hidUsageCount\":" << g_st.hidMappings.size()
+      << ",\"hidMode\":\"" << EscapeJson(mode) << "\""
+      << ",\"hidSetIdleRc\":" << g_st.hidSetIdleRc.load()
+      << ",\"hidGetReportRc\":" << g_st.hidGetReportRc.load()
+      << ",\"hidDisconnected\":" << (g_st.hidDisconnected.load() ? "true" : "false")
+      << ",\"hidLastErrno\":" << g_st.hidLastErrno.load()
       << ",\"fd\":" << fd << "}";
     return MakeString(env, o.str());
 }
@@ -1348,23 +1755,76 @@ napi_value StopPcmIsoStream(napi_env env, napi_callback_info) {
 }
 
 napi_value SetHardwareVolume(napi_env env, napi_callback_info info) {
-    size_t argc = 1;
-    napi_value argv[1];
+    size_t argc = 2;
+    napi_value argv[2];
     napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
     int64_t percent = 100;
     if (argc >= 1) napi_get_value_int64(env, argv[0], &percent);
     percent = std::max<int64_t>(0, std::min<int64_t>(100, percent));
+    bool hasMutedArg = false;
+    bool muted = (percent == 0);
+    if (argc >= 2) {
+        napi_valuetype vt = napi_undefined;
+        napi_typeof(env, argv[1], &vt);
+        if (vt == napi_boolean) {
+            napi_get_value_bool(env, argv[1], &muted);
+            hasMutedArg = true;
+        }
+    }
 
     std::lock_guard<std::mutex> lk(g_st.mu);
     if (!g_st.open || g_st.fd < 0 || g_st.featureUnitId == 0 || g_st.acInterface < 0) {
         return MakeString(env, "{\"ok\":false,\"supported\":false}");
     }
-    int16_t dbVal = (percent <= 0) ? static_cast<int16_t>(0x8000) : static_cast<int16_t>(((percent - 100) * 60 * 256) / 100);
-    uint8_t buf[2] = { static_cast<uint8_t>(dbVal & 0xFF), static_cast<uint8_t>((dbVal >> 8) & 0xFF) };
+    if (!g_st.acClaimed) {
+        std::ostringstream o;
+        o << "{\"ok\":false,\"supported\":true,\"acClaimed\":false,\"reason\":\"ac_owned_by_kernel\",\"percent\":"
+          << percent << ",\"muted\":" << (muted ? "true" : "false") << "}";
+        return MakeString(env, o.str());
+    }
     uint16_t wIndex = static_cast<uint16_t>((g_st.featureUnitId << 8) | (g_st.acInterface & 0xFF));
-    int rc = UsbControl(g_st.fd, 0x21, 0x01, 0x0200, wIndex, buf, 2, 300);
+    int rcMute = 0;
+    int errnoMute = 0;
+    if (hasMutedArg || percent == 0) {
+        uint8_t muteByte = muted ? 1 : 0;
+        rcMute = UsbControl(g_st.fd, 0x21, 0x01, 0x0100, wIndex, &muteByte, 1, 300);
+        if (rcMute < 0) errnoMute = errno;
+    }
+    int16_t dbVal = static_cast<int16_t>(0x8000);
+    if (percent > 0 && g_st.volMaxDb > g_st.volMinDb) {
+        int32_t span = static_cast<int32_t>(g_st.volMaxDb) - static_cast<int32_t>(g_st.volMinDb);
+        int32_t raw = static_cast<int32_t>(g_st.volMinDb) + (span * static_cast<int32_t>(percent)) / 100;
+        if (g_st.volResDb > 0) {
+            int32_t steps = (raw - static_cast<int32_t>(g_st.volMinDb) + g_st.volResDb / 2) / g_st.volResDb;
+            raw = static_cast<int32_t>(g_st.volMinDb) + steps * g_st.volResDb;
+        }
+        raw = std::max<int32_t>(g_st.volMinDb, std::min<int32_t>(g_st.volMaxDb, raw));
+        dbVal = static_cast<int16_t>(raw);
+    }
+    uint8_t buf[2] = { static_cast<uint8_t>(dbVal & 0xFF), static_cast<uint8_t>((dbVal >> 8) & 0xFF) };
+    int rcMaster = UsbControl(g_st.fd, 0x21, 0x01, 0x0200, wIndex, buf, 2, 300);
+    int errnoMaster = rcMaster < 0 ? errno : 0;
+    int rcLeft = UsbControl(g_st.fd, 0x21, 0x01, 0x0201, wIndex, buf, 2, 300);
+    int rcRight = UsbControl(g_st.fd, 0x21, 0x01, 0x0202, wIndex, buf, 2, 300);
+    if (rcMaster >= 0 || rcLeft >= 0 || rcRight >= 0) {
+        g_st.volCurDb = dbVal;
+        g_st.volCurRc = 2;
+    }
+    bool ok = (rcMaster >= 0 || rcLeft >= 0 || rcRight >= 0 || (hasMutedArg && rcMute >= 0));
     std::ostringstream o;
-    o << "{\"ok\":" << (rc >= 0 ? "true" : "false") << ",\"supported\":true,\"rc\":" << rc << ",\"percent\":" << percent << "}";
+    o << "{\"ok\":" << (ok ? "true" : "false")
+      << ",\"supported\":true"
+      << ",\"acClaimed\":true"
+      << ",\"dbVal\":" << static_cast<int>(dbVal)
+      << ",\"rc\":" << rcMaster
+      << ",\"rcMaster\":" << rcMaster
+      << ",\"errnoMaster\":" << errnoMaster
+      << ",\"rcLeft\":" << rcLeft
+      << ",\"rcRight\":" << rcRight
+      << ",\"rcMute\":" << rcMute
+      << ",\"errnoMute\":" << errnoMute
+      << ",\"percent\":" << percent
+      << ",\"muted\":" << (muted ? "true" : "false") << "}";
     return MakeString(env, o.str());
 }
 
@@ -1376,16 +1836,41 @@ napi_value CloseExclusiveDevice(napi_env env, napi_callback_info) {
 
 napi_value GetStatus(napi_env env, napi_callback_info) {
     std::lock_guard<std::mutex> lk(g_st.mu);
+    std::string mode, lastHex, nonZeroHex;
+    GetHidDiagStrings(mode, lastHex, nonZeroHex);
     std::ostringstream o;
     o << "{\"ok\":true"
       << ",\"usbLibLoaded\":" << (EnsureUsbLoaded() ? "true" : "false")
       << ",\"open\":" << (g_st.open ? "true" : "false")
+      << ",\"fd\":" << g_st.fd
       << ",\"deviceName\":\"" << EscapeJson(g_st.deviceName) << "\""
       << ",\"productName\":\"" << EscapeJson(g_st.productName) << "\""
       << ",\"uacVersion\":" << g_st.uacVersion
-      << ",\"hidClaimed\":" << (g_st.hidClaimed ? "true" : "false")
+      << ",\"hasFeatureUnit\":" << (g_st.featureUnitId != 0 ? "true" : "false")
+      << ",\"featureUnitId\":" << static_cast<int>(g_st.featureUnitId)
+      << ",\"acClaimed\":" << (g_st.acClaimed ? "true" : "false")
+      << ",\"volMinDb\":" << static_cast<int>(g_st.volMinDb)
+      << ",\"volMaxDb\":" << static_cast<int>(g_st.volMaxDb)
+      << ",\"volResDb\":" << static_cast<int>(g_st.volResDb)
+      << ",\"volCurDb\":" << static_cast<int>(g_st.volCurDb)
+      << ",\"volRangeRc\":" << g_st.volRangeRc
+      << ",\"volCurRc\":" << g_st.volCurRc
+      << ",\"hidClaimed\":" << (g_st.hidClaimed.load() ? "true" : "false")
       << ",\"hidEndpoint\":" << static_cast<int>(g_st.hidEp)
+      << ",\"hidUsageCount\":" << g_st.hidMappings.size()
+      << ",\"hidMode\":\"" << EscapeJson(mode) << "\""
       << ",\"hidEventCount\":" << g_st.hidEventCount.load()
+      << ",\"hidReadCalls\":" << g_st.hidReadCalls.load()
+      << ",\"hidPacketCount\":" << g_st.hidPacketCount.load()
+      << ",\"hidErrorCount\":" << g_st.hidErrorCount.load()
+      << ",\"hidLastErrno\":" << g_st.hidLastErrno.load()
+      << ",\"hidLastUrbStatus\":" << g_st.hidLastUrbStatus.load()
+      << ",\"hidSetIdleRc\":" << g_st.hidSetIdleRc.load()
+      << ",\"hidGetReportRc\":" << g_st.hidGetReportRc.load()
+      << ",\"hidDisconnected\":" << (g_st.hidDisconnected.load() ? "true" : "false")
+      << ",\"hidKernelRebound\":" << (g_st.hidKernelRebound.load() ? "true" : "false")
+      << ",\"hidLastRawHex\":\"" << EscapeJson(lastHex) << "\""
+      << ",\"hidNonZeroRawHex\":\"" << EscapeJson(nonZeroHex) << "\""
       << ",\"streaming\":" << (g_st.asClaimed ? "true" : "false")
       << ",\"activeSampleRate\":" << g_st.activeSampleRate
       << ",\"activeBitDepth\":" << static_cast<int>(g_st.activeBitDepth)

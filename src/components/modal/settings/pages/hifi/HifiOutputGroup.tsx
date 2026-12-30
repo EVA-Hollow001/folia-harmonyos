@@ -67,9 +67,39 @@ export const HifiOutputGroup: React.FC = () => {
         directModeEnabled: boolean;
         hidClaimed: boolean;
         open: boolean;
+        hidMode: string;
+        hidReadCalls: number;
+        hidPacketCount: number;
+        hidEventCount: number;
+        hidLastErrno: number;
+        hidDisconnected: boolean;
+        hidKernelRebound: boolean;
+        hidLastRawHex: string;
+        acClaimed: boolean;
+        volCurDb: number | null;
+        lastHidEvent: { action?: string; rawHex?: string; source?: string; at?: number } | null;
         busy: boolean;
         msg: string;
-    }>({ loaded: false, devices: [], directModeEnabled: false, hidClaimed: false, open: false, busy: false, msg: '' });
+    }>({
+        loaded: false,
+        devices: [],
+        directModeEnabled: false,
+        hidClaimed: false,
+        open: false,
+        hidMode: '',
+        hidReadCalls: 0,
+        hidPacketCount: 0,
+        hidEventCount: 0,
+        hidLastErrno: 0,
+        hidDisconnected: false,
+        hidKernelRebound: false,
+        hidLastRawHex: '',
+        acClaimed: false,
+        volCurDb: null,
+        lastHidEvent: null,
+        busy: false,
+        msg: '',
+    });
     const noMpv = runtime !== null && !runtime.available;
 
     const invokeHarmony = async <T,>(action: string, payload?: Record<string, unknown>): Promise<T | null> => {
@@ -87,7 +117,24 @@ export const HifiOutputGroup: React.FC = () => {
         const res = await invokeHarmony<{
             ok?: boolean;
             list?: { devices?: typeof usbDacState.devices };
-            status?: { directModeEnabled?: boolean; hidClaimed?: boolean; open?: boolean; error?: string };
+            status?: {
+                directModeEnabled?: boolean;
+                hidClaimed?: boolean;
+                open?: boolean;
+                hidMode?: string;
+                hidReadCalls?: number;
+                hidPacketCount?: number;
+                hidEventCount?: number;
+                hidLastErrno?: number;
+                hidDisconnected?: boolean;
+                hidKernelRebound?: boolean;
+                hidLastRawHex?: string;
+                acClaimed?: boolean;
+                volCurDb?: number;
+                volCurRc?: number;
+                lastHidEvent?: { action?: string; rawHex?: string; source?: string; at?: number } | null;
+                error?: string;
+            };
         }>('usbDacList');
         if (!res) return;
         setUsbDacState(prev => ({
@@ -97,6 +144,19 @@ export const HifiOutputGroup: React.FC = () => {
             directModeEnabled: Boolean(res.status?.directModeEnabled),
             hidClaimed: Boolean(res.status?.hidClaimed),
             open: Boolean(res.status?.open),
+            hidMode: String(res.status?.hidMode || ''),
+            hidReadCalls: Number(res.status?.hidReadCalls || 0),
+            hidPacketCount: Number(res.status?.hidPacketCount || 0),
+            hidEventCount: Number(res.status?.hidEventCount || 0),
+            hidLastErrno: Number(res.status?.hidLastErrno || 0),
+            hidDisconnected: Boolean(res.status?.hidDisconnected),
+            hidKernelRebound: Boolean(res.status?.hidKernelRebound),
+            hidLastRawHex: String(res.status?.hidLastRawHex || ''),
+            acClaimed: Boolean(res.status?.acClaimed),
+            volCurDb: typeof res.status?.volCurRc === 'number' && res.status.volCurRc >= 0 && typeof res.status?.volCurDb === 'number'
+                ? res.status.volCurDb
+                : null,
+            lastHidEvent: res.status?.lastHidEvent || null,
         }));
     };
 
@@ -157,6 +217,14 @@ export const HifiOutputGroup: React.FC = () => {
             void refreshUsbDac();
         }
     }, [listState, noMpv, settings.enabled, usbDacState.loaded]);
+
+    useEffect(() => {
+        if (!IS_OHOS || !settings.enabled) return;
+        const timer = window.setInterval(() => {
+            void refreshUsbDac();
+        }, 2000);
+        return () => window.clearInterval(timer);
+    }, [settings.enabled]);
 
     // mpv lists 'auto' itself; it is drawn once, first, under the app's own name.
     const listed = devices.filter(device => device.name !== AUTO_DEVICE);
@@ -254,15 +322,57 @@ export const HifiOutputGroup: React.FC = () => {
                     <Toggle checked={settings.exclusive} onChange={handleToggleExclusive} />
                 </Row>
             )}
-            {IS_OHOS && (
+            {IS_OHOS && (() => {
+                const dev = usbDacState.devices[0];
+                let usbHint = '未检测到可枚举的 USB Audio 设备（仍可通过系统默认音频播放）';
+                if (usbDacState.msg) {
+                    usbHint = usbDacState.msg;
+                } else if (dev) {
+                    const vidHex = String((dev.vendorId || 0).toString(16)).padStart(4, '0');
+                    const pidHex = String((dev.productId || 0).toString(16)).padStart(4, '0');
+                    const parts: string[] = [
+                        `${dev.productName || dev.deviceName} (${vidHex}:${pidHex})`,
+                        dev.hasPermission ? '已授权' : '未授权',
+                    ];
+                    if (dev.hasHid) {
+                        if (usbDacState.hidDisconnected) {
+                            parts.push('已断开，等待重连');
+                        } else if (usbDacState.hidClaimed) {
+                            parts.push(`HID 监听中(${usbDacState.hidMode || 'init'})`);
+                        } else if (usbDacState.hidKernelRebound) {
+                            parts.push('HID 系统兜底中');
+                        } else {
+                            parts.push('含 HID 按键');
+                        }
+                    }
+                    if (usbDacState.open) {
+                        parts.push(`轮询 ${usbDacState.hidReadCalls}`);
+                        parts.push(`收包 ${usbDacState.hidPacketCount}`);
+                        parts.push(`触发 ${usbDacState.hidEventCount} 键`);
+                        parts.push(usbDacState.acClaimed ? '硬件控音已接管' : '当前走系统音频');
+                        if (usbDacState.volCurDb !== null) {
+                            parts.push(`硬件 ${(usbDacState.volCurDb / 256).toFixed(1)}dB`);
+                        }
+                        if (usbDacState.lastHidEvent?.action) {
+                            const hexSuffix = usbDacState.lastHidEvent.rawHex ? `(${usbDacState.lastHidEvent.rawHex})` : '';
+                            parts.push(`最近 ${usbDacState.lastHidEvent.action}${hexSuffix}`);
+                        }
+                        if (usbDacState.hidLastErrno !== 0 && usbDacState.hidLastErrno !== 110 && usbDacState.hidLastErrno !== 11) {
+                            parts.push(`errno=${usbDacState.hidLastErrno}`);
+                        }
+                    }
+                    usbHint = parts.join(' · ');
+                    if (dev.vendorId === 0x2fc6) {
+                        usbHint += '。乐彼 W2 开启 HIDKEY=ON 时，机身音量键控制 Folia 音量、声卡屏幕保持 100 属固件正常机制；需调机身 0~100 硬件音量可在 W2 菜单关闭 HIDKEY';
+                    }
+                }
+                return (
                 <>
                     <Row
                         label="外置 USB DAC 独占授权与 HID 联动"
-                        hint={usbDacState.msg || (usbDacState.devices.length > 0
-                            ? `${usbDacState.devices[0].productName || usbDacState.devices[0].deviceName} (${String((usbDacState.devices[0].vendorId || 0).toString(16)).padStart(4, '0')}:${String((usbDacState.devices[0].productId || 0).toString(16)).padStart(4, '0')}) · ${usbDacState.devices[0].hasPermission ? '已授权' : '未授权'}${usbDacState.devices[0].hasHid ? (usbDacState.hidClaimed ? ' · HID 按键已连接' : ' · 含 HID 按键') : ''}`
-                            : '未检测到可枚举的 USB Audio 设备（仍可通过系统默认音频播放）')}
+                        hint={usbHint}
                     >
-                        <Button onClick={() => void requestUsbAuth(usbDacState.devices[0]?.deviceName)} disabled={usbDacState.busy || usbDacState.devices.length === 0}>
+                        <Button onClick={() => void requestUsbAuth(dev?.deviceName)} disabled={usbDacState.busy || usbDacState.devices.length === 0}>
                             申请 USB 独占授权
                         </Button>
                         {usbDacState.open && (
@@ -279,7 +389,8 @@ export const HifiOutputGroup: React.FC = () => {
                         <Toggle checked={usbDacState.directModeEnabled} onChange={v => void toggleUsbDirect(v)} disabled={usbDacState.busy || usbDacState.devices.length === 0} />
                     </Row>
                 </>
-            )}
+                );
+            })()}
             <Row option={O.softwareVolume} hint={t('hifi.settings.softwareVolumeDesc')} disabled={!supported}>
                 <Toggle checked={settings.softwareVolume} onChange={settings.setSoftwareVolume} />
             </Row>

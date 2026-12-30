@@ -9,5 +9,5 @@ import type { ProviderMark } from '../../types/onlineMusic';
 const NEUTRAL_MARK_COLOR = '#5d5d66';
 
 export const resolvePlatformMark = (declared: ProviderMark | null, label: string): ProviderMark => (
-    declared ?? { letter: [...label.trim()][0]?.toUpperCase() ?? '?', color: NEUTRAL_MARK_COLOR }
+    declared ?? { letter: [...(label ?? '').trim()][0]?.toUpperCase() ?? '?', color: NEUTRAL_MARK_COLOR }
 );
