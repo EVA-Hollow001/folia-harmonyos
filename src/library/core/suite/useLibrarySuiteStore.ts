@@ -12,7 +12,8 @@ import { LIBRARY_SUITE_INITIAL_CHOICE } from './librarySuites';
 // 切换走 app/switchLibrarySuite，它会先校验。
 
 const LIBRARY_SUITE_STORAGE_KEY = 'library_suite';
-const MOBILE_SUITE_MIGRATED_KEY = 'folia_mobile_suite_migrated_v1';
+const LEGACY_MOBILE_GRID_MIGRATED_KEY = 'folia_mobile_suite_migrated_v1';
+const MOBILE_RESTORE_BRAVAIS_KEY = 'folia_mobile_suite_restore_bravais_v2';
 
 const isHarmonyMobileEnv = (): boolean => {
     if (typeof window === 'undefined') return false;
@@ -24,11 +25,15 @@ const readStoredSuite = (): LibrarySuiteId | null => {
     if (typeof window === 'undefined') return null;
     try {
         const stored = localStorage.getItem(LIBRARY_SUITE_STORAGE_KEY);
-        if (isHarmonyMobileEnv() && !localStorage.getItem(MOBILE_SUITE_MIGRATED_KEY)) {
-            localStorage.setItem(MOBILE_SUITE_MIGRATED_KEY, '1');
-            if (!stored || stored === 'bravais') {
-                localStorage.setItem(LIBRARY_SUITE_STORAGE_KEY, 'grid');
-                return 'grid';
+        if (
+            isHarmonyMobileEnv()
+            && localStorage.getItem(LEGACY_MOBILE_GRID_MIGRATED_KEY) === '1'
+            && !localStorage.getItem(MOBILE_RESTORE_BRAVAIS_KEY)
+        ) {
+            localStorage.setItem(MOBILE_RESTORE_BRAVAIS_KEY, '1');
+            if (stored === 'grid') {
+                localStorage.setItem(LIBRARY_SUITE_STORAGE_KEY, 'bravais');
+                return 'bravais';
             }
         }
         return stored ? stored : null;
@@ -54,21 +59,11 @@ type LibrarySuiteState = {
     hydrate: () => void;
 };
 
-const resolveDefaultSuiteForPlatform = (): LibrarySuiteId => {
-    if (typeof window !== 'undefined') {
-        const w = window as unknown as { foliaMobile?: { platform?: string } };
-        if (w.foliaMobile?.platform === 'openharmony-mobile') {
-            return 'grid';
-        }
-    }
-    return LIBRARY_SUITE_INITIAL_CHOICE;
-};
-
 export const useLibrarySuiteStore = create<LibrarySuiteState>(set => ({
-    suite: readStoredSuite() ?? resolveDefaultSuiteForPlatform(),
+    suite: readStoredSuite() ?? LIBRARY_SUITE_INITIAL_CHOICE,
     setSuite: (suite) => {
         writeStoredSuite(suite);
         set({ suite });
     },
-    hydrate: () => set({ suite: readStoredSuite() ?? resolveDefaultSuiteForPlatform() }),
+    hydrate: () => set({ suite: readStoredSuite() ?? LIBRARY_SUITE_INITIAL_CHOICE }),
 }));

@@ -707,18 +707,29 @@ struct Index {
                   };
                 })();
 
-                // Apply safe area via #root so fixed inset-0 modals stay inside cutout / gesture bounds
+                // Apply safe area via #root & AppShell root so fixed inset-0 stays inside cutout / gesture bounds
                 document.addEventListener('DOMContentLoaded', function() {
-                  try {
-                    var area = JSON.parse(window.__foliaMobileProxy.getSafeAreaJson() || '{}');
+                  function applySafeArea(area) {
+                    if (!area || typeof area !== 'object') return;
                     document.documentElement.style.setProperty('--safe-area-top', (area.top || 0) + 'px');
                     document.documentElement.style.setProperty('--safe-area-bottom', (area.bottom || 0) + 'px');
+                  }
+                  try {
+                    var area = JSON.parse(window.__foliaMobileProxy.getSafeAreaJson() || '{}');
+                    applySafeArea(area);
+                  } catch (e) {}
+                  try {
+                    if (window.foliaMobile && typeof window.foliaMobile.on === 'function') {
+                      window.foliaMobile.on('safeArea', applySafeArea);
+                    }
                   } catch (e) {}
                   var style = document.createElement('style');
                   style.textContent = [
                     ':root { --safe-area-top: 0px; --safe-area-bottom: 0px; }',
                     'html, body { background: #09090B; overscroll-behavior: none; -webkit-tap-highlight-color: transparent; overflow: hidden; height: 100%; }',
-                    '#root { position: fixed; inset: var(--safe-area-top) 0 var(--safe-area-bottom) 0; height: auto !important; min-height: 0 !important; }'
+                    '#root { position: fixed; inset: var(--safe-area-top) 0 var(--safe-area-bottom) 0; height: auto !important; min-height: 0 !important; }',
+                    '#root > .fixed.inset-0 { top: var(--safe-area-top) !important; bottom: var(--safe-area-bottom) !important; height: auto !important; }',
+                    '.scratchpad-edge.is-strip { display: none !important; }'
                   ].join('\\n');
                   document.head.appendChild(style);
                 });

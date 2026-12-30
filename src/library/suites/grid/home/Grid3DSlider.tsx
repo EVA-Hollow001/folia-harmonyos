@@ -244,6 +244,7 @@ export const Grid3DSlider: React.FC<Grid3DSliderProps> = ({
     const programmaticScrollTimeoutRef = useRef<any>(null);
     const lastKeyboardNavTimeRef = useRef(0);
     const wheelIdleTimerRef = useRef<any>(null);
+    const narrowSnapTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const momentumVelocityRef = useRef(0);
     const momentumRafRef = useRef<number | null>(null);
     const wheelSmoothingRafRef = useRef<number | null>(null);
@@ -591,6 +592,22 @@ export const Grid3DSlider: React.FC<Grid3DSliderProps> = ({
         return () => cancelAnimationFrame(frameId);
     }, [centerIndex, focusedIndex, isLoading, items.length, itemsSignature, reduceMicroMotion, updateCardTransforms]);
 
+    useEffect(() => {
+        if (isLoading || items.length === 0 || containerSize.width <= 0) return;
+        const frameId = requestAnimationFrame(() => {
+            centerIndex(focusedIndexRef.current, 'auto');
+            updateCardTransforms();
+        });
+        return () => cancelAnimationFrame(frameId);
+    }, [centerIndex, containerSize.width, coverSize, edgePadding, isLoading, items.length, updateCardTransforms]);
+
+    useEffect(() => () => {
+        if (narrowSnapTimerRef.current) {
+            clearTimeout(narrowSnapTimerRef.current);
+            narrowSnapTimerRef.current = null;
+        }
+    }, []);
+
     const handleScroll = useCallback(() => {
         if (!isInteractive) {
             updateCardTransforms();
@@ -620,9 +637,30 @@ export const Grid3DSlider: React.FC<Grid3DSliderProps> = ({
 
         if (closestIndex !== undefined) {
             reportFocusedIndex(closestIndex);
+            if (isNarrowLayout) {
+                if (narrowSnapTimerRef.current) {
+                    clearTimeout(narrowSnapTimerRef.current);
+                }
+                narrowSnapTimerRef.current = setTimeout(() => {
+                    narrowSnapTimerRef.current = null;
+                    const el = scrollContainerRef.current;
+                    if (!el || isDraggingRef.current) return;
+                    const targetLeft = getGrid3DTargetScrollLeft(
+                        closestIndex,
+                        el.clientWidth,
+                        el.scrollWidth,
+                        cardPitch,
+                        coverSize,
+                        edgePadding,
+                    );
+                    if (Math.abs(el.scrollLeft - targetLeft) > 2) {
+                        centerIndex(closestIndex, 'smooth');
+                    }
+                }, 180);
+            }
         }
 
-    }, [armProgrammaticScrollTimeout, clearProgrammaticScrollState, isInteractive, reportFocusedIndex, updateCardTransforms]);
+    }, [armProgrammaticScrollTimeout, cardPitch, centerIndex, clearProgrammaticScrollState, coverSize, edgePadding, isInteractive, isNarrowLayout, reportFocusedIndex, updateCardTransforms]);
 
     const handleMouseDown = (event: React.MouseEvent) => {
         if (!isInteractive || !scrollContainerRef.current || event.button !== 0) return;

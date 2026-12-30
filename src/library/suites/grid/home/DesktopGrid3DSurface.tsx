@@ -154,9 +154,9 @@ export const DesktopGrid3DSurface: React.FC<DesktopGrid3DSurfaceProps> = ({
                 under the search box. The row itself lets clicks through to the grid; only the
                 controls take them. */}
             <div className="pointer-events-none absolute inset-x-0 top-2 z-10">
-                <div className="mx-auto grid w-full max-w-7xl grid-cols-[1fr_auto_1fr] items-center gap-3 px-4 md:px-8">
-                    <div />
-                    <div className="flex justify-center">
+                <div className="mx-auto flex w-full max-w-7xl flex-wrap items-center justify-center gap-2 px-3 md:grid md:grid-cols-[1fr_auto_1fr] md:gap-3 md:px-8">
+                    <div className="hidden md:block" />
+                    <div className="flex max-w-full justify-center overflow-x-auto no-scrollbar">
                         {(!isLoading || tabs.length > 0) && (
                             <GridViewTabs
                                 tabs={tabs}
