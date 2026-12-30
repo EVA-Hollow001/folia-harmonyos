@@ -3,6 +3,7 @@ import { AnimatePresence, motion } from 'framer-motion';
 import type { MotionValue } from 'framer-motion';
 import { useTranslation } from 'react-i18next';
 import { getCacheUsageByCategory, clearCacheByCategory } from '../../services/db';
+import { DEFAULT_THEME } from '../../services/baseThemes';
 import { forgetSettledDrumHits } from '../../services/analysis/drumHits';
 import { clearBalanceRuntime } from '../../services/volumeBalance/balanceRecords';
 import { DualTheme, StageStatus, StageSource, Theme, ThemeMode, type NowPlayingConnectionStatus, type ReplayGainMode } from '../../types';
@@ -1090,6 +1091,8 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
 
     const pageContext: SettingsPageContextValue = {
         isElectron,
+        theme: theme ?? DEFAULT_THEME,
+        isDaylight,
         themeControls: {
             bgMode,
             hasCustomTheme,

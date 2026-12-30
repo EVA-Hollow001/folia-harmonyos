@@ -1,4 +1,5 @@
 import { useAppViewStore } from '@/stores/useAppViewStore';
+import { useBottomDockStore } from '@/stores/useBottomDockStore';
 import { useCollectionNavigationStore } from '@/stores/useCollectionNavigationStore';
 import { useSearchNavigationStore } from '@/stores/useSearchNavigationStore';
 import { closeFoliumHomeTab, useFoliumHomeTabStore } from '../folium/registries/homeTabs';
@@ -77,6 +78,15 @@ const pressEscape = (): boolean => {
     if (!top) {
         const modPage = document.querySelector(MOD_HOME_PAGE_SELECTOR);
         if (modPage) {
+            // 优先退出全屏（文档全屏或莱茵生命/专辑墙全屏态）
+            if (document.fullscreenElement) {
+                void document.exitFullscreen?.().catch(() => {});
+                return true;
+            }
+            if (document.documentElement.classList.contains('ohos-rhinelab-fs')) {
+                sendEscape(document.body);
+                return true;
+            }
             // 穿透插件页内部 ShadowRoot 派发 Escape，让插件自身多层返回（如详情页/全屏）优先响应；
             // 若插件未消费，则返回 false 交给 stepPageBack() 关闭插件页退回主页。
             const entryHost = modPage.querySelector<HTMLElement>('[data-folium-entry]');
@@ -84,6 +94,8 @@ const pressEscape = (): boolean => {
             if (shadow) {
                 const shadowTarget = (shadow.activeElement as Element | null) ?? shadow.firstElementChild;
                 if (shadowTarget && sendEscape(shadowTarget)) return true;
+            } else if (entryHost && sendEscape(entryHost)) {
+                return true;
             }
             return false;
         }
@@ -96,6 +108,11 @@ const pressEscape = (): boolean => {
 
 /* The page on screen steps back, as its own back button does; false on the home page with nothing open. */
 const stepPageBack = (navigation: FoliumBackNavigation): boolean => {
+    const dock = useBottomDockStore.getState();
+    if (dock.capsule === 'expanded' || dock.capsule === 'quick') {
+        dock.setCapsule('rest');
+        return true;
+    }
     const view = useAppViewStore.getState();
     if (view.view === 'player') {
         if (view.isPanelOpen) view.setIsPanelOpen(false);

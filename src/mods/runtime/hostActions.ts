@@ -97,6 +97,30 @@ export const useFoliumHostActions = (actions: FoliumAppActions) => {
             closeSearch: () => actionsRef.current.closeSearchView(),
         });
         (window as unknown as { __foliaStepHostBack?: () => boolean }).__foliaStepHostBack = stepBack;
+        let lastRootBackAt = 0;
+        const mobileApi = (window as unknown as {
+            foliaMobile?: {
+                on?: (name: string, fn: (data?: unknown) => void) => () => void;
+                vibrate?: (ms?: number) => unknown;
+                moveToBackground?: () => unknown;
+            };
+        }).foliaMobile;
+        const offMobileBack = mobileApi?.on?.('backPress', () => {
+            const handled = stepBack();
+            if (handled) {
+                try { void mobileApi.vibrate?.(8); } catch { /* ignore */ }
+                lastRootBackAt = 0;
+                return;
+            }
+            const now = Date.now();
+            if (lastRootBackAt > 0 && now - lastRootBackAt < 1800) {
+                lastRootBackAt = 0;
+                try { void mobileApi.moveToBackground?.(); } catch { /* ignore */ }
+            } else {
+                lastRootBackAt = now;
+                setStatusMessage({ type: 'info', text: '再滑一次退回桌面（保持后台播放）', channel: 'mobile:back' });
+            }
+        });
         registerFoliumHostActions({
             getPlaybackState: () => {
                 const state = usePlaybackStore.getState();
@@ -183,6 +207,7 @@ export const useFoliumHostActions = (actions: FoliumAppActions) => {
             refreshPrefetch: (song, previous, next) => actionsRef.current.refreshQueuePrefetch(song, previous, next),
         });
         return () => {
+            try { offMobileBack?.(); } catch { /* ignore */ }
             delete (window as unknown as { __foliaStepHostBack?: () => boolean }).__foliaStepHostBack;
             registerFoliumHostActions(null);
             registerFoliumQueueWriter(null);

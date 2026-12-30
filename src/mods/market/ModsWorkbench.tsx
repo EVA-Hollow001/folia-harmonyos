@@ -7,6 +7,7 @@ import { DEFAULT_THEME } from '@/services/baseThemes';
 import type { MenuItem } from '../../components/modal/settings/kit';
 import { useElementWidth } from '../../hooks/useElementWidth';
 import { useDesktopSettingsStore } from '../../stores/useDesktopSettingsStore';
+import { isHarmonyMobile } from '../../services/mobile/harmonyMobileHost';
 import { openOutsideLink, opensThroughDesktopApp } from '../../utils/system/outsideLink';
 import { FOLIUM_MARKET_ORIGIN } from '../folium/shared';
 import { useModsStore } from '../useModsStore';
@@ -143,6 +144,21 @@ export const ModsWorkbench: React.FC<ModsWorkbenchProps> = ({ classes, isDayligh
     // Wide, the detail side is never empty while there is anything to show.
     const shownItem = activeItem ?? (wide ? (results?.[0] ?? sections?.[0]?.items[0] ?? null) : null);
 
+    // Narrow layout: Escape / swipe-back steps back from mod detail to the mod list before closing ModsWindow.
+    useEffect(() => {
+        if (wide || !shownItem) return;
+        const onKeyDown = (event: KeyboardEvent) => {
+            if (event.key === 'Escape' && !event.repeat) {
+                event.preventDefault();
+                event.stopPropagation();
+                setActiveKey(null);
+                useModsStore.getState().selectMod(null);
+            }
+        };
+        window.addEventListener('keydown', onKeyDown, true);
+        return () => window.removeEventListener('keydown', onKeyDown, true);
+    }, [wide, shownItem]);
+
     const report = useCallback((answer: { ok: boolean; error?: string }, fallback: string, success?: string) => {
         if (answer.ok) {
             if (success) setNotice({ kind: 'ok', text: success });
@@ -264,7 +280,7 @@ export const ModsWorkbench: React.FC<ModsWorkbenchProps> = ({ classes, isDayligh
         );
     }
 
-    if (!modSystemEnabled) {
+    if (!modSystemEnabled && !isHarmonyMobile()) {
         return (
             <div className={`flex flex-col items-center gap-2 rounded-xl border px-4 py-8 text-center ${classes.card}`}>
                 <Power size={24} className="opacity-50" style={{ color: 'var(--text-secondary)' }} />

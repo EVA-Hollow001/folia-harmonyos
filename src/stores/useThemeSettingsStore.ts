@@ -115,15 +115,12 @@ export const useThemeSettingsStore = create<ThemeSettingsState>((set, get) => ({
     },
     // System updates are kept separate from the manual setter so a user click can disable auto-follow.
     setDaylightPreferenceFromSystem: (enabled) => {
-        if (!get().followSystemTheme) {
+        if (!get().followSystemTheme || get().isDaylight === enabled) {
             return;
         }
 
         setStoredBoolean('default_theme_daylight', enabled);
         set({ isDaylight: enabled });
-        if (typeof window !== 'undefined' && window.electron?.setNativeTheme) {
-            void window.electron.setNativeTheme('system');
-        }
     },
     setFollowSystemTheme: (enabled) => {
         setStoredBoolean(FOLLOW_SYSTEM_THEME_STORAGE_KEY, enabled);

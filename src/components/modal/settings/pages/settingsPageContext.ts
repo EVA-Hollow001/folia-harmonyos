@@ -1,6 +1,6 @@
 import { createContext, useContext } from 'react';
 import type React from 'react';
-import type { NowPlayingConnectionStatus, ReplayGainMode, StageSource, StageStatus, ThemeMode } from '../../../../types';
+import type { NowPlayingConnectionStatus, ReplayGainMode, StageSource, StageStatus, Theme, ThemeMode } from '../../../../types';
 import type { LyricApiStatus } from '../../../../types/lyricApi';
 import type { NavidromeServerProfile } from '../../../../types/navidrome';
 import type { ObsBrowserSourceStatus } from '../../../../types/obsBrowserSource';
@@ -42,6 +42,9 @@ export type ElectronSettingsState = {
 export type SettingsPageContextValue = {
     /** Running in the desktop app. */
     isElectron: boolean;
+    /** Active theme and daylight flag for mod setting cards rendered inside settings pages. */
+    theme: Theme;
+    isDaylight: boolean;
     /** Theme state and actions that the app shell owns. */
     themeControls: {
         bgMode: ThemeMode;

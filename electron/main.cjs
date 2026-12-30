@@ -6803,7 +6803,22 @@ app.on('before-quit', (event) => {
 
 // Settings Management IPC
 ipcMain.handle('window-set-native-theme', firstParty('window-set-native-theme', (event, themeSource) => {
-  nativeTheme.themeSource = themeSource;
+  if (themeSource !== 'system' && themeSource !== 'light' && themeSource !== 'dark') return;
+  global.__ohosUserThemeSource = themeSource;
+  if (process.platform === 'openharmony' && themeSource === 'system') {
+    const effective = (global.__ohosSystemColorMode === 'light' || global.__ohosSystemColorMode === 'dark')
+      ? global.__ohosSystemColorMode
+      : 'dark';
+    global.__ohosAppliedSystemTheme = true;
+    if (nativeTheme.themeSource !== effective) {
+      nativeTheme.themeSource = effective;
+    }
+    return;
+  }
+  global.__ohosAppliedSystemTheme = false;
+  if (nativeTheme.themeSource !== themeSource) {
+    nativeTheme.themeSource = themeSource;
+  }
 }));
 
 // Cache the main window's device pixel ratio so export window sizing can be

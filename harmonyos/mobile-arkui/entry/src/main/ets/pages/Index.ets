@@ -377,29 +377,24 @@ struct Index {
 
                 window.__foliaNativeEvent = function(name, data) {
                   var arr = listeners.get(name);
-                  if (arr) {
-                    arr.forEach(function(fn) {
-                      try { fn(data); } catch (e) {}
-                    });
-                  }
                   if (name === 'safeArea' && data) {
                     document.documentElement.style.setProperty('--safe-area-top', (data.top || 0) + 'px');
                     document.documentElement.style.setProperty('--safe-area-bottom', (data.bottom || 0) + 'px');
                   }
                   if (name === 'backPress') {
-                    var dialogClose = document.querySelector('[role="dialog"] button[aria-label="关闭"], [role="dialog"] button[aria-label="Close"]');
-                    if (isElementVisible(dialogClose)) { dialogClose.click(); return; }
-                    var portalClose = document.querySelector('[data-folia-host-portal="1"] button[aria-label="关闭"]');
-                    if (isElementVisible(portalClose)) { portalClose.click(); return; }
-                    var anyClose = document.querySelector('button[aria-label="关闭"], button[aria-label="Close"]');
-                    if (isElementVisible(anyClose)) { anyClose.click(); return; }
-                    var backHome = document.querySelector('button[aria-label="返回主页"]');
-                    if (location.hash === '#player' && isElementVisible(backHome)) { backHome.click(); return; }
-                    if (window.history.length > 1 && location.hash && location.hash !== '#/' && location.hash !== '#') {
-                      window.history.back();
+                    if (arr && arr.length > 0) {
+                      arr.forEach(function(fn) {
+                        try { fn(data); } catch (e) {}
+                      });
                       return;
                     }
                     window.foliaMobile.moveToBackground();
+                    return;
+                  }
+                  if (arr) {
+                    arr.forEach(function(fn) {
+                      try { fn(data); } catch (e) {}
+                    });
                   }
                 };
 

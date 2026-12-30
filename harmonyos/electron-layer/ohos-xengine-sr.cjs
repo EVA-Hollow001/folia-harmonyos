@@ -309,24 +309,34 @@ function startServer() {
           const m = u.searchParams.get('m') === 'light' ? 'light' : 'dark';
           global.__ohosSystemColorMode = m;
           try {
-            const { nativeTheme } = require('electron');
-            const userSrc = global.__ohosUserThemeSource || nativeTheme.themeSource;
-            const { BrowserWindow } = require('electron');
-            const w0 = BrowserWindow.getAllWindows().find(x => x && !x.isDestroyed() && x.webContents.getURL().includes('index.html'));
-            const applyIt = (allow) => {
-              if (allow && (userSrc === 'system' || global.__ohosAppliedSystemTheme || localStorageFollowFlag())) {
-                global.__ohosAppliedSystemTheme = true;
-                if (nativeTheme.themeSource !== m) {
-                  nativeTheme.themeSource = m;
-                  console.info('[ohos-theme] synced HarmonyOS colorMode -> ' + m);
-                }
+            const userSrc = global.__ohosUserThemeSource;
+            if (userSrc === 'light' || userSrc === 'dark') {
+              res.writeHead(200, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ ok: true, mode: m, skipped: 'manual' }));
+              return;
+            }
+            const { nativeTheme, BrowserWindow } = require('electron');
+            if (userSrc === 'system' || global.__ohosAppliedSystemTheme) {
+              global.__ohosAppliedSystemTheme = true;
+              if (nativeTheme.themeSource !== m) {
+                nativeTheme.themeSource = m;
+                console.info('[ohos-theme] synced HarmonyOS colorMode -> ' + m);
               }
-            };
-            const localStorageFollowFlag = () => false;
-            if (w0) {
-              w0.webContents.executeJavaScript("localStorage.getItem('follow_system_theme') === 'true'", true)
-                .then((followFlag) => { applyIt(!!followFlag); })
-                .catch(() => { applyIt(false); });
+            } else {
+              const w0 = BrowserWindow.getAllWindows().find(x => x && !x.isDestroyed() && x.webContents.getURL().includes('index.html'));
+              if (w0 && nativeTheme.themeSource !== m) {
+                w0.webContents.executeJavaScript("localStorage.getItem('follow_system_theme') === 'true'", true)
+                  .then((followFlag) => {
+                    if (!followFlag) return;
+                    if (global.__ohosUserThemeSource === 'light' || global.__ohosUserThemeSource === 'dark') return;
+                    global.__ohosAppliedSystemTheme = true;
+                    if (nativeTheme.themeSource !== m) {
+                      nativeTheme.themeSource = m;
+                      console.info('[ohos-theme] synced HarmonyOS colorMode -> ' + m);
+                    }
+                  })
+                  .catch(() => {});
+              }
             }
           } catch (e) {}
           res.writeHead(200, { 'Content-Type': 'application/json' });
