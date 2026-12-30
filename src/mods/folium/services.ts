@@ -242,7 +242,12 @@ export const createFoliumPlaybackService = (mod: ModRuntimeInfo, context: Folium
         return requireActions('playback', context);
     };
     return Object.freeze({
-        getState: () => requireActions('playback', context).getPlaybackState(),
+        getState: () => {
+            if (context === 'main' && !hostActions) {
+                return { song: null, state: 'stopped', position: 0, duration: 0, liked: false, canLike: false };
+            }
+            return requireActions('playback', context).getPlaybackState();
+        },
         play: () => control().play(),
         pause: () => control().pause(),
         toggle: () => control().toggle(),
@@ -420,7 +425,10 @@ const FOLIUM_ONE_LYRICS_HELPERS = Object.freeze(Object.fromEntries(
 /** `folium.lyrics`; `foliumTwo` false for a `folium: 1` mod, whose interface stays at 1.10. */
 export const createFoliumLyricsService = (context: FoliumContextKind, foliumTwo = true): FoliumLyricsService => Object.freeze({
     ...(foliumTwo ? FOLIUM_LYRICS_HELPERS : FOLIUM_ONE_LYRICS_HELPERS),
-    getLines: () => requireActions('lyrics', context).getLyricLines(),
+    getLines: () => {
+        if (context === 'main' && !hostActions) return [];
+        return requireActions('lyrics', context).getLyricLines();
+    },
     refresh: () => requireActions('lyrics', context).refreshLyrics(),
 }) as FoliumLyricsService;
 

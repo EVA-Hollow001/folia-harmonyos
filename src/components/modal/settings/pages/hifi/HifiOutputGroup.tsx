@@ -77,6 +77,15 @@ export const HifiOutputGroup: React.FC = () => {
         hidLastRawHex: string;
         acClaimed: boolean;
         volCurDb: number | null;
+        ffReady: boolean;
+        ffError: string;
+        directState: string;
+        directLockedRate: number;
+        directFbRateHz: number;
+        directIsoPackets: number;
+        directUnderruns: number;
+        directHwDb: number | null;
+        directLastError: string;
         lastHidEvent: { action?: string; rawHex?: string; source?: string; at?: number } | null;
         busy: boolean;
         msg: string;
@@ -96,6 +105,15 @@ export const HifiOutputGroup: React.FC = () => {
         hidLastRawHex: '',
         acClaimed: false,
         volCurDb: null,
+        ffReady: false,
+        ffError: '',
+        directState: 'idle',
+        directLockedRate: 0,
+        directFbRateHz: 0,
+        directIsoPackets: 0,
+        directUnderruns: 0,
+        directHwDb: null,
+        directLastError: '',
         lastHidEvent: null,
         busy: false,
         msg: '',
@@ -132,11 +150,23 @@ export const HifiOutputGroup: React.FC = () => {
                 acClaimed?: boolean;
                 volCurDb?: number;
                 volCurRc?: number;
+                ffReady?: boolean;
+                ffError?: string;
+                direct?: {
+                    state?: string;
+                    lockedSampleRate?: number;
+                    fbRateHz?: number;
+                    isoPacketsSent?: number;
+                    underruns?: number;
+                    hwVolumeDb?: number | null;
+                    lastDirectError?: string;
+                };
                 lastHidEvent?: { action?: string; rawHex?: string; source?: string; at?: number } | null;
                 error?: string;
             };
         }>('usbDacList');
         if (!res) return;
+        const dir = res.status?.direct;
         setUsbDacState(prev => ({
             ...prev,
             loaded: true,
@@ -156,6 +186,15 @@ export const HifiOutputGroup: React.FC = () => {
             volCurDb: typeof res.status?.volCurRc === 'number' && res.status.volCurRc >= 0 && typeof res.status?.volCurDb === 'number'
                 ? res.status.volCurDb
                 : null,
+            ffReady: Boolean(res.status?.ffReady),
+            ffError: String(res.status?.ffError || ''),
+            directState: String(dir?.state || 'idle'),
+            directLockedRate: Number(dir?.lockedSampleRate || 0),
+            directFbRateHz: Number(dir?.fbRateHz || 0),
+            directIsoPackets: Number(dir?.isoPacketsSent || 0),
+            directUnderruns: Number(dir?.underruns || 0),
+            directHwDb: typeof dir?.hwVolumeDb === 'number' ? dir.hwVolumeDb : null,
+            directLastError: String(dir?.lastDirectError || ''),
             lastHidEvent: res.status?.lastHidEvent || null,
         }));
     };
@@ -383,8 +422,19 @@ export const HifiOutputGroup: React.FC = () => {
                     </Row>
                     <Row
                         sub
-                        label="USB 硬件直通（UAC + HID 按键）"
-                        hint="开启后尝试接管 USB DAC 的 UAC/HID 接口以实现物理按键联动与硬件直通；若机型或内核拒绝独占将自动回退系统音频。"
+                        label="USB 硬件直通（真·比特完美 UAC2 + HID 按键）"
+                        hint={(() => {
+                            const dParts: string[] = [
+                                usbDacState.ffReady ? '解码器就绪' : `解码器未就绪${usbDacState.ffError ? `(${usbDacState.ffError})` : ''}`,
+                                `状态: ${usbDacState.directState}`,
+                            ];
+                            if (usbDacState.directLockedRate > 0) dParts.push(`实锁 ${(usbDacState.directLockedRate / 1000).toFixed(1)}kHz`);
+                            if (usbDacState.directFbRateHz > 0) dParts.push(`异步反馈 ${usbDacState.directFbRateHz.toFixed(1)}Hz`);
+                            if (usbDacState.directIsoPackets > 0) dParts.push(`ISO ${usbDacState.directIsoPackets}包/欠载${usbDacState.directUnderruns}`);
+                            if (usbDacState.directHwDb !== null) dParts.push(`硬件音量 ${usbDacState.directHwDb.toFixed(1)}dB`);
+                            if (usbDacState.directLastError) dParts.push(`错误: ${usbDacState.directLastError}`);
+                            return dParts.join(' · ') + '。开启后绕过系统混音器直驱 USB 声卡锁频输出，失败自动回退 ohaudio。';
+                        })()}
                     >
                         <Toggle checked={usbDacState.directModeEnabled} onChange={v => void toggleUsbDirect(v)} disabled={usbDacState.busy || usbDacState.devices.length === 0} />
                     </Row>

@@ -51,6 +51,15 @@ function persistJar(): void {
     void getVault()?.vaultSet?.(STORAGE_KEY, raw)?.catch(() => undefined);
 }
 
+let hydratePromise: Promise<void> | null = null;
+
+export function ensureMobileCookieJarHydrated(): Promise<void> {
+    if (!hydratePromise) {
+        hydratePromise = hydrateMobileCookieJar().catch(() => undefined);
+    }
+    return hydratePromise;
+}
+
 export async function hydrateMobileCookieJar(): Promise<void> {
     if (typeof window === 'undefined') return;
     const vault = getVault();

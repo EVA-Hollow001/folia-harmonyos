@@ -256,7 +256,18 @@ export function registerMobileBilibiliSource(): void {
             getAudioSource: async (song: SongResult) => {
                 const rawId = String((song as unknown as { sourceSongId?: string }).sourceSongId || song.id).replace(/^bilibili:/, '');
                 const url = await biliGetAudioUrl(rawId);
-                return url ? { url, fetchedAt: Date.now(), quality: 'high' } : null;
+                if (!url) return null;
+                const cookie = getCookieHeader(BILI_COOKIE_DOMAIN);
+                return {
+                    url,
+                    fetchedAt: Date.now(),
+                    quality: 'high',
+                    headers: {
+                        Referer: 'https://www.bilibili.com/',
+                        'User-Agent': BILI_UA,
+                        ...(cookie ? { Cookie: cookie } : {}),
+                    },
+                };
             },
         } as unknown as OnlineMusicProvider['playback'],
     };

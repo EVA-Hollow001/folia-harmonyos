@@ -32,6 +32,7 @@ interface MobileBridge {
         allowSelfSigned?: boolean;
     }) => Promise<{ ok: boolean; status: number; body: string; error?: string }>;
     setWebCookie?: (url: string, cookie: string) => Promise<void>;
+    vaultGet?: (key: string) => Promise<string | null>;
     vaultSet?: (key: string, value: string) => Promise<boolean>;
 }
 
@@ -347,10 +348,38 @@ export function registerMobileFnMusicSource(): void {
                 const cfg = readFnMusicConfig();
                 if (!cfg.baseUrl || !cfg.token) return null;
                 syncFnCookiesToWeb(cfg);
+                const cookies: string[] = [`music-token=${encodeURIComponent(cfg.token)}`];
+                if (cfg.baseUrl.includes('.fnos.net')) cookies.push('mode=relay');
                 const guid = String((song as unknown as { sourceSongId?: string }).sourceSongId || song.id).replace(/^fnmusic:/, '');
-                return { url: `${cfg.baseUrl}/music/api/v1/track/stream?guid=${encodeURIComponent(guid)}`, fetchedAt: Date.now(), quality: 'lossless' };
+                return {
+                    url: `${cfg.baseUrl}/music/api/v1/track/stream?guid=${encodeURIComponent(guid)}`,
+                    fetchedAt: Date.now(),
+                    quality: 'lossless',
+                    headers: { Cookie: cookies.join('; ') },
+                };
             },
         } as unknown as OnlineMusicProvider['playback'],
     };
     registerOnlineMusicProvider(provider);
+    // 启动异步从 PreferencesVault 回读飞牛配置（防 WebView 清理 localStorage 丢登录态）
+    const bridge = getBridge();
+    if (bridge?.vaultGet) {
+        void bridge.vaultGet(CONFIG_KEY).then((raw) => {
+            if (!raw) return;
+            const cur = readFnMusicConfig();
+            if (!cur.baseUrl || !cur.token) {
+                try {
+                    const parsed = JSON.parse(raw) as Partial<FnConfig>;
+                    if (parsed.baseUrl) {
+                        localStorage.setItem(CONFIG_KEY, raw);
+                        syncFnCookiesToWeb({
+                            baseUrl: String(parsed.baseUrl || ''),
+                            token: String(parsed.token || ''),
+                            username: String(parsed.username || ''),
+                        });
+                    }
+                } catch { /* ignore */ }
+            }
+        }).catch(() => undefined);
+    }
 }

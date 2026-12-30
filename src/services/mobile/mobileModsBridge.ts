@@ -197,7 +197,7 @@ export async function mobileInvokeModSecrets(
             data[keyName] = String(value);
         }
         const raw = JSON.stringify(data);
-        localStorage.setItem(storeKey, raw);
+        try { localStorage.setItem(storeKey, raw); } catch { /* quota fallback to vault */ }
         void getBridge()?.vaultSet?.(storeKey, raw)?.catch(() => undefined);
         secretListeners.forEach((cb) => {
             try { cb({ modId, key: keyName }); } catch { /* ignore */ }
@@ -207,6 +207,8 @@ export async function mobileInvokeModSecrets(
     return { ok: true, result: null };
 }
 
+const memStorageFallback = new Map<string, Record<string, unknown>>();
+
 export async function mobileInvokeModStorage(
     modId: string,
     operation: 'get' | 'set' | 'has' | 'delete' | 'keys',
@@ -215,27 +217,42 @@ export async function mobileInvokeModStorage(
 ): Promise<{ ok: boolean; result?: unknown }> {
     const storeKey = `folia_mod_storage_${modId}`;
     let data: Record<string, unknown> = {};
-    try {
-        const raw = localStorage.getItem(storeKey) || (await getBridge()?.vaultGet?.(storeKey)) || '';
-        if (raw) data = JSON.parse(raw) as Record<string, unknown>;
-    } catch {
-        data = {};
+    const mem = memStorageFallback.get(storeKey);
+    if (mem) {
+        data = mem;
+    } else {
+        try {
+            const raw = localStorage.getItem(storeKey) || (await getBridge()?.vaultGet?.(storeKey)) || '';
+            if (raw) {
+                const parsed = JSON.parse(raw) as unknown;
+                if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                    data = parsed as Record<string, unknown>;
+                }
+            }
+        } catch {
+            data = {};
+        }
+        memStorageFallback.set(storeKey, data);
     }
     if (operation === 'get') return { ok: true, result: key ? data[key] : undefined };
     if (operation === 'has') return { ok: true, result: key ? key in data : false };
     if (operation === 'keys') return { ok: true, result: Object.keys(data) };
     if (operation === 'set' && key) {
         data[key] = value;
-        const raw = JSON.stringify(data);
-        localStorage.setItem(storeKey, raw);
-        void getBridge()?.vaultSet?.(storeKey, raw)?.catch(() => undefined);
+        try {
+            const raw = JSON.stringify(data);
+            try { localStorage.setItem(storeKey, raw); } catch { /* quota fallback to memory+vault */ }
+            void getBridge()?.vaultSet?.(storeKey, raw)?.catch(() => undefined);
+        } catch { /* ignore non-serializable */ }
         return { ok: true, result: true };
     }
     if (operation === 'delete' && key) {
         delete data[key];
-        const raw = JSON.stringify(data);
-        localStorage.setItem(storeKey, raw);
-        void getBridge()?.vaultSet?.(storeKey, raw)?.catch(() => undefined);
+        try {
+            const raw = JSON.stringify(data);
+            try { localStorage.setItem(storeKey, raw); } catch { /* ignore */ }
+            void getBridge()?.vaultSet?.(storeKey, raw)?.catch(() => undefined);
+        } catch { /* ignore */ }
         return { ok: true, result: true };
     }
     return { ok: true };

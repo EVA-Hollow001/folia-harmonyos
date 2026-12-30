@@ -150,8 +150,8 @@ const isExactToFloat = (input: HifiMpvAudioParams, out: HifiMpvAudioParams, spec
     return effectiveWidth <= exactBits;
 };
 
-/** 认 --audio-exclusive 的驱动：开了独占就绕过系统混音器。Core Audio 开独占时 mpv 会改用 coreaudio_exclusive。鸿蒙 ohaudio 由原生 OH_AudioDeviceEnhanceManager + OH_AudioSessionManager 接管定向路由与独占会话。 */
-const EXCLUSIVE_CAPABLE_DRIVERS = new Set(['wasapi', 'coreaudio', 'ohaudio']);
+/** 认 --audio-exclusive 或绕过系统混音器的驱动：仅 wasapi / coreaudio / 用户态独占 usb-uac2 可达真·比特完美；鸿蒙 ohaudio 经过系统 audio_server 混音器，如实判为共享输出。 */
+const EXCLUSIVE_CAPABLE_DRIVERS = new Set(['wasapi', 'coreaudio', 'usb-uac2']);
 
 /**
  * 输出会不会经过系统混音器。Linux 上只有 ALSA 的 hw: 直连不经过：PulseAudio、PipeWire、JACK 不管独占与否都混音

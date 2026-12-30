@@ -270,11 +270,12 @@ bool EnsureMnnLoaded() {
     if (g_mnn.lib) return true;
     // Preload libace_napi.z.so globally so libmnn_napi.so resolves napi_* symbols
     dlopen("libace_napi.z.so", RTLD_NOW | RTLD_GLOBAL);
-    g_mnn.lib = dlopen("libmnn_napi.so", RTLD_NOW);
+    g_mnn.lib = dlopen("libmnn_napi.so", RTLD_LAZY);
     if (!g_mnn.lib) {
         const char* e = dlerror();
-        g_mnn.err = e ? e : "dlopen libmnn_napi.so failed";
-        OH_LOG_ERROR(LOG_APP, "dlopen libmnn_napi.so failed: %{public}s", g_mnn.err.c_str());
+        OH_LOG_INFO(LOG_APP, "optional libmnn_napi.so unavailable on mobile, using CPU/Web fallback: %{public}s", e ? e : "unknown");
+        // 可选加速库未加载不作为启动错误上报
+        g_mnn.err.clear();
         return false;
     }
     auto loadSym = [&](auto& fn, const char* name) {
@@ -453,7 +454,7 @@ napi_value GetNativeCapabilities(napi_env env, napi_callback_info) {
     napi_value vMpv = nullptr, vMnn = nullptr, vIsa = nullptr, vMpvErr = nullptr, vMnnErr = nullptr;
     napi_get_boolean(env, mpvOk, &vMpv);
     napi_get_boolean(env, mnnOk, &vMnn);
-    const char* isaStr = (mnnOk && g_mnn.isa && g_mnn.isa()) ? g_mnn.isa() : "unavailable";
+    const char* isaStr = (mnnOk && g_mnn.isa && g_mnn.isa()) ? g_mnn.isa() : "fallback";
     napi_create_string_utf8(env, isaStr, NAPI_AUTO_LENGTH, &vIsa);
     napi_create_string_utf8(env, g_mpv.err.c_str(), NAPI_AUTO_LENGTH, &vMpvErr);
     napi_create_string_utf8(env, g_mnn.err.c_str(), NAPI_AUTO_LENGTH, &vMnnErr);

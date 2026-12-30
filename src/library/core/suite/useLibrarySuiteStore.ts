@@ -12,11 +12,25 @@ import { LIBRARY_SUITE_INITIAL_CHOICE } from './librarySuites';
 // 切换走 app/switchLibrarySuite，它会先校验。
 
 const LIBRARY_SUITE_STORAGE_KEY = 'library_suite';
+const MOBILE_SUITE_MIGRATED_KEY = 'folia_mobile_suite_migrated_v1';
+
+const isHarmonyMobileEnv = (): boolean => {
+    if (typeof window === 'undefined') return false;
+    const w = window as unknown as { foliaMobile?: { platform?: string } };
+    return w.foliaMobile?.platform === 'openharmony-mobile';
+};
 
 const readStoredSuite = (): LibrarySuiteId | null => {
     if (typeof window === 'undefined') return null;
     try {
         const stored = localStorage.getItem(LIBRARY_SUITE_STORAGE_KEY);
+        if (isHarmonyMobileEnv() && !localStorage.getItem(MOBILE_SUITE_MIGRATED_KEY)) {
+            localStorage.setItem(MOBILE_SUITE_MIGRATED_KEY, '1');
+            if (!stored || stored === 'bravais') {
+                localStorage.setItem(LIBRARY_SUITE_STORAGE_KEY, 'grid');
+                return 'grid';
+            }
+        }
         return stored ? stored : null;
     } catch {
         return null;
@@ -40,11 +54,21 @@ type LibrarySuiteState = {
     hydrate: () => void;
 };
 
+const resolveDefaultSuiteForPlatform = (): LibrarySuiteId => {
+    if (typeof window !== 'undefined') {
+        const w = window as unknown as { foliaMobile?: { platform?: string } };
+        if (w.foliaMobile?.platform === 'openharmony-mobile') {
+            return 'grid';
+        }
+    }
+    return LIBRARY_SUITE_INITIAL_CHOICE;
+};
+
 export const useLibrarySuiteStore = create<LibrarySuiteState>(set => ({
-    suite: readStoredSuite() ?? LIBRARY_SUITE_INITIAL_CHOICE,
+    suite: readStoredSuite() ?? resolveDefaultSuiteForPlatform(),
     setSuite: (suite) => {
         writeStoredSuite(suite);
         set({ suite });
     },
-    hydrate: () => set({ suite: readStoredSuite() ?? LIBRARY_SUITE_INITIAL_CHOICE }),
+    hydrate: () => set({ suite: readStoredSuite() ?? resolveDefaultSuiteForPlatform() }),
 }));

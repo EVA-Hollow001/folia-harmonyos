@@ -6,13 +6,49 @@ const path = require('path');
 const { app, BrowserWindow } = require('electron');
 
 const FIFO_PATH = '/data/storage/el2/base/temp/folia_usb_dac.pcm';
+const PREFS_FILE = 'ohos-usb-dac-prefs.json';
 let nativeMod = null;
 let nativeLoadErr = '';
 let directModeEnabled = false;
+let preferredDeviceName = '';
+let prefsLoaded = false;
 let fallbackInstalled = false;
 let lastHidEvent = null;
 let lastOpenInfo = null;
 let lastFallbackDispatch = { action: '', at: 0 };
+
+function prefsPath() {
+  try { return path.join(app.getPath('userData'), PREFS_FILE); } catch (_) { return ''; }
+}
+
+function loadPrefs() {
+  if (prefsLoaded) return;
+  prefsLoaded = true;
+  const p = prefsPath();
+  if (!p) return;
+  try {
+    if (fs.existsSync(p)) {
+      const obj = JSON.parse(fs.readFileSync(p, 'utf8'));
+      if (obj && typeof obj === 'object') {
+        directModeEnabled = Boolean(obj.directModeEnabled);
+        preferredDeviceName = typeof obj.preferredDeviceName === 'string' ? obj.preferredDeviceName : '';
+      }
+    }
+  } catch (e) {
+    console.warn('[ohos-usb-dac] loadPrefs err: ' + String(e));
+  }
+}
+
+function savePrefs() {
+  const p = prefsPath();
+  if (!p) return;
+  try {
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, JSON.stringify({ directModeEnabled, preferredDeviceName }, null, 2), 'utf8');
+  } catch (e) {
+    console.warn('[ohos-usb-dac] savePrefs err: ' + String(e));
+  }
+}
 
 function loadNative() {
   if (nativeMod) return nativeMod;
@@ -146,6 +182,11 @@ function dispatchHidAction(evt) {
 let autoHidTimer = null;
 function autoAttachAuthorizedHid() {
   try {
+    loadPrefs();
+    const ds = getDirectStatus();
+    if (ds && (ds.state === 'starting' || ds.state === 'playing')) {
+      return;
+    }
     const st = getStatus();
     const listed = listDevices();
     const devices = (listed && Array.isArray(listed.devices)) ? listed.devices : [];
@@ -163,13 +204,13 @@ function autoAttachAuthorizedHid() {
 
     if (devices.length === 0) return;
     const cur = getStatus();
-    // 只挂载已获得系统授权且包含 HID 接口的 USB 声卡，绝不抢占 Audio 接口 0/1
-    const permDev = devices.find((d) => d && d.hasPermission && d.hasHid);
+    // 只挂载已获得系统授权且包含 HID 接口的 USB 声卡（或用户开启直通时已授权的任意 USB DAC）
+    const permDev = devices.find((d) => d && d.hasPermission && (d.hasHid || directModeEnabled));
     if (!permDev) return;
-    if (!cur.open || cur.deviceName !== permDev.deviceName || (!cur.hidClaimed && !cur.hidKernelRebound)) {
+    if (!cur.open || cur.deviceName !== permDev.deviceName || (permDev.hasHid && !cur.hidClaimed && !cur.hidKernelRebound)) {
       const res = ensureOpen(permDev.deviceName);
       if (res && res.ok) {
-        console.info('[ohos-usb-hid] auto-attached authorized HID device: ' + permDev.deviceName + ' hidClaimed=' + res.hidClaimed + ' hidMode=' + (res.hidMode || ''));
+        console.info('[ohos-usb-hid] auto-attached authorized USB device: ' + permDev.deviceName + ' hidClaimed=' + res.hidClaimed + ' hidMode=' + (res.hidMode || ''));
       }
     }
   } catch (e) {
@@ -297,24 +338,97 @@ function stopDirectStream() {
 
 function release() {
   directModeEnabled = false;
+  savePrefs();
   lastOpenInfo = null;
   const m = loadNative();
   if (!m) return { ok: false };
+  try { if (typeof m.directStop === 'function') m.directStop(); } catch (_) {}
   return parseJson(m.closeExclusiveDevice(), { ok: false });
 }
 
+function probeFfDecoder() {
+  const m = loadNative();
+  if (!m || typeof m.probeFfDecoder !== 'function') return { ok: false, loaded: false, symbolsOk: false, error: nativeLoadErr || 'probeFfDecoder unavailable' };
+  return parseJson(m.probeFfDecoder(), { ok: false, loaded: false, symbolsOk: false, error: 'parse fail' });
+}
+
+function directPlayUrl(url, headersJson, startSec) {
+  const m = loadNative();
+  if (!m || typeof m.directPlayUrl !== 'function') return { ok: false, error: 'directPlayUrl unavailable' };
+  return parseJson(m.directPlayUrl(String(url || ''), String(headersJson || ''), Number(startSec || 0)), { ok: false, error: 'parse fail' });
+}
+
+function directSetPaused(paused) {
+  const m = loadNative();
+  if (!m || typeof m.directSetPaused !== 'function') return { ok: false };
+  return parseJson(m.directSetPaused(Boolean(paused)), { ok: false });
+}
+
+function directSeek(sec) {
+  const m = loadNative();
+  if (!m || typeof m.directSeek !== 'function') return { ok: false };
+  return parseJson(m.directSeek(Number(sec || 0)), { ok: false });
+}
+
+function directSetLoop(loop) {
+  const m = loadNative();
+  if (!m || typeof m.directSetLoop !== 'function') return { ok: false };
+  return parseJson(m.directSetLoop(Boolean(loop)), { ok: false });
+}
+
+function directStop() {
+  const m = loadNative();
+  if (!m || typeof m.directStop !== 'function') return { ok: false };
+  return parseJson(m.directStop(), { ok: false });
+}
+
+function getDirectStatus() {
+  const m = loadNative();
+  if (!m || typeof m.getDirectStatus !== 'function') {
+    return { state: 'idle', timePos: 0, duration: 0, paused: false, eofReached: false, codec: '', inSampleRate: 0, inFormat: '', inChannels: 2, inBits: 0, lockedSampleRate: 0, outFormat: '', outBits: 0, activeAlt: 0, fbRateHz: 0, fbPackets: 0, isoPacketsSent: 0, underruns: 0, hwVolumeDb: null, acClaimed: false, asClaimed: false, lastDirectError: nativeLoadErr || '' };
+  }
+  return parseJson(m.getDirectStatus(), { state: 'idle', lastDirectError: 'parse fail' });
+}
+
+function isDirectReady() {
+  loadPrefs();
+  if (!directModeEnabled) return false;
+  const m = loadNative();
+  if (!m) return false;
+  const ff = probeFfDecoder();
+  if (!ff || !ff.ok) return false;
+  const base = parseJson(m.getStatus(), { open: false });
+  if (!base.open) {
+    const opened = ensureOpen(preferredDeviceName || undefined);
+    if (!opened || !opened.ok) return false;
+  }
+  return true;
+}
+
 async function setDirectEnabled(enabled, deviceName) {
+  loadPrefs();
   if (!enabled) {
     directModeEnabled = false;
+    savePrefs();
+    directStop();
     stopDirectStream();
+    if (typeof global.__ohosHifiOnDirectModeChanged === 'function') {
+      try { global.__ohosHifiOnDirectModeChanged(false); } catch (_) {}
+    }
     return { ok: true, directModeEnabled: false, status: getStatus() };
   }
   const perm = await requestPermission(deviceName);
   if (!perm || !perm.granted) {
     directModeEnabled = false;
-    return { ok: false, directModeEnabled: false, permission: perm, error: '未获得 USB 设备访问授权' };
+    savePrefs();
+    return { ok: false, directModeEnabled: false, permission: perm, error: (perm && perm.error) || '未获得 USB 设备访问授权' };
   }
+  preferredDeviceName = String(deviceName || perm.deviceName || preferredDeviceName || '');
   directModeEnabled = true;
+  savePrefs();
+  if (typeof global.__ohosHifiOnDirectModeChanged === 'function') {
+    try { global.__ohosHifiOnDirectModeChanged(true); } catch (_) {}
+  }
   return { ok: true, directModeEnabled: true, permission: perm, status: getStatus() };
 }
 
@@ -327,17 +441,23 @@ function setHardwareVolume(percent, muted) {
 }
 
 function getStatus() {
+  loadPrefs();
   const m = loadNative();
   const base = m ? parseJson(m.getStatus(), { ok: false }) : { ok: false, usbLibLoaded: false, error: nativeLoadErr };
+  const ff = probeFfDecoder();
   return Object.assign({}, base, {
     directModeEnabled,
+    preferredDeviceName,
+    ffReady: Boolean(ff && ff.ok),
+    ffError: (ff && ff.error) || '',
+    direct: getDirectStatus(),
     fifoPath: FIFO_PATH,
     lastHidEvent,
     lastOpenInfo,
   });
 }
 
-module.exports = {
+const exportedApi = {
   FIFO_PATH,
   listDevices,
   requestPermission,
@@ -350,5 +470,17 @@ module.exports = {
   setHardwareVolume,
   dispatchHidAction,
   installMediaKeyFallback,
-  isDirectEnabled: () => directModeEnabled,
+  isDirectEnabled: () => { loadPrefs(); return directModeEnabled; },
+  isDirectReady,
+  probeFfDecoder,
+  directPlayUrl,
+  directSetPaused,
+  directSeek,
+  directSetLoop,
+  directStop,
+  getDirectStatus,
 };
+global.__ohosUsbDacApi = exportedApi;
+global.__ohosUsbDac = exportedApi;
+
+module.exports = exportedApi;

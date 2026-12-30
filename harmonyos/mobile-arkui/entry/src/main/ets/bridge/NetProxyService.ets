@@ -48,14 +48,66 @@ function normalizeHeaders(raw: Object | undefined): Record<string, string> {
   return out;
 }
 
+function splitCombinedSetCookie(raw: string): string[] {
+  // 拆分 HTTP 响应头里以逗号合并的多条 Set-Cookie，避免把 Expires=Mon, 01 Jan... 切开
+  const parts: string[] = [];
+  let start = 0;
+  let inExpires = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (ch === ';') {
+      inExpires = false;
+      continue;
+    }
+    if (ch === 'e' || ch === 'E') {
+      const seg = raw.slice(i, i + 8).toLowerCase();
+      if (seg === 'expires=') inExpires = true;
+    }
+    if (ch === ',' && !inExpires) {
+      // 只有逗号后紧跟 token= 才视作下一条 cookie 起始
+      const rest = raw.slice(i + 1).trimStart();
+      if (/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+=/.test(rest)) {
+        const one = raw.slice(start, i).trim();
+        if (one.length > 0) parts.push(one);
+        start = i + 1;
+      }
+    }
+  }
+  const tail = raw.slice(start).trim();
+  if (tail.length > 0) parts.push(tail);
+  return parts;
+}
+
+function normalizeCookieLine(rawLine: string): string {
+  const trimmed = rawLine.trim();
+  if (trimmed.length === 0) return '';
+  // HarmonyOS NetworkKit 的 res.cookies 可能是 Netscape 7 列制表符格式：
+  // (#HttpOnly_)domain \t flag \t path \t secure \t expires \t name \t value
+  if (trimmed.indexOf('\t') >= 0) {
+    const cols = trimmed.split('\t');
+    if (cols.length >= 7) {
+      const rawDomain = cols[0].replace(/^#HttpOnly_/i, '').trim();
+      const path = cols[2].trim() || '/';
+      const name = cols[5].trim();
+      const value = cols[6].trim();
+      if (name.length > 0) {
+        return `${name}=${value}; Domain=${rawDomain}; Path=${path}`;
+      }
+    }
+    return '';
+  }
+  if (trimmed.startsWith('#')) return '';
+  return trimmed;
+}
+
 function collectSetCookies(rawHeader: Object | undefined, rawCookies: string | undefined): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
   const pushLine = (line: string): void => {
-    const trimmed = line.trim();
-    if (trimmed.length > 0 && !seen.has(trimmed)) {
-      seen.add(trimmed);
-      out.push(trimmed);
+    const normalized = normalizeCookieLine(line);
+    if (normalized.length > 0 && !seen.has(normalized)) {
+      seen.add(normalized);
+      out.push(normalized);
     }
   };
   if (rawHeader) {
@@ -66,10 +118,12 @@ function collectSetCookies(rawHeader: Object | undefined, rawCookies: string | u
         const val = (rawHeader as Record<string, Object>)[k];
         if (Array.isArray(val)) {
           for (let j = 0; j < val.length; j++) {
-            pushLine(String(val[j]));
+            const sub = splitCombinedSetCookie(String(val[j]));
+            for (let s = 0; s < sub.length; s++) pushLine(sub[s]);
           }
         } else if (val !== undefined && val !== null) {
-          pushLine(String(val));
+          const sub = splitCombinedSetCookie(String(val));
+          for (let s = 0; s < sub.length; s++) pushLine(sub[s]);
         }
       }
     }

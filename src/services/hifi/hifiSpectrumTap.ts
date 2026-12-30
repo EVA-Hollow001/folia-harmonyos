@@ -19,6 +19,7 @@ let ctx: AudioContext | null = null;
 let analyser: AnalyserNode | null = null;
 let gainNode: GainNode | null = null;
 let currentIdentity: Blob | string | null = null;
+let pendingMobileSource: HifiTrackSource | null = null;
 let objectUrl: string | null = null;
 let blockedUntil = 0;
 let mobileTapErrorUntil = 0;
@@ -100,9 +101,7 @@ const ensureGraph = (): boolean => {
     }
 };
 
-/** 起播/无缝换曲/冷启动接管时换上当前 HiFi 音轨的旁路源；仅在建图成功后记录身份避免失败短路。 */
-export const setHifiSpectrumSource = (source: HifiTrackSource) => {
-    if (isMobileHost() && performance.now() < mobileTapErrorUntil) return;
+const applySpectrumSourceNow = (source: HifiTrackSource) => {
     const identity = source.kind === 'local' ? source.file : source.streamUrl;
     if (identity === currentIdentity && audioEl && audioEl.getAttribute('src')) return;
     if (!ensureGraph() || !audioEl) return;
@@ -152,9 +151,22 @@ export const setHifiSpectrumSource = (source: HifiTrackSource) => {
     applyUrl(source.streamUrl, false);
 };
 
+/** 起播/无缝换曲/冷启动接管时换上当前 HiFi 音轨的旁路源；手机端暂停恢复时延迟到首次播放才注册代理并加载，消灭冷启动 -2 ERR_FAILED。 */
+export const setHifiSpectrumSource = (source: HifiTrackSource) => {
+    if (isMobileHost() && performance.now() < mobileTapErrorUntil) return;
+    if (isMobileHost() && lastPaused) {
+        pendingMobileSource = source;
+        currentIdentity = null;
+        return;
+    }
+    pendingMobileSource = null;
+    applySpectrumSourceNow(source);
+};
+
 /** 离开 HiFi 路线/清空当前曲目时停掉旁路播放（AudioContext 保留复用）。 */
 export const clearHifiSpectrumSource = () => {
     currentIdentity = null;
+    pendingMobileSource = null;
     blockedUntil = 0;
     lastPaused = true;
     if (objectUrl) {
@@ -223,6 +235,12 @@ const buildSmoothFallbackSpectrum = (positionSec: number): Uint8Array<ArrayBuffe
 export const frameHifiSpectrum = (positionSec: number, paused: boolean): HifiSpectrumFrame | null => {
     lastPaused = paused;
     if (paused) return null;
+
+    if (isMobileHost() && pendingMobileSource && performance.now() >= mobileTapErrorUntil) {
+        const src = pendingMobileSource;
+        pendingMobileSource = null;
+        applySpectrumSourceNow(src);
+    }
 
     const el = audioEl;
     const an = analyser;

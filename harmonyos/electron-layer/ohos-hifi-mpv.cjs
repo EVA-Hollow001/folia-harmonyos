@@ -428,10 +428,49 @@ function ohosSpawnMpv(cmd, args, opts) {
   let handle = null;
   let destroyed = false;
   let exited = false;
+  // ---- 真·比特完美 USB UAC2 直通状态 ----
+  let directActive = false;
+  let directStarting = false;
+  let directPollTimer = null;
+  let directStartTimer = null;
+  let directEntryId = 1000;
+  let directPendingCmd = null;
+  let directPendingUrl = '';
+  let directStartedSent = false;
+  let directLastTimePos = -1;
+  let directLastPaused = null;
+  let directCachedVol = 100;
+  let directCachedMuted = false;
+
+  const stopDirectTimers = () => {
+    if (directPollTimer) { clearInterval(directPollTimer); directPollTimer = null; }
+    if (directStartTimer) { clearTimeout(directStartTimer); directStartTimer = null; }
+  };
+
+  const cleanupDirect = () => {
+    stopDirectTimers();
+    const wasActive = directActive || directStarting;
+    directActive = false;
+    directStarting = false;
+    directPendingCmd = null;
+    directPendingUrl = '';
+    directStartedSent = false;
+    if (wasActive && global.__ohosUsbDacApi && typeof global.__ohosUsbDacApi.directStop === 'function') {
+      try { global.__ohosUsbDacApi.directStop(); } catch (_) {}
+    }
+  };
+
+  global.__ohosHifiOnDirectModeChanged = (enabled) => {
+    if (!enabled && (directActive || directStarting)) {
+      log('direct mode disabled, stopping direct USB stream');
+      cleanupDirect();
+    }
+  };
 
   const cleanupMpv = () => {
     if (destroyed) return;
     destroyed = true;
+    cleanupDirect();
     if (activeMpvHandle === handle) {
       activeMpvHandle = null;
       activeMpvBridgeApi = null;
@@ -478,7 +517,202 @@ function ohosSpawnMpv(cmd, args, opts) {
       socket.pushFromMpv(JSON.stringify(obj));
     };
 
+    const pushProp = (name, data) => {
+      socket.pushFromMpv(JSON.stringify({ event: 'property-change', name, data }));
+    };
+
+    const fallbackToOhaudio = (reason) => {
+      const savedCmd = directPendingCmd;
+      const savedUrl = directPendingUrl;
+      log('USB UAC2 direct fallback -> ohaudio: ' + reason);
+      cleanupDirect();
+      if (!destroyed && handle && bridgeApi && savedCmd) {
+        const strArgs = savedCmd.map(toArgStr);
+        const rc = bridgeApi.cmd(handle, strArgs, 0);
+        if (rc < 0) log('fallback ohaudio loadfile rc=' + rc + ' url=' + savedUrl.slice(0, 120));
+      }
+    };
+
+    const startDirectPolling = (usbDac, myEntryId, devLabel) => {
+      stopDirectTimers();
+      directStartTimer = setTimeout(() => {
+        if (directStarting && !directStartedSent) {
+          const st = usbDac.getDirectStatus();
+          fallbackToOhaudio('start timeout (state=' + (st && st.state) + ' err=' + (st && st.lastDirectError) + ')');
+        }
+      }, 4500);
+
+      directPollTimer = setInterval(() => {
+        if (destroyed || exited || (!directActive && !directStarting)) {
+          stopDirectTimers();
+          return;
+        }
+        const st = usbDac.getDirectStatus();
+        if (!st) return;
+        if (st.state === 'failed') {
+          fallbackToOhaudio(st.lastDirectError || 'direct worker failed');
+          return;
+        }
+        if (st.state === 'playing' && !directStartedSent) {
+          directStartedSent = true;
+          directStarting = false;
+          directActive = true;
+          if (directStartTimer) { clearTimeout(directStartTimer); directStartTimer = null; }
+          log(`USB UAC2 bit-perfect PLAYING: ${st.codec} ${st.inSampleRate}Hz/${st.inBits}b -> DAC locked ${st.lockedSampleRate}Hz/${st.outBits}b (alt=${st.activeAlt} fb=${Number(st.fbRateHz).toFixed(1)}Hz)`);
+          socket.pushFromMpv(JSON.stringify({ event: 'start-file', playlist_entry_id: myEntryId }));
+          socket.pushFromMpv(JSON.stringify({ event: 'file-loaded' }));
+          const chLayout = st.inChannels === 1 ? 'mono' : 'stereo';
+          pushProp('current-ao', 'usb-uac2');
+          pushProp('audio-device', `usb-uac2/${devLabel || 'DAC'}`);
+          pushProp('audio-params', {
+            samplerate: st.inSampleRate,
+            'channel-count': st.inChannels,
+            channels: chLayout,
+            format: st.inFormat || 's32',
+          });
+          pushProp('audio-out-params', {
+            samplerate: st.lockedSampleRate,
+            'channel-count': st.inChannels,
+            channels: chLayout,
+            format: st.outFormat || 's32',
+          });
+          if (st.duration > 0) pushProp('duration', st.duration);
+          pushProp('pause', Boolean(st.paused));
+          pushProp('time-pos', Number(st.timePos || 0));
+          pushProp('eof-reached', false);
+          pushProp('playlist-pos', 0);
+          pushProp('playlist-count', 1);
+          directLastTimePos = Number(st.timePos || 0);
+          directLastPaused = Boolean(st.paused);
+          return;
+        }
+        if (directActive && directStartedSent) {
+          if (Math.abs(Number(st.timePos || 0) - directLastTimePos) >= 0.08) {
+            directLastTimePos = Number(st.timePos || 0);
+            pushProp('time-pos', directLastTimePos);
+          }
+          if (Boolean(st.paused) !== directLastPaused) {
+            directLastPaused = Boolean(st.paused);
+            pushProp('pause', directLastPaused);
+          }
+          if (st.eofReached) {
+            log('USB UAC2 EOF reached entry=' + myEntryId);
+            cleanupDirect();
+            pushProp('eof-reached', true);
+            socket.pushFromMpv(JSON.stringify({ event: 'end-file', reason: 'eof', playlist_entry_id: myEntryId }));
+          }
+        }
+      }, 120);
+    };
+
     try {
+      const usbDac = global.__ohosUsbDacApi;
+      if (c0 === 'loadfile' && cmdArr.length >= 2) {
+        const loadUrl = String(cmdArr[1] || '');
+        const loadMode = cmdArr.length >= 3 ? String(cmdArr[2] || 'replace') : 'replace';
+        const isAppend = loadMode.startsWith('append');
+        if (!isAppend && usbDac && typeof usbDac.isDirectReady === 'function' && usbDac.isDirectReady()) {
+          // Parse optional start=<sec> from loadfile options (arg 4 or 5)
+          let startSec = 0;
+          for (let i = 3; i < cmdArr.length; i++) {
+            const opt = cmdArr[i];
+            if (typeof opt === 'string') {
+              const m = /(?:^|,)start=([\d.]+)/.exec(opt);
+              if (m) startSec = Number(m[1]) || 0;
+            } else if (opt && typeof opt === 'object' && opt.start !== undefined) {
+              startSec = Number(opt.start) || 0;
+            }
+          }
+          cleanupDirect();
+          try { bridgeApi.cmd(handle, ['stop'], 0); } catch (_) {}
+          releaseOhosExclusiveSession();
+          directPendingCmd = cmdArr.slice();
+          directPendingUrl = loadUrl;
+          directStarting = true;
+          directStartedSent = false;
+          const myEntryId = ++directEntryId;
+          const stBefore = usbDac.getStatus ? usbDac.getStatus() : {};
+          const devLabel = stBefore.productName || stBefore.deviceName || 'USB-DAC';
+          reply('success', { playlist_entry_id: myEntryId });
+          setTimeout(() => {
+            if (destroyed || exited || !directStarting || directPendingUrl !== loadUrl) return;
+            const r = usbDac.directPlayUrl(loadUrl, '', startSec);
+            if (!r || !r.ok) {
+              fallbackToOhaudio((r && r.error) || 'directPlayUrl failed');
+              return;
+            }
+            startDirectPolling(usbDac, myEntryId, devLabel);
+          }, 80);
+          return;
+        }
+        if (!isAppend && (directActive || directStarting)) {
+          cleanupDirect();
+        }
+      }
+
+      if ((directActive || directStarting) && usbDac) {
+        if (c0 === 'stop') {
+          cleanupDirect();
+          reply('success');
+          socket.pushFromMpv(JSON.stringify({ event: 'end-file', reason: 'stop', playlist_entry_id: directEntryId }));
+          return;
+        }
+        if (c0 === 'seek' && cmdArr.length >= 2) {
+          const sec = Number(cmdArr[1]) || 0;
+          usbDac.directSeek(sec);
+          directLastTimePos = sec;
+          reply('success');
+          pushProp('time-pos', sec);
+          socket.pushFromMpv(JSON.stringify({ event: 'playback-restart' }));
+          return;
+        }
+        if (c0 === 'set_property' && cmdArr.length >= 3) {
+          const prop = String(cmdArr[1] || '');
+          const val = cmdArr[2];
+          if (prop === 'pause') {
+            const p = val === true || val === 'yes' || val === 1;
+            usbDac.directSetPaused(p);
+            directLastPaused = p;
+            pushProp('pause', p);
+            reply('success');
+            return;
+          }
+          if (prop === 'loop-file') {
+            const loopOn = val !== false && val !== 'no' && val !== 0 && val !== undefined;
+            usbDac.directSetLoop(loopOn);
+            pushProp('loop-file', loopOn ? 'inf' : 'no');
+            reply('success');
+            return;
+          }
+          if (prop === 'volume') {
+            const mpvVol = Math.max(0, Math.min(100, Number(val) || 0));
+            const appPct = Math.round(Math.pow(mpvVol / 100, 3) * 100);
+            directCachedVol = appPct;
+            usbDac.setHardwareVolume(appPct, directCachedMuted);
+            pushProp('volume', mpvVol);
+            reply('success');
+            return;
+          }
+          if (prop === 'mute') {
+            const muted = val === true || val === 'yes' || val === 1;
+            directCachedMuted = muted;
+            usbDac.setHardwareVolume(directCachedVol, muted);
+            reply('success');
+            return;
+          }
+        }
+        if (c0 === 'get_property' && cmdArr.length >= 2) {
+          const prop = String(cmdArr[1] || '');
+          const ds = usbDac.getDirectStatus();
+          if (prop === 'current-ao') { reply('success', 'usb-uac2'); return; }
+          if (prop === 'time-pos') { reply('success', Number(ds.timePos || 0)); return; }
+          if (prop === 'duration') { reply('success', Number(ds.duration || 0)); return; }
+          if (prop === 'pause') { reply('success', Boolean(ds.paused)); return; }
+          if (prop === 'audio-params') { reply('success', { samplerate: ds.inSampleRate, 'channel-count': ds.inChannels, channels: ds.inChannels === 1 ? 'mono' : 'stereo', format: ds.inFormat }); return; }
+          if (prop === 'audio-out-params') { reply('success', { samplerate: ds.lockedSampleRate, 'channel-count': ds.inChannels, channels: ds.inChannels === 1 ? 'mono' : 'stereo', format: ds.outFormat }); return; }
+        }
+      }
+
       if (c0 === 'observe_property' && cmdArr.length >= 3) {
         const rc = bridgeApi.observe(handle, Number(cmdArr[1]), String(cmdArr[2]));
         if (rc < 0) reply('error running command'); else reply('success');
@@ -495,6 +729,7 @@ function ohosSpawnMpv(cmd, args, opts) {
         if (typeof bridgeApi.requestLog === 'function') bridgeApi.requestLog(handle, String(cmdArr[1] || 'warn'));
         reply('success');
       } else if (c0 === 'quit') {
+        cleanupDirect();
         reply('success');
         setImmediate(() => doStop(0, null));
       } else {
@@ -557,33 +792,11 @@ function ohosSpawnMpv(cmd, args, opts) {
     }
 
     // HarmonyOS only has our native OH_AudioRenderer AO (no ALSA/PulseAudio).
-    // When USB DAC direct ISO mode is enabled, try pcm FIFO -> UAC ISO first, then seamlessly fall back to ohaudio.
-    const usbDac = global.__ohosUsbDac;
-    let useDirectUsb = false;
-    if (!process.env.FOLIA_MPV_AO && usbDac && typeof usbDac.isDirectEnabled === 'function' && usbDac.isDirectEnabled()) {
-      try {
-        const directRes = usbDac.startDirectStream(48000, 2, 32);
-        if (directRes && directRes.ok) {
-          useDirectUsb = true;
-          bridgeApi.setOption(handle, 'ao', 'pcm');
-          bridgeApi.setOption(handle, 'ao-pcm-waveheader', 'no');
-          bridgeApi.setOption(handle, 'ao-pcm-file', usbDac.FIFO_PATH);
-          bridgeApi.setOption(handle, 'audio-samplerate', '48000');
-          bridgeApi.setOption(handle, 'audio-format', 's32');
-          bridgeApi.setOption(handle, 'audio-channels', 'stereo');
-          log('[ohos-hifi-mpv] USB DAC direct ISO PCM enabled -> ' + usbDac.FIFO_PATH);
-        } else {
-          log('[ohos-hifi-mpv] USB DAC direct ISO unavailable, falling back to ohaudio: ' + JSON.stringify(directRes));
-        }
-      } catch (e) {
-        log('[ohos-hifi-mpv] USB DAC direct ISO err, falling back to ohaudio: ' + String((e && e.message) || e));
-      }
-    }
-    if (!useDirectUsb) {
-      const targetAo = process.env.FOLIA_MPV_AO || 'ohaudio';
-      const aoRc = bridgeApi.setOption(handle, 'ao', targetAo);
-      log('setOption ao=' + targetAo + ' rc=' + aoRc);
-    }
+    // Note: bundled libmpv.so does NOT compile ao_pcm; true bit-perfect USB UAC2 direct mode runs
+    // via our in-process FFmpeg 7.1 + USBDEVFS ISO engine inside libohos_usb_dac.so (intercepted in loadfile).
+    const targetAo = process.env.FOLIA_MPV_AO || 'ohaudio';
+    const aoRc = bridgeApi.setOption(handle, 'ao', targetAo);
+    log('setOption ao=' + targetAo + ' rc=' + aoRc);
     bridgeApi.setOption(handle, 'audio-client-name', 'Folia HiFi');
     bridgeApi.setOption(handle, 'idle', 'yes');
     bridgeApi.setOption(handle, 'video', 'no');
@@ -658,8 +871,8 @@ function install() {
             spawnFn: ohosSpawnMpv,
             onState: origOnState
               ? (st) => origOnState(Object.assign({}, st, {
-                audioDevice: selectedOhosDevice || st.audioDevice,
-                exclusive: selectedOhosExclusive,
+                audioDevice: st && st.currentAo === 'usb-uac2' ? st.audioDevice : (selectedOhosDevice || st.audioDevice),
+                exclusive: st && st.currentAo === 'usb-uac2' ? true : selectedOhosExclusive,
               }))
               : undefined,
           });
@@ -706,22 +919,28 @@ function install() {
             },
             stop: async () => {
               releaseOhosExclusiveSession();
+              try { if (global.__ohosUsbDacApi) global.__ohosUsbDacApi.directStop(); } catch (_) {}
               try { if (global.__ohosUsbDac) global.__ohosUsbDac.stopDirectStream(); } catch (_) {}
               return origStop ? await origStop() : undefined;
             },
             dispose: async () => {
               releaseOhosExclusiveSession();
+              try { if (global.__ohosUsbDacApi) global.__ohosUsbDacApi.directStop(); } catch (_) {}
               try { if (global.__ohosUsbDac) global.__ohosUsbDac.stopDirectStream(); } catch (_) {}
               return origDispose ? await origDispose() : undefined;
             },
             killSync: () => {
               releaseOhosExclusiveSession();
+              try { if (global.__ohosUsbDacApi) global.__ohosUsbDacApi.directStop(); } catch (_) {}
               try { if (global.__ohosUsbDac) global.__ohosUsbDac.stopDirectStream(); } catch (_) {}
               return origKillSync ? origKillSync() : undefined;
             },
             getSnapshot: () => {
               const snap = origGetSnapshot ? origGetSnapshot() : null;
               if (!snap) return snap;
+              if (snap.currentAo === 'usb-uac2') {
+                return Object.assign({}, snap, { exclusive: true });
+              }
               return Object.assign({}, snap, {
                 audioDevice: selectedOhosDevice || snap.audioDevice,
                 exclusive: selectedOhosExclusive,

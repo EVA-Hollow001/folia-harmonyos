@@ -22,7 +22,7 @@ function installMobileQqFetchInterceptor(): void {
                 ? input.toString()
                 : input?.url ?? '';
         if (url.startsWith(MOBILE_QQ_INTERNAL_ORIGIN)) {
-            return handleMobileQqInternalRequest(url);
+            return handleMobileQqInternalRequest(url, init);
         }
         return prevFetch(input, init);
     };

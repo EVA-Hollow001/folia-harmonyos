@@ -39,6 +39,7 @@ interface MobileBridge {
         allowSelfSigned?: boolean;
     }) => Promise<{ ok: boolean; status: number; headers: Record<string, string>; body: string; error?: string }>;
     pickTextFiles?: (maxSelect?: number, extensions?: string[]) => Promise<Array<{ name: string; content: string; size: number }>>;
+    vaultGet?: (key: string) => Promise<string | null>;
     vaultSet?: (key: string, value: string) => Promise<boolean>;
 }
 
@@ -391,4 +392,20 @@ export function registerMobileLxMusicSource(): void {
         } as unknown as OnlineMusicProvider['playback'],
     };
     registerOnlineMusicProvider(provider);
+    // 启动异步从 PreferencesVault 回读洛雪脚本库（防 WebView 清理 localStorage 丢脚本）
+    const bridge = getBridge();
+    if (bridge?.vaultGet) {
+        void bridge.vaultGet(LX_SCRIPTS_V2_KEY).then((raw) => {
+            if (!raw) return;
+            if (readRecords().length === 0) {
+                try {
+                    const parsed = JSON.parse(raw) as MobileLxScriptRecord[];
+                    if (Array.isArray(parsed) && parsed.length > 0) {
+                        localStorage.setItem(LX_SCRIPTS_V2_KEY, raw);
+                        reloadRuntime(parsed);
+                    }
+                } catch { /* ignore */ }
+            }
+        }).catch(() => undefined);
+    }
 }
