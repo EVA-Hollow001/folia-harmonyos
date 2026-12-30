@@ -24,8 +24,10 @@ import ContributorsWindow from '../../../contributors/ContributorsWindow';
 // is not in pages/index.ts and the search does not list it; the settings window mounts it itself
 // and hands it the two dialogs it opens.
 
-const REPOSITORY_URL = 'https://github.com/chthollyphile/folia-major';
-const REPOSITORY_NAME = 'chthollyphile/folia-major';
+const REPOSITORY_URL = 'https://github.com/EVA-Hollow001/folia-harmonyos';
+const REPOSITORY_NAME = 'EVA-Hollow001/folia-harmonyos';
+const UPSTREAM_REPOSITORY_URL = 'https://github.com/chthollyphile/folia-major';
+const UPSTREAM_REPOSITORY_NAME = 'chthollyphile/folia-major';
 const OHOS_CUSTOM_AUTHOR = 'Jay Chan';
 const OHOS_DONATE_URL = 'https://37s5l35j0gcrt26nxtv.traesite.cn/';
 const BUILD_KIND = getBuildKind();
@@ -205,6 +207,12 @@ const HelpPage: React.FC<HelpPageProps> = ({ onOpenReleaseNotes, onOpenAiHelp, o
                 >
                     <Button variant="quiet" onClick={() => openOutsideLink(REPOSITORY_URL)}>
                         {REPOSITORY_NAME}
+                        <ExternalLink size={12} />
+                    </Button>
+                </Row>
+                <Row label="上游基础仓库（AGPL-3.0）">
+                    <Button variant="quiet" onClick={() => openOutsideLink(UPSTREAM_REPOSITORY_URL)}>
+                        {UPSTREAM_REPOSITORY_NAME}
                         <ExternalLink size={12} />
                     </Button>
                 </Row>

@@ -126,3 +126,4 @@ harmonyos/**/rawfile/web/
 *.p7b
 *.cer
 *.bak
+.github/workflows/

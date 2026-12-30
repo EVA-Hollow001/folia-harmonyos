@@ -2,10 +2,18 @@
   "name": "folia-major",
   "productName": "Folia",
   "desktopName": "folia-major.desktop",
-  "description": "Lyrics Reimagine",
+  "description": "Folia HarmonyOS 深度定制版（平板 Electron + 手机 ArkUI 双端移植）",
   "author": {
-    "name": "chthollyphile",
-    "email": "chthollyphile@users.noreply.github.com"
+    "name": "Jay Chan (EVA-Hollow001)",
+    "email": "196240099+EVA-Hollow001@users.noreply.github.com"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/EVA-Hollow001/folia-harmonyos.git"
+  },
+  "homepage": "https://github.com/EVA-Hollow001/folia-harmonyos",
+  "bugs": {
+    "url": "https://github.com/EVA-Hollow001/folia-harmonyos/issues"
   },
   "private": true,
   "version": "0.8.6",
