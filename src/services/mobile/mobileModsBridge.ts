@@ -181,7 +181,7 @@ export async function mobileInvokeModSecrets(
         data = {};
     }
     if (operation === 'state') {
-        return { ok: true, result: { persistent: true, keys: Object.keys(data) } };
+        return { ok: true, result: { persistent: true, stored: Object.keys(data) } };
     }
     const keyName = typeof key === 'string' ? key : '';
     if (operation === 'get') {

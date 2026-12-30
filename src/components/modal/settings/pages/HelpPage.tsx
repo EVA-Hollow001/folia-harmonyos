@@ -29,7 +29,7 @@ const REPOSITORY_NAME = 'EVA-Hollow001/folia-harmonyos';
 const UPSTREAM_REPOSITORY_URL = 'https://github.com/chthollyphile/folia-major';
 const UPSTREAM_REPOSITORY_NAME = 'chthollyphile/folia-major';
 const OHOS_CUSTOM_AUTHOR = 'Jay Chan';
-const OHOS_DONATE_URL = 'https://37s5l35j0gcrt26nxtv.traesite.cn/';
+const OHOS_DONATE_URL = 'https://luminadesk.cn/';
 const BUILD_KIND = getBuildKind();
 const VERSION_INFO = (__DOCKER_STACK_VERSION__
     ? `${__APP_VERSION_LABEL__} v${__APP_VERSION__} · Stack ${__DOCKER_STACK_VERSION__} · ${__COMMIT_HASH__}`

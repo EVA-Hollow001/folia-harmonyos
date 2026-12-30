@@ -59,10 +59,10 @@ export const Grid3DHomeTabs: React.FC<Grid3DHomeTabsProps> = ({
         <div
             ref={stripRef}
             {...stripHandlers}
-            className={`ohos-immersive-strip ohos-immersive-clip relative touch-pan-y ${navPillBg} backdrop-blur-md p-1 rounded-3xl scale-90 md:scale-100 origin-center max-w-full`}
+            className={`ohos-immersive-strip ohos-immersive-clip relative ${navPillBg} backdrop-blur-md p-1 rounded-3xl scale-90 md:scale-100 origin-center max-w-full`}
         >
-            {/* 窄窗口里放不下一行时折成两行（圆角是 3xl：一行时仍是胶囊形）。 */}
-            <div className="relative z-10 inline-flex max-w-full flex-wrap items-center justify-center gap-0" role="navigation">
+            {/* 窄屏改为单行顺滑横滚，防止多模组折成多行撑爆顶部；桌面宽度照旧折行居中。 */}
+            <div className="relative z-10 flex max-w-full flex-nowrap items-center gap-0 overflow-x-auto [scrollbar-width:none] sm:inline-flex sm:flex-wrap sm:justify-center sm:overflow-visible" role="navigation">
                 {groups.map((group) => {
                     return (
                         <span key={group.key} title={group.disabledReason || group.label} className="inline-flex">

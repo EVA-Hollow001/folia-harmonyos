@@ -42,7 +42,7 @@ export const Segmented = <T extends string>({ value, options, onChange, fill, di
             role="group"
             {...useRowAria()}
             aria-disabled={disabled || undefined}
-            className={`ohos-immersive-strip ohos-immersive-clip ${fill ? 'flex w-full' : 'inline-flex max-w-full flex-wrap'} min-h-8 touch-pan-y rounded-lg bg-[var(--st-fill)] p-0.5${disabled ? ' pointer-events-none opacity-40' : ''}`}
+            className={`ohos-immersive-strip ohos-immersive-clip ${fill ? 'flex w-full' : 'inline-flex max-w-full flex-wrap'} min-h-8 rounded-lg bg-[var(--st-fill)] p-0.5${disabled ? ' pointer-events-none opacity-40' : ''}`}
         >
             {options.map(option => {
                 const selected = option.value === value;

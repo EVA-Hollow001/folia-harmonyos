@@ -330,6 +330,31 @@ const createEmbed = (
     return () => frame.remove();
 };
 
+const APP_BOOT_AT_MS = Date.now();
+const STARTUP_HOME_TAB_STORAGE_KEY = 'folia_startup_home_tab';
+let lastUserGestureAtMs = 0;
+
+if (typeof window !== 'undefined') {
+    const markUserGesture = () => { lastUserGestureAtMs = Date.now(); };
+    window.addEventListener('pointerdown', markUserGesture, { passive: true, capture: true });
+    window.addEventListener('keydown', markUserGesture, { passive: true, capture: true });
+}
+
+const isUserInitiatedNavigation = (): boolean => {
+    const nav = typeof navigator !== 'undefined'
+        ? (navigator as Navigator & { userActivation?: { isActive?: boolean } })
+        : undefined;
+    return Boolean(nav?.userActivation?.isActive) || (Date.now() - lastUserGestureAtMs < 1800);
+};
+
+const readStartupHomeTabPreference = (): string => {
+    try {
+        return typeof window !== 'undefined' ? (window.localStorage.getItem(STARTUP_HOME_TAB_STORAGE_KEY) ?? 'last') : 'last';
+    } catch {
+        return 'last';
+    }
+};
+
 export const createFoliumUiService = (mod: ModRuntimeInfo, context: FoliumContextKind): FoliumUiService => Object.freeze({
     toast: (message: string, options: { type?: 'info' | 'success' | 'error'; durationMs?: number } = {}) => {
         requireActions('ui', context).toast(String(message), options.type ?? 'info', options.durationMs);
@@ -341,6 +366,15 @@ export const createFoliumUiService = (mod: ModRuntimeInfo, context: FoliumContex
         const actions = requireActions('ui', context);
         const id = `${mod.id}:${tabId}` as const;
         if (!homeTabsRegistry.get(id)) throw new Error(`home-tab-not-registered:${tabId}`);
+        // 拦截模组在启动期无用户手势自动抢占首页（如开机直接 openHomeTab('archive')）；
+        // 仅当用户在「启动默认首页」中显式设为该模组时放行自动打开。
+        if (!isUserInitiatedNavigation() && (lastUserGestureAtMs === 0 || Date.now() - APP_BOOT_AT_MS < 30000)) {
+            const startupHomeTab = readStartupHomeTabPreference();
+            if (startupHomeTab !== `mod:${id}`) {
+                console.info('[Folium] 拦截模组启动自动抢占首页:', id, '当前默认首页:', startupHomeTab);
+                return;
+            }
+        }
         actions.navigate('home');
         selectFoliumHomeTab(id);
     },

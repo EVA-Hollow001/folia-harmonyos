@@ -55,7 +55,7 @@ export const FoliumSecretField: React.FC<FoliumSecretFieldProps> = ({ modId, par
     const [failed, setFailed] = useState(false);
     const label = resolveFoliumLabel(param.label, i18n.language, param.key);
     const description = param.description ? resolveFoliumLabel(param.description, i18n.language, '') : '';
-    const isSet = state?.stored.includes(param.key) ?? false;
+    const isSet = Array.isArray(state?.stored) && state.stored.includes(param.key);
 
     const write = useCallback((value: string | null) => {
         setBusy(true);

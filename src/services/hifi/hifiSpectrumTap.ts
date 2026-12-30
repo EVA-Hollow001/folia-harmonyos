@@ -93,25 +93,46 @@ export const setHifiSpectrumSource = (source: HifiTrackSource) => {
         try { URL.revokeObjectURL(objectUrl); } catch { /* noop */ }
         objectUrl = null;
     }
-    let url: string;
-    if (source.kind === 'local') {
-        objectUrl = URL.createObjectURL(source.file);
-        url = objectUrl;
-    } else {
-        url = source.streamUrl;
-    }
     currentIdentity = identity;
     blockedUntil = 0;
     lastSyncAt = 0;
-    try {
-        audioEl.volume = 1;
-        audioEl.muted = false;
-        audioEl.src = url;
-        audioEl.load();
-    } catch (error) {
-        currentIdentity = null;
-        console.info('[HiFi][Spectrum] 旁路源装载失败', error);
+    const targetEl = audioEl;
+    const applyUrl = (url: string, withCors: boolean) => {
+        if (currentIdentity !== identity || !targetEl) return;
+        try {
+            targetEl.volume = 1;
+            targetEl.muted = false;
+            if (withCors) targetEl.crossOrigin = 'anonymous';
+            else targetEl.removeAttribute('crossorigin');
+            targetEl.src = url;
+            targetEl.load();
+        } catch (error) {
+            currentIdentity = null;
+            console.info('[HiFi][Spectrum] 旁路源装载失败', error);
+        }
+    };
+    if (source.kind === 'local') {
+        objectUrl = URL.createObjectURL(source.file);
+        applyUrl(objectUrl, false);
+        return;
     }
+    const mobileBridge = typeof window !== 'undefined'
+        ? (window as unknown as { foliaMobile?: { registerHifiProxy?: (url: string, headers?: Record<string, string>) => Promise<{ proxyUrl?: string }> } }).foliaMobile
+        : undefined;
+    if (mobileBridge?.registerHifiProxy && /^https:\/\//i.test(source.streamUrl)) {
+        void mobileBridge.registerHifiProxy(source.streamUrl).then((res) => {
+            if (currentIdentity !== identity) return;
+            if (res?.proxyUrl) {
+                applyUrl(res.proxyUrl, true);
+            } else {
+                applyUrl(source.streamUrl, false);
+            }
+        }).catch(() => {
+            if (currentIdentity === identity) applyUrl(source.streamUrl, false);
+        });
+        return;
+    }
+    applyUrl(source.streamUrl, false);
 };
 
 /** 离开 HiFi 路线/清空当前曲目时停掉旁路播放（AudioContext 保留复用）。 */

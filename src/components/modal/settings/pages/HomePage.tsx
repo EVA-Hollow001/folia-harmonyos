@@ -165,7 +165,7 @@ const HomePage: React.FC = () => {
                 <Row
                     option={O.startupHomeTab}
                     label="启动默认首页"
-                    hint="选择每次打开 Folia 时默认进入的页面（含内置页签、直达播放页与任意已注册主页模组）。"
+                    hint="双端生效：选择每次打开 Folia 时默认进入的页面（内置页签、直达播放页或已注册模组主页），已阻止模组开机擅自覆盖默认首页。"
                 >
                     <div className="flex flex-col gap-2 w-full">
                         <Segmented<StartupHomeTab>
@@ -191,7 +191,7 @@ const HomePage: React.FC = () => {
                                             key={key}
                                             type="button"
                                             onClick={() => home.setStartupHomeTab(key)}
-                                            className={`px-2.5 py-1 rounded-full text-xs border transition-colors ${active ? 'bg-white/20 border-white/40 text-white' : 'bg-white/5 border-white/10 text-white/70 hover:bg-white/10'}`}
+                                            className={`px-2.5 py-1 rounded-full text-xs border transition-colors ${active ? 'bg-[var(--st-accent)]/15 border-[var(--st-accent)] text-[color:var(--st-t1)] font-medium' : 'bg-[var(--st-fill)] border-[var(--st-line)] text-[color:var(--st-t2)] hover:bg-[var(--st-fill2)] hover:text-[color:var(--st-t1)]'}`}
                                         >
                                             {label}
                                         </button>
@@ -240,14 +240,14 @@ const HomePage: React.FC = () => {
                                         value={splashCfg.title}
                                         onChange={(e) => updateSplash({ title: e.target.value })}
                                         placeholder="开屏主标题（如 Folia）"
-                                        className="px-2.5 py-1.5 rounded-lg text-xs bg-white/5 border border-white/15 text-white outline-none"
+                                        className="px-2.5 py-1.5 rounded-lg text-xs bg-[var(--st-fill)] border border-[var(--st-line)] text-[color:var(--st-t1)] placeholder:text-[color:var(--st-t3)] outline-none focus:border-[var(--st-accent)]"
                                     />
                                     <input
                                         type="text"
                                         value={splashCfg.subtitle}
                                         onChange={(e) => updateSplash({ subtitle: e.target.value })}
                                         placeholder="开屏副标题（如 HarmonyOS 定制版）"
-                                        className="px-2.5 py-1.5 rounded-lg text-xs bg-white/5 border border-white/15 text-white outline-none"
+                                        className="px-2.5 py-1.5 rounded-lg text-xs bg-[var(--st-fill)] border border-[var(--st-line)] text-[color:var(--st-t1)] placeholder:text-[color:var(--st-t3)] outline-none focus:border-[var(--st-accent)]"
                                     />
                                 </div>
                                 <div className="flex flex-wrap items-center gap-2">
@@ -256,7 +256,7 @@ const HomePage: React.FC = () => {
                                         value={splashCfg.bgImage.startsWith('data:') ? '' : splashCfg.bgImage}
                                         onChange={(e) => updateSplash({ bgImage: e.target.value })}
                                         placeholder="背景图片 URL（或点击右侧上传本地图片）"
-                                        className="flex-1 min-w-[180px] px-2.5 py-1.5 rounded-lg text-xs bg-white/5 border border-white/15 text-white outline-none"
+                                        className="flex-1 min-w-[180px] px-2.5 py-1.5 rounded-lg text-xs bg-[var(--st-fill)] border border-[var(--st-line)] text-[color:var(--st-t1)] placeholder:text-[color:var(--st-t3)] outline-none focus:border-[var(--st-accent)]"
                                     />
                                     <input
                                         ref={fileInputRef}
@@ -275,7 +275,7 @@ const HomePage: React.FC = () => {
                                     )}
                                 </div>
                                 <div className="flex items-center justify-between gap-3">
-                                    <span className="text-xs text-white/70 shrink-0">背景透明度</span>
+                                    <span className="text-xs text-[color:var(--st-t2)] shrink-0">背景透明度</span>
                                     <div className="flex-1 max-w-[220px]">
                                         <Slider
                                             value={splashCfg.bgOpacity}
@@ -286,7 +286,7 @@ const HomePage: React.FC = () => {
                                             format={percent}
                                         />
                                     </div>
-                                    <span className="text-xs text-white/70 shrink-0 ml-2">显示 F 拼块</span>
+                                    <span className="text-xs text-[color:var(--st-t2)] shrink-0 ml-2">显示 F 拼块</span>
                                     <Toggle
                                         checked={splashCfg.showLogoBlocks}
                                         onChange={(v) => updateSplash({ showLogoBlocks: v })}

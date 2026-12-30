@@ -19,6 +19,7 @@ type UseOhosSwipeSelectOptions = {
 
 type SwipeState = {
     pointerId: number;
+    pointerType: string;
     startX: number;
     startY: number;
     active: boolean;
@@ -172,31 +173,24 @@ export function useOhosSwipeSelect<T extends HTMLElement>({
 
     const isSwipeDisabledNow = useCallback((): boolean => {
         if (disabled) return true;
-        if (!isCompactTouchDevice()) return false;
-        // 手机/小屏：纵向列表禁用滑选以免抢占滚动；横向可滚动条也把滑动让给原生横滚
-        if (axis === 'y') return true;
         const container = containerRef.current;
-        if (container && container.scrollWidth > container.clientWidth + 8) return true;
+        // 双端统一：沿主轴本身可滚动的容器一律让位给原生顺滑滚动（仅保留随动沉浸光感），防止滑选误切或锁死滚动
+        if (container) {
+            if (axis === 'x' && container.scrollWidth > container.clientWidth + 8) return true;
+            if (axis === 'y' && container.scrollHeight > container.clientHeight + 8) return true;
+        }
+        // 手机/小屏：纵向列表始终禁用滑选以免抢占滚动
+        if (isCompactTouchDevice() && axis === 'y') return true;
         return false;
     }, [axis, disabled]);
 
-    const canEnterScrub = useCallback((dx: number, dy: number, elapsedMs: number) => {
+    const canEnterScrub = useCallback((dx: number, dy: number, _elapsedMs: number, isTouch: boolean) => {
         if (isSwipeDisabledNow()) return false;
-        const compact = isCompactTouchDevice();
         const primary = axis === 'x' ? dx : dy;
         const secondary = axis === 'x' ? dy : dx;
-        if (axis === 'x') {
-            const minMove = compact ? Math.max(thresholdPx, 10) : thresholdPx;
-            const ratio = compact ? 1.15 : 0.72;
-            return primary >= minMove && primary >= secondary * ratio;
-        }
-        const container = containerRef.current;
-        const isScrollableY = Boolean(container && container.scrollHeight > container.clientHeight + 8);
-        if (!isScrollableY) {
-            return primary >= thresholdPx && primary >= secondary * 0.72;
-        }
-        // 可纵向滚动列表：短停顿 110ms 后即可进入划选，或者明显横向微摆后顺滑切项
-        return (primary >= thresholdPx && elapsedMs >= 110) || (primary >= thresholdPx + 10 && primary > secondary * 1.5);
+        const minMove = isTouch ? Math.max(thresholdPx, 12) : Math.max(thresholdPx, 6);
+        const ratio = isTouch ? 1.15 : 0.85;
+        return primary >= minMove && primary >= secondary * ratio;
     }, [axis, isSwipeDisabledNow, thresholdPx]);
 
     const onPointerDown = useCallback((e: React.PointerEvent<T>) => {
@@ -210,6 +204,7 @@ export function useOhosSwipeSelect<T extends HTMLElement>({
         updateGlow(e.clientX, e.clientY, true);
         swipeRef.current = {
             pointerId: e.pointerId,
+            pointerType: e.pointerType || 'mouse',
             startX: e.clientX,
             startY: e.clientY,
             active: false,
@@ -226,7 +221,8 @@ export function useOhosSwipeSelect<T extends HTMLElement>({
         const dx = Math.abs(e.clientX - st.startX);
         const dy = Math.abs(e.clientY - st.startY);
         if (!st.active) {
-            if (!canEnterScrub(dx, dy, performance.now() - st.startAt)) return;
+            const isTouch = st.pointerType === 'touch' || e.pointerType === 'touch';
+            if (!canEnterScrub(dx, dy, performance.now() - st.startAt, isTouch)) return;
             st.active = true;
             suppressClickRef.current = true;
             setScrubbingAttr(true);
@@ -296,14 +292,10 @@ export function useOhosSwipeSelect<T extends HTMLElement>({
 
         const syncTouchAction = () => {
             if (isSwipeDisabledNow()) {
-                el.style.touchAction = '';
+                el.style.touchAction = axis === 'x' ? 'pan-x pan-y' : 'pan-y';
                 return;
             }
-            if (axis === 'x') {
-                el.style.touchAction = 'pan-y';
-            } else {
-                el.style.touchAction = el.scrollHeight > el.clientHeight + 8 ? 'pan-y' : 'none';
-            }
+            el.style.touchAction = axis === 'x' ? 'pan-y' : 'none';
         };
         syncTouchAction();
 
@@ -330,7 +322,7 @@ export function useOhosSwipeSelect<T extends HTMLElement>({
             const dx = Math.abs(t.clientX - touchStart.x);
             const dy = Math.abs(t.clientY - touchStart.y);
             if (!touchActiveRef.current) {
-                if (!canEnterScrub(dx, dy, performance.now() - touchStart.t)) return;
+                if (!canEnterScrub(dx, dy, performance.now() - touchStart.t, true)) return;
                 touchActiveRef.current = true;
                 suppressClickRef.current = true;
                 setScrubbingAttr(true);
@@ -369,6 +361,7 @@ export function useOhosSwipeSelect<T extends HTMLElement>({
             el.removeEventListener('touchmove', onTouchMove);
             el.removeEventListener('touchend', onTouchEnd);
             el.removeEventListener('touchcancel', onTouchEnd);
+            el.style.touchAction = '';
             if (clearSuppressTimerRef.current !== null) {
                 window.clearTimeout(clearSuppressTimerRef.current);
                 clearSuppressTimerRef.current = null;

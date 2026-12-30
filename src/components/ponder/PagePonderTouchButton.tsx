@@ -46,7 +46,7 @@ const PagePonderTouchButton: React.FC<PagePonderTouchButtonProps> = ({ theme, is
     const showTouchButton = usePonderStore(state => state.showPonderTouchButton);
     const view = useAppViewStore(state => state.view);
 
-    const [isRevealed, setIsRevealed] = useState(true);
+    const [isRevealed, setIsRevealed] = useState(false);
     const hideTimerRef = useRef<number | null>(null);
     // 监听器里要读当前的显隐，但它不该因为显隐变化就解绑重绑。
     const isRevealedRef = useRef(isRevealed);
@@ -71,29 +71,15 @@ const PagePonderTouchButton: React.FC<PagePonderTouchButtonProps> = ({ theme, is
         }, REVEAL_MS);
     }, []);
 
-    // 换页时重新露一次：这颗按钮讲的是「思索当前页面」，页面换了就值得再说一遍自己在。
-    // 打开设置或子弹窗时立刻收起，避免关闭后残留或挡住右上角 ✕。
+    // 打开设置或子弹窗、进入模组主页时立刻收起，避免挡住顶栏与右上角按钮；换页不再默认强弹压界面。
     useEffect(() => {
-        if (isSettingsOpen) {
-            if (hideTimerRef.current !== null) {
-                window.clearTimeout(hideTimerRef.current);
-                hideTimerRef.current = null;
-            }
-            setIsRevealed(false);
-            suppressNextClickRef.current = false;
-            return undefined;
+        if (hideTimerRef.current !== null) {
+            window.clearTimeout(hideTimerRef.current);
+            hideTimerRef.current = null;
         }
-        if (!isCoarsePointer || !showTouchButton) {
-            return undefined;
-        }
-        reveal();
-        return () => {
-            if (hideTimerRef.current !== null) {
-                window.clearTimeout(hideTimerRef.current);
-                hideTimerRef.current = null;
-            }
-        };
-    }, [isCoarsePointer, isSettingsOpen, reveal, showTouchButton, view]);
+        setIsRevealed(false);
+        suppressNextClickRef.current = false;
+    }, [isCoarsePointer, isSettingsOpen, showTouchButton, view]);
 
     // 右上角热区。按坐标判而不是摆一个元素：摆元素就会挡住底下的东西，
     // 而「不挡路」正是这颗按钮从右下角搬过来的全部理由。
@@ -107,7 +93,7 @@ const PagePonderTouchButton: React.FC<PagePonderTouchButtonProps> = ({ theme, is
                 return;
             }
 
-            if (isSettingsOpen || document.querySelector('[role="dialog"], [aria-modal="true"]')) {
+            if (isSettingsOpen || document.querySelector('[role="dialog"], [aria-modal="true"], [data-folium-home-page]')) {
                 setIsRevealed(false);
                 suppressNextClickRef.current = false;
                 return;
@@ -155,10 +141,11 @@ const PagePonderTouchButton: React.FC<PagePonderTouchButtonProps> = ({ theme, is
             aria-label={t('ponder.openPage')}
             // 收起来之后不可点：留着可点的话，右上角会变成一块看不见却能按的地方。
             // 出来时淡入、从略小长到位；关了微动效就只淡入淡出。
-            className={`fixed right-5 top-5 z-[190] h-12 w-12 rounded-full transition-[opacity,transform] active:scale-95 ${
+            // 避开状态栏安全区、桌面自绘标题栏 ✕ 以及模组顶栏按钮
+            className={`fixed right-4 z-[190] h-12 w-12 rounded-full transition-[opacity,transform] active:scale-95 ${
                 isRevealed ? 'pd-t-enter opacity-100' : `pd-t-base pointer-events-none opacity-0 ${calm ? '' : 'scale-[0.94]'}`
             }`}
-            style={{ ...ponderLayerTokens(isDaylight, theme), ...ponderMotionTokens(calm) }}
+            style={{ top: 'calc(var(--safe-area-top, 0px) + 54px)', ...ponderLayerTokens(isDaylight, theme), ...ponderMotionTokens(calm) }}
         >
             <span
                 className="grid h-full w-full place-items-center rounded-full bg-[var(--st-card)] text-[color:var(--st-t1)] shadow-[0_0_0_1px_var(--st-line),0_8px_20px_rgba(0,0,0,0.25)]"

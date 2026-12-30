@@ -62,7 +62,7 @@ const SearchTabs: React.FC<SearchTabsProps> = ({ sources, source, kinds, kind, o
             <nav
                 ref={sourceSwipeRef}
                 {...sourceSwipeHandlers}
-                className="search-sources ohos-immersive-strip touch-pan-y"
+                className="search-sources ohos-immersive-strip"
                 aria-label={t('search.sources')}
             >
                 {sources.map(item => (
@@ -88,7 +88,7 @@ const SearchTabs: React.FC<SearchTabsProps> = ({ sources, source, kinds, kind, o
                 <div
                     ref={kindSwipeRef}
                     {...kindSwipeHandlers}
-                    className="search-kinds ohos-immersive-strip touch-pan-y"
+                    className="search-kinds ohos-immersive-strip"
                     role="tablist"
                     aria-label={t('search.kinds')}
                 >

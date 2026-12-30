@@ -12,7 +12,7 @@
 ![HarmonyOS](https://img.shields.io/badge/HarmonyOS-7%20%2F%20API%2026-0A59F7)
 ![Architecture](https://img.shields.io/badge/Dual--End-Electron%20OHOS%20%2B%20ArkUI%20Web-2EA44F)
 
-[自愿支持定制维护](https://37s5l35j0gcrt26nxtv.traesite.cn/) · [反馈问题](https://github.com/EVA-Hollow001/folia-harmonyos/issues) · [上游项目文档](./README.upstream.md)
+[自愿支持定制维护](https://luminadesk.cn/) · [反馈问题](https://github.com/EVA-Hollow001/folia-harmonyos/issues) · [上游项目文档](./README.upstream.md)
 
 </div>
 
@@ -80,5 +80,5 @@ folia-harmonyos/
 ## 致谢与支持
 
 - 上游基础项目：**[chthollyphile/folia-major](https://github.com/chthollyphile/folia-major)**（感谢原作者及全体贡献者）
-- 自愿支持 Folia HarmonyOS 定制维护：**[支持 Folia HarmonyOS 定制](https://37s5l35j0gcrt26nxtv.traesite.cn/)**
+- 自愿支持 Folia HarmonyOS 定制维护：**[支持 Folia HarmonyOS 定制](https://luminadesk.cn/)**
 - 许可证：**`AGPL-3.0`**（详见 [LICENSE](./LICENSE)）

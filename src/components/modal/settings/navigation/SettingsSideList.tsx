@@ -96,7 +96,7 @@ export const SettingsSideList: React.FC<SettingsSideListProps> = ({
                             </button>
                             <button
                                 type="button"
-                                onClick={() => void openOutsideLink('https://37s5l35j0gcrt26nxtv.traesite.cn/')}
+                                onClick={() => void openOutsideLink('https://luminadesk.cn/')}
                                 className="inline-flex shrink-0 items-center gap-0.5 transition-colors hover:text-[color:var(--st-accent)]"
                             >
                                 支持

@@ -62,7 +62,7 @@ export const Segments = <T extends string>({ value, options, onChange, size = 'm
             ref={stripRef}
             {...stripHandlers}
             role="group"
-            className={`ohos-immersive-strip ohos-immersive-clip ${fill ? 'flex w-full' : 'inline-flex'} touch-pan-y bg-[var(--st-fill)] p-0.5 ${look.box}`}
+            className={`ohos-immersive-strip ohos-immersive-clip ${fill ? 'flex w-full' : 'inline-flex'} bg-[var(--st-fill)] p-0.5 ${look.box}`}
         >
             {options.map((option) => {
                 const selected = option.value === value;

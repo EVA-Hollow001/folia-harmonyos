@@ -533,3 +533,9 @@ html[data-click-through='active'] body .click-through-interactive * {
 :root[data-reduce-motion~='uiMicroMotion'] .ohos-immersive-clip::after {
     display: none;
 }
+
+/* 莱茵生命沉浸全屏态自动隐藏宿主底栏胶囊，避免双底栏叠压 */
+html.ohos-rhinelab-fs [data-ponder="player-bar"] {
+    opacity: 0 !important;
+    pointer-events: none !important;
+}

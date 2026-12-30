@@ -62,7 +62,7 @@ export const GridViewTabs: React.FC<GridViewTabsProps> = ({ tabs, isDaylight, on
         <div
             ref={stripRef}
             {...stripHandlers}
-            className={`ohos-immersive-strip ohos-immersive-clip pointer-events-auto flex h-7 touch-pan-y items-center rounded-full p-0.5 backdrop-blur-md ${chrome.pill}`}
+            className={`ohos-immersive-strip ohos-immersive-clip pointer-events-auto flex h-7 items-center rounded-full p-0.5 backdrop-blur-md ${chrome.pill}`}
         >
             {onOpenMap && (
                 <button

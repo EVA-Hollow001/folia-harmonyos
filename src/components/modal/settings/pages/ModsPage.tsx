@@ -42,6 +42,12 @@ const MobileModsPage: React.FC = () => {
     const [mods, setMods] = React.useState<ModRuntimeInfo[]>([]);
     const [busy, setBusy] = React.useState(false);
     const [expandedId, setExpandedId] = React.useState<string | null>(null);
+    const [confirmUninstallId, setConfirmUninstallId] = React.useState<string | null>(null);
+    const confirmTimerRef = React.useRef<number | null>(null);
+
+    React.useEffect(() => () => {
+        if (confirmTimerRef.current !== null) window.clearTimeout(confirmTimerRef.current);
+    }, []);
 
     const sections = useFoliumRegistryEntries(settingsSectionsRegistry);
     const commands = useFoliumRegistryEntries(commandsRegistry);
@@ -106,6 +112,20 @@ const MobileModsPage: React.FC = () => {
     };
 
     const handleUninstall = async (id: string) => {
+        if (confirmUninstallId !== id) {
+            setConfirmUninstallId(id);
+            if (confirmTimerRef.current !== null) window.clearTimeout(confirmTimerRef.current);
+            confirmTimerRef.current = window.setTimeout(() => {
+                confirmTimerRef.current = null;
+                setConfirmUninstallId(prev => (prev === id ? null : prev));
+            }, 3000);
+            return;
+        }
+        if (confirmTimerRef.current !== null) {
+            window.clearTimeout(confirmTimerRef.current);
+            confirmTimerRef.current = null;
+        }
+        setConfirmUninstallId(null);
         const res = await mobileUninstallMod(id);
         syncStore(res.mods);
         if (expandedId === id) setExpandedId(null);
@@ -151,7 +171,6 @@ const MobileModsPage: React.FC = () => {
                                 label={`${mod.name} v${mod.version}`}
                                 hint={mod.error || mod.description || mod.id}
                                 tag={tagText}
-                                onClick={hasSurface ? () => toggleExpand(mod.id) : undefined}
                             >
                                 {hasSurface && (
                                     <Button
@@ -166,7 +185,13 @@ const MobileModsPage: React.FC = () => {
                                     </Button>
                                 )}
                                 <Toggle checked={mod.enabled} onChange={(next) => { void handleToggle(mod.id, next); }} />
-                                <Button icon={Trash2} variant="quiet" onClick={() => void handleUninstall(mod.id)} />
+                                <Button
+                                    icon={Trash2}
+                                    variant={confirmUninstallId === mod.id ? 'primary' : 'quiet'}
+                                    onClick={() => void handleUninstall(mod.id)}
+                                >
+                                    {confirmUninstallId === mod.id ? '确认卸载' : undefined}
+                                </Button>
                             </Row>
                             {isExpanded && (
                                 <div className="px-3.5 pb-3.5 pt-1">

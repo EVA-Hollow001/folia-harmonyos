@@ -133,7 +133,7 @@ type CompactCollapsedViewProps = {
 export const CompactCollapsedView: React.FC<CompactCollapsedViewProps> = ({ info, cover, progressLeading, renderProgress, playButton, trailingExtra, hasCompanion, primaryColor }) => (
     <div className="flex h-14 w-full items-center gap-2 px-2" data-compact-capsule="rest">
         {/* compact-swap：从展开收回来时这一块淡入（bottomDock.css），不瞬间替换。 */}
-        <div className="compact-swap relative h-full min-w-0 flex-1">
+        <div className="compact-swap relative h-full min-w-0 flex-1 overflow-hidden">
             <AnimatePresence initial={false}>
                 {info ? (
                     <motion.div
@@ -233,10 +233,10 @@ export const CompactExpandedView: React.FC<CompactExpandedViewProps> = ({
         )}
         <div className="compact-reveal min-w-0 px-2">{titleRow}</div>
         <div className="compact-reveal min-w-0 px-3">{progressRow}</div>
-        <div className="flex h-12 items-center gap-2 px-1">
+        <div className="flex h-12 min-w-0 items-center gap-1.5 overflow-hidden px-1">
             {cover}
             {/* 这一块自己是容器：窄到两行字只剩三四个字符（约 360 以下的手机）时不写字，两个槽位在封面和播放键之间匀开。 */}
-            <div className="compact-swap @container min-w-0 flex-1">
+            <div className="compact-swap @container min-w-0 flex-1 overflow-hidden">
                 <div className="flex items-center gap-1 @max-[159px]:justify-around">
                     <div className="flex min-w-0 flex-1 flex-col justify-center gap-0.5 px-1 select-none @max-[159px]:hidden" style={{ color: primaryColor }} data-compact-meta>
                         {meta?.label && (

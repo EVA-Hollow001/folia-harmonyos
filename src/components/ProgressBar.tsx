@@ -163,6 +163,7 @@ const ProgressBar: React.FC<ProgressBarProps> = ({
     };
 
     const handleSeekStart = (e: React.PointerEvent<HTMLInputElement>) => {
+        e.stopPropagation();
         if (disabled) return;
         isDraggingRef.current = true;
         setIsDragging(true);
@@ -197,7 +198,7 @@ const ProgressBar: React.FC<ProgressBarProps> = ({
 
     return (
         <div
-            className={`flex items-center w-full select-none ${isLine ? 'gap-2' : 'gap-3'}`}
+            className={`flex items-center w-full min-w-0 overflow-hidden select-none ${isLine ? 'gap-2' : 'gap-3'}`}
             data-folium-part="progress.root"
             style={{
                 '--folium-progress-fill': primaryColor,
@@ -216,7 +217,7 @@ const ProgressBar: React.FC<ProgressBarProps> = ({
             </span>
 
             <div
-                className={`relative flex-1 flex items-center group bg-[var(--folium-progress-track)] transition-transform duration-150 ${isLine ? 'h-[3px]' : 'h-1.5'} ${edgeStyle === 'rounded' ? 'rounded-sm md:rounded-full' : ''} ${disabled ? 'cursor-not-allowed opacity-60' : 'cursor-pointer'} ${isDragging ? 'scale-y-[1.75]' : ''}`}
+                className={`relative flex-1 min-w-[32px] flex items-center group bg-[var(--folium-progress-track)] transition-transform duration-150 ${isLine ? 'h-[3px]' : 'h-1.5'} ${edgeStyle === 'rounded' ? 'rounded-sm md:rounded-full' : ''} ${disabled ? 'cursor-not-allowed opacity-60' : 'cursor-pointer'} ${isDragging ? 'scale-y-[1.75]' : ''}`}
                 data-folium-part="progress.track"
                 style={isDragging ? { boxShadow: '0 0 0 3px color-mix(in srgb, var(--folium-progress-fill) 20%, transparent), 0 0 14px color-mix(in srgb, var(--folium-progress-fill) 45%, transparent)' } : undefined}
             >
@@ -279,7 +280,7 @@ const ProgressBar: React.FC<ProgressBarProps> = ({
                     onClick={(e) => e.stopPropagation()}
                     // 触屏横向滑 seek：禁止浏览器把手势当滚动/缩放而触发 pointercancel；长按也不弹菜单打断拖动。
                     onContextMenu={(e) => e.preventDefault()}
-                    className={`absolute w-full opacity-0 touch-none select-none ${isLine ? 'inset-x-0 -top-1.5 h-[calc(100%+12px)]' : 'inset-0 h-full'} ${disabled ? 'cursor-not-allowed' : 'cursor-pointer'}`}
+                    className={`absolute w-full opacity-0 touch-none select-none ${isLine ? 'inset-x-0 -top-1.5 h-[calc(100%+12px)]' : 'inset-x-0 -top-3 h-[calc(100%+24px)]'} ${disabled ? 'cursor-not-allowed' : 'cursor-pointer'}`}
                 />
                 <SongNoteMarks duration={duration} onSeek={onSeek} disabled={disabled} />
                 <FoliumProgressLayers ctx={foliumCtx} />

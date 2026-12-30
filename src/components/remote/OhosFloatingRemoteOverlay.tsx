@@ -207,7 +207,7 @@ export const OhosFloatingRemoteOverlay: React.FC = () => {
                         onPointerCancel={handlePointerUp}
                         onWheel={handleWheel}
                         style={dockStyle}
-                        className={`ohos-immersive-strip fixed z-[9500] select-none rounded-2xl border border-white/15 bg-zinc-950/82 p-3 text-white shadow-[0_18px_48px_rgba(0,0,0,0.48)] backdrop-blur-2xl ${dragging ? 'cursor-grabbing' : 'cursor-grab'}`}
+                        className={`ohos-immersive-strip fixed z-[9500] touch-none select-none rounded-2xl border border-white/15 bg-zinc-950/82 p-3 text-white shadow-[0_18px_48px_rgba(0,0,0,0.48)] backdrop-blur-2xl [&_button]:touch-manipulation ${dragging ? 'cursor-grabbing' : 'cursor-grab'}`}
                     >
                         <div className="relative z-10 flex items-center gap-3">
                             <div className="h-12 w-12 shrink-0 overflow-hidden rounded-xl bg-white/10 shadow-inner">

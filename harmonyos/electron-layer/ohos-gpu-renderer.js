@@ -341,14 +341,38 @@
     }
   }, true);
 
-  function isInteractiveOrScrollable(el) {
+  function hasBlockingOverlay() {
+    try {
+      const nodes = document.querySelectorAll('[role="dialog"], [aria-modal="true"], [data-folia-keyboard-window="true"], [data-ohos-remote-overlay], [data-folium-home-page]');
+      for (let i = 0; i < nodes.length; i++) {
+        const el = nodes[i];
+        const r = el.getBoundingClientRect ? el.getBoundingClientRect() : { width: 0, height: 0 };
+        if (r.width <= 0 || r.height <= 0) continue;
+        const st = window.getComputedStyle(el);
+        if (st.display !== 'none' && st.visibility !== 'hidden' && st.pointerEvents !== 'none' && parseFloat(st.opacity || '1') > 0.05) {
+          return true;
+        }
+      }
+    } catch (e) {}
+    return false;
+  }
+
+  function isGestureExcludedTarget(el) {
     let cur = el;
     let depth = 0;
     while (cur && cur.nodeType === 1 && depth < 14) {
       const tag = (cur.tagName || '').toLowerCase();
-      if (tag === 'button' || tag === 'a' || tag === 'input' || tag === 'select' || tag === 'textarea' || tag === 'label') return true;
-      if (cur.getAttribute && cur.getAttribute('role') === 'slider') return true;
-      if (cur.getAttribute && cur.getAttribute('role') === 'button') return true;
+      if (tag === 'canvas' || tag === 'button' || tag === 'a' || tag === 'input' || tag === 'select' || tag === 'textarea' || tag === 'label') return true;
+      if (cur.getAttribute) {
+        const role = cur.getAttribute('role');
+        if (role === 'slider' || role === 'button' || role === 'dialog') return true;
+        if (cur.getAttribute('data-folium-part') === 'progress.track') return true;
+        if (cur.hasAttribute('data-compact-capsule') || cur.hasAttribute('data-ohos-remote-overlay') || cur.hasAttribute('data-folium-home-page')) return true;
+      }
+      if (cur.classList) {
+        if (cur.classList.contains('ohos-immersive-strip') || cur.classList.contains('lattice-field') || cur.classList.contains('bravais-field')) return true;
+        if (Array.from(cur.classList).some(c => /slider|progress|seek|volume-bar/i.test(c))) return true;
+      }
       if (cur.isContentEditable) return true;
       try {
         const st = window.getComputedStyle(cur);
@@ -358,6 +382,11 @@
       depth++;
     }
     return false;
+  }
+
+  function isEdgeBackExcluded(el) {
+    if (!el || !el.closest) return false;
+    return !!el.closest('input, textarea, select, [role="slider"], [data-folium-part="progress.track"], [data-ohos-remote-overlay]');
   }
 
   function isCardLike(el) {
@@ -392,36 +421,20 @@
     if (e.touches.length !== 1) return;
     const t = e.touches[0];
     const vw = window.innerWidth;
-    // Never start horizontal track-change gestures inside the system edge-back hot zones.
     const inEdgeZone = t.clientX < 44 || t.clientX > vw - 44;
-    const isLeftEdgeBack = t.clientX <= 36;
     const startEl = document.elementFromPoint(t.clientX, t.clientY) || t.target;
+    const isLeftEdgeBack = t.clientX <= 22 && !isEdgeBackExcluded(startEl);
     const viewNow = (window.history.state && window.history.state.view) || 'home';
-    let canSwipe = false;
-    const inSwipeStrip = Boolean(startEl && startEl.closest && startEl.closest('.ohos-immersive-strip'));
-    if (!inEdgeZone && !inSwipeStrip && startEl) {
-      if (viewNow === 'player') {
-        // In full-screen player: anywhere except sliders/ranges/text inputs/seek bars.
-        let cur = startEl, bad = false, d = 0;
-        while (cur && cur.nodeType === 1 && d < 12) {
-          const tag = (cur.tagName || '').toLowerCase();
-          if (tag === 'input' || tag === 'textarea' || tag === 'select') { bad = true; break; }
-          if (cur.getAttribute && cur.getAttribute('role') === 'slider') { bad = true; break; }
-          if (cur.classList && Array.from(cur.classList).some(c => /slider|progress|seek|volume-bar/i.test(c))) { bad = true; break; }
-          if (cur.isContentEditable) { bad = true; break; }
-          cur = cur.parentElement; d++;
-        }
-        canSwipe = !bad;
-      } else {
-        canSwipe = !isInteractiveOrScrollable(startEl);
-      }
-    }
+    // 单指横滑切歌与双击播放/暂停严格限定在无弹窗遮挡的播放页非交互空白区
+    const canTrackGesture = viewNow === 'player' && !hasBlockingOverlay() && !isGestureExcludedTarget(startEl);
+    const canSwipe = !inEdgeZone && canTrackGesture;
     t1Start = {
       x: t.clientX,
       y: t.clientY,
       t: performance.now(),
       el: startEl,
       canSwipeTrack: canSwipe,
+      canDoubleTap: canTrackGesture,
       isLeftEdgeBack: isLeftEdgeBack,
     };
     swipeAborted = false;
@@ -488,7 +501,7 @@
       return;
     }
 
-    // Horizontal swipe -> prev/next track
+    // Horizontal swipe -> prev/next track (player page blank area only)
     if (st.canSwipeTrack && dt < 750 && absDx >= 110 && absDx > absDy * 2.1) {
       suppressClickUntil = now + 450;
       lastTap.t = 0;
@@ -499,9 +512,9 @@
       return;
     }
 
-    // Double-tap on non-interactive, non-card background -> play/pause
-    if (dt < 350 && absDx < 26 && absDy < 26) {
-      if (!isInteractiveOrScrollable(st.el) && !isCardLike(st.el)) {
+    // Double-tap on player page blank non-interactive area -> play/pause
+    if (st.canDoubleTap && dt < 350 && absDx < 26 && absDy < 26) {
+      if (!isCardLike(st.el)) {
         if (now - lastTap.t < 300 && Math.hypot(st.x - lastTap.x, st.y - lastTap.y) < 40) {
           lastTap.t = 0;
           suppressClickUntil = now + 350;

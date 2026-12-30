@@ -63,6 +63,11 @@ interface ReadSlicePayload {
   length?: number;
 }
 
+interface RegisterHifiProxyPayload {
+  url?: string;
+  headers?: Record<string, string>;
+}
+
 export class FoliaMobileBridge {
   private context: common.UIAbilityContext;
   private webController: webview.WebviewController;
@@ -272,6 +277,23 @@ export class FoliaMobileBridge {
         const cfg = JSON.parse(payloadJson) as MobileHifiConfig;
         this.hifi.configure(cfg);
         this.resolveCall(callId, { ok: true, data: null });
+        return;
+      }
+      if (action === 'registerHifiProxy') {
+        const p = JSON.parse(payloadJson) as RegisterHifiProxyPayload;
+        const rawUrl = typeof p.url === 'string' ? p.url : '';
+        if (!rawUrl) {
+          this.resolveCall(callId, { ok: false, error: 'missing url' });
+          return;
+        }
+        const proxyPort = await this.hifiProxy.ensureStarted();
+        if (proxyPort <= 0) {
+          this.resolveCall(callId, { ok: false, error: 'proxy unavailable' });
+          return;
+        }
+        const proxyUrl = this.hifiProxy.registerStream(rawUrl, p.headers);
+        const info: Record<string, string> = { 'proxyUrl': proxyUrl };
+        this.resolveCall(callId, { ok: true, data: info as Object });
         return;
       }
       if (action === 'hifiLoad') {

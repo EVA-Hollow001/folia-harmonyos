@@ -74,30 +74,67 @@ export const OhosHarmonyCastButton: React.FC<OhosHarmonyCastButtonProps> = ({ is
             void mobile.setCastAnchor?.(rect);
         };
 
-        const measure = () => {
-            const btn = btnRef.current;
-            if (!btn || document.hidden) {
-                pushAnchor({ visible: false, x: 0, y: 0, width: 0, height: 0 });
-                return;
+        const isOverlayBlocking = (btn: HTMLButtonElement): boolean => {
+            const overlays = document.querySelectorAll('[role="dialog"], [aria-modal="true"], [data-folia-keyboard-window="true"]:not([data-folium-home-page])');
+            for (let i = 0; i < overlays.length; i += 1) {
+                const el = overlays[i] as HTMLElement;
+                if (el.contains(btn)) continue;
+                const r = el.getBoundingClientRect();
+                if (r.width <= 0 || r.height <= 0) continue;
+                const cs = window.getComputedStyle(el);
+                if (cs.display !== 'none' && cs.visibility === 'visible' && cs.pointerEvents !== 'none' && parseFloat(cs.opacity || '1') > 0.05) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        const isEffectivelyVisible = (btn: HTMLButtonElement): boolean => {
+            if (document.hidden || isOverlayBlocking(btn)) return false;
+            let cur: HTMLElement | null = btn;
+            let depth = 0;
+            while (cur && depth < 16) {
+                const cs = window.getComputedStyle(cur);
+                if (cs.display === 'none' || cs.visibility !== 'visible' || cs.pointerEvents === 'none') {
+                    return false;
+                }
+                const opacity = parseFloat(cs.opacity || '1');
+                if (Number.isFinite(opacity) && opacity < 0.85) {
+                    return false;
+                }
+                cur = cur.parentElement;
+                depth += 1;
             }
             const rect = btn.getBoundingClientRect();
             const vw = window.innerWidth || 0;
             const vh = window.innerHeight || 0;
-            const inViewport = rect.width > 0 && rect.height > 0
-                && rect.right > 0 && rect.bottom > 0
-                && rect.left < vw && rect.top < vh;
-            if (!inViewport) {
+            if (rect.width < 16 || rect.height < 16 || rect.right <= 0 || rect.bottom <= 0 || rect.left >= vw || rect.top >= vh) {
+                return false;
+            }
+            const inset = Math.min(4, Math.floor(Math.min(rect.width, rect.height) / 4));
+            const points: Array<[number, number]> = [
+                [rect.left + rect.width / 2, rect.top + rect.height / 2],
+                [rect.left + inset, rect.top + inset],
+                [rect.right - inset, rect.top + inset],
+                [rect.left + inset, rect.bottom - inset],
+                [rect.right - inset, rect.bottom - inset],
+            ];
+            for (const [px, py] of points) {
+                const topEl = document.elementFromPoint(px, py);
+                if (!topEl || !(btn === topEl || btn.contains(topEl))) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        const measure = () => {
+            const btn = btnRef.current;
+            if (!btn || !isEffectivelyVisible(btn)) {
                 pushAnchor({ visible: false, x: 0, y: 0, width: 0, height: 0 });
                 return;
             }
-            const cx = rect.left + rect.width / 2;
-            const cy = rect.top + rect.height / 2;
-            const topEl = document.elementFromPoint(cx, cy);
-            const unoccluded = !!topEl && (btn === topEl || btn.contains(topEl));
-            if (!unoccluded) {
-                pushAnchor({ visible: false, x: 0, y: 0, width: 0, height: 0 });
-                return;
-            }
+            const rect = btn.getBoundingClientRect();
             pushAnchor({
                 visible: true,
                 x: Math.round(rect.left),
@@ -107,15 +144,49 @@ export const OhosHarmonyCastButton: React.FC<OhosHarmonyCastButtonProps> = ({ is
             });
         };
 
+        let rafId = 0;
+        const scheduleMeasure = () => {
+            if (rafId) return;
+            rafId = window.requestAnimationFrame(() => {
+                rafId = 0;
+                measure();
+            });
+        };
+
+        const onPointerDown = (e: PointerEvent) => {
+            const btn = btnRef.current;
+            if (!btn || !btn.contains(e.target as Node | null)) {
+                scheduleMeasure();
+            } else {
+                measure();
+            }
+        };
+
         measure();
-        const timer = window.setInterval(measure, 300);
-        window.addEventListener('resize', measure);
-        window.addEventListener('scroll', measure, true);
+        const mo = new MutationObserver(scheduleMeasure);
+        if (document.body) {
+            mo.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style', 'aria-hidden', 'aria-modal', 'role', 'data-folia-keyboard-window', 'data-compact-phase'] });
+        }
+        const timer = window.setInterval(measure, 180);
+        window.addEventListener('resize', scheduleMeasure);
+        window.addEventListener('scroll', scheduleMeasure, true);
+        window.addEventListener('pointerdown', onPointerDown, { capture: true, passive: true });
+        document.addEventListener('transitionstart', scheduleMeasure, true);
+        document.addEventListener('transitionend', scheduleMeasure, true);
+        document.addEventListener('animationstart', scheduleMeasure, true);
+        document.addEventListener('animationend', scheduleMeasure, true);
         document.addEventListener('visibilitychange', measure);
         return () => {
+            if (rafId) window.cancelAnimationFrame(rafId);
+            mo.disconnect();
             window.clearInterval(timer);
-            window.removeEventListener('resize', measure);
-            window.removeEventListener('scroll', measure, true);
+            window.removeEventListener('resize', scheduleMeasure);
+            window.removeEventListener('scroll', scheduleMeasure, true);
+            window.removeEventListener('pointerdown', onPointerDown, { capture: true });
+            document.removeEventListener('transitionstart', scheduleMeasure, true);
+            document.removeEventListener('transitionend', scheduleMeasure, true);
+            document.removeEventListener('animationstart', scheduleMeasure, true);
+            document.removeEventListener('animationend', scheduleMeasure, true);
             document.removeEventListener('visibilitychange', measure);
             void mobile.setCastAnchor?.({ visible: false, x: 0, y: 0, width: 0, height: 0 });
         };

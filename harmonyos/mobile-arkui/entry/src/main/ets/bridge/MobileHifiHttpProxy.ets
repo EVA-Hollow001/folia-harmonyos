@@ -178,6 +178,16 @@ export class MobileHifiHttpProxy {
       }
       handled = true;
       const parsed = this.parseRequest(headerBuf.substring(0, endIdx));
+      if (parsed.method === 'OPTIONS') {
+        const preflight = 'HTTP/1.1 204 No Content\r\n'
+          + 'Access-Control-Allow-Origin: *\r\n'
+          + 'Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n'
+          + 'Access-Control-Allow-Headers: Range, Content-Type\r\n'
+          + 'Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\n'
+          + 'Connection: close\r\n\r\n';
+        void this.sendText(conn, preflight).finally(cleanup);
+        return;
+      }
       if (!parsed.path.startsWith('/s/')) {
         void this.sendText(conn, 'HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n').finally(cleanup);
         return;
@@ -231,8 +241,10 @@ export class MobileHifiHttpProxy {
       const contentLength = norm['content-length'] ?? '';
       const statusLine = contentRange ? 'HTTP/1.1 206 Partial Content' : 'HTTP/1.1 200 OK';
       let respHead = `${statusLine}\r\n`;
-      respHead += `Content-Type: ${contentType}\r\n`;
+      respHead += 'Content-Type: ' + contentType + '\r\n';
       respHead += 'Accept-Ranges: bytes\r\n';
+      respHead += 'Access-Control-Allow-Origin: *\r\n';
+      respHead += 'Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\n';
       if (contentRange) {
         respHead += `Content-Range: ${contentRange}\r\n`;
       }
@@ -251,7 +263,7 @@ export class MobileHifiHttpProxy {
       const copy = data.slice(0);
       if (!headersSent) {
         headersSent = true;
-        const fallbackHead = 'HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n';
+        const fallbackHead = 'HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\nConnection: close\r\n\r\n';
         sendChain = sendChain.then(() => this.sendText(conn, fallbackHead)).catch(() => {
           aborted = true;
           cleanup();
@@ -283,9 +295,12 @@ export class MobileHifiHttpProxy {
         void this.sendText(conn, `HTTP/1.1 ${code} Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`).finally(cleanup);
       }
     }).catch((err: BusinessError) => {
-      this.log(`[FoliaHifiProxy] stream err: ${err?.message ?? String(err)}`);
+      const msg = err?.message ?? String(err);
+      if (!aborted && msg.indexOf('Failed to write the received data') < 0) {
+        this.log(`[FoliaHifiProxy] stream err: ${msg}`);
+      }
       if (!headersSent) {
-        void this.sendText(conn, 'HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n').finally(cleanup);
+        void this.sendText(conn, 'HTTP/1.1 502 Bad Gateway\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\nContent-Length: 0\r\n\r\n').finally(cleanup);
       } else {
         cleanup();
       }

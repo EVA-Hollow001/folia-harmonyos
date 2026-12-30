@@ -27,6 +27,7 @@ import { useFoliumPanelContext } from '../../../mods/folium/registries/useFolium
 import { resolveFoliumLabel } from '../../../mods/params/params';
 import { isCommandPaletteShortcut, isTextEntryTarget } from '../../../utils/keyboardTargets';
 import { useLibraryHomeSurfaceStore } from '../../../library/core/home/useLibraryHomeSurfaceStore';
+import { isHarmonyMobile } from '../../../services/mobile/harmonyMobileHost';
 import { selectNativeHomeTabFromPage } from './useFoliumHomeNavigation';
 import {
     claimHomePageFocus,
@@ -120,9 +121,17 @@ export function FoliumHomePage({ entry, extraTabs, account, surfaceProps }: Foli
     }, [entry.id, isScene, calm, theme.accentColor]);
 
     // 打开时把焦点交给当前页签，但不从设置、命令面板这些窗口里抢（页面那时开在它们下面）：等它们关掉、焦点空出来再交。
+    // 打开或切换模组首页签时，将当前激活项滚动到横向导航栏可视区域中央
+    useEffect(() => {
+        activeTabRef.current?.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
+    }, [entry.id]);
     useEffect(() => {
         const page = sectionRef.current;
         return page ? claimHomePageFocus(page, () => activeTabRef.current) : undefined;
+    }, [entry.id]);
+    // 打开或切换模组首页签时，将当前激活项滚动到横向导航栏可视区域中央
+    useEffect(() => {
+        activeTabRef.current?.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
     }, [entry.id]);
     useEffect(() => {
         const page = sectionRef.current;
@@ -150,7 +159,7 @@ export function FoliumHomePage({ entry, extraTabs, account, surfaceProps }: Foli
         animate={isScene ? FOLIA_SCENE_FADE.animate : { opacity: 1 }}
         exit={calm ? { opacity: 0 } : (isScene ? FOLIA_SCENE_FADE.exit : FOLIA_PANEL_ENTER.exit)}
         transition={{ duration: calm ? 0 : (isScene ? 0.18 : 0.28), ease: [0.4, 0, 0.2, 1] }}
-        aria-label={label} className="absolute inset-0 z-[60] flex min-h-0 flex-col overflow-hidden pt-8 pointer-events-auto"
+        aria-label={label} className={`absolute inset-0 z-[60] flex min-h-0 flex-col overflow-hidden ${isHarmonyMobile() ? 'pt-1' : 'pt-8'} pointer-events-auto`}
         style={{ backgroundColor: theme.backgroundColor, color: theme.primaryColor }}
         onKeyDown={event => {
             // Keep the host's explicit global palette entry reachable, including from a ShadowRoot input.
@@ -179,24 +188,24 @@ export function FoliumHomePage({ entry, extraTabs, account, surfaceProps }: Foli
                 <ChevronLeft size={20} />
             </button>
             <nav ref={navSwipeRef} {...navSwipeHandlers}
-                className="ohos-immersive-strip ohos-immersive-clip flex flex-1 flex-wrap touch-pan-y items-center gap-1 rounded-full p-0.5"
+                className="ohos-immersive-strip ohos-immersive-clip flex flex-1 flex-nowrap overflow-x-auto [scrollbar-width:none] items-center gap-1 rounded-full p-0.5"
                 aria-label={t('mods.homePageNavigation')}>
                 {twoLevel ? nativeSources.groups.map(group => <button key={group.key} type="button" data-folium-nav-item="1"
                     disabled={group.target === null}
                     title={group.disabledReason || group.label} data-home-group={group.key}
                     onClick={() => { if (group.target) selectNativeHomeTabFromPage(group.target, nativeSources.setTab); }}
-                    className="relative z-10 max-w-[10rem] truncate rounded-full px-3 py-1.5 text-sm opacity-70 hover:opacity-100 disabled:opacity-30">
+                    className="relative z-10 shrink-0 max-w-[10rem] truncate whitespace-nowrap rounded-full px-3 py-1.5 text-sm opacity-70 hover:opacity-100 disabled:opacity-30">
                     {group.label}
                 </button>) : nativeSources.tabs.map(tab => <button key={tab.key} type="button" data-folium-nav-item="1"
                     data-folium-tab-key={tab.key}
                     disabled={Boolean(tab.disabledReason)}
                     title={tab.disabledReason || tab.label} onClick={() => { selectNativeHomeTabFromPage(tab.key, nativeSources.setTab); }}
-                    className="relative z-10 rounded-full px-3 py-1.5 text-sm opacity-70 hover:opacity-100 disabled:opacity-30">
+                    className="relative z-10 shrink-0 whitespace-nowrap rounded-full px-3 py-1.5 text-sm opacity-70 hover:opacity-100 disabled:opacity-30">
                     {tab.label}
                 </button>)}
                 {extraTabs.map(tab => <button key={tab.id} type="button" data-folium-nav-item="1" data-folium-extra-id={tab.id} aria-pressed={tab.active}
                     ref={tab.active ? activeTabRef : undefined}
-                    onClick={tab.select} className={`relative z-10 rounded-full px-3 py-1.5 text-sm transition-colors ${tab.active ? 'font-semibold opacity-100' : 'opacity-70 hover:opacity-100'}`}>
+                    onClick={tab.select} className={`relative z-10 shrink-0 whitespace-nowrap rounded-full px-3 py-1.5 text-sm transition-colors ${tab.active ? 'font-semibold opacity-100' : 'opacity-70 hover:opacity-100'}`}>
                     {tab.active && (
                         <motion.span
                             layoutId={navHighlightId}

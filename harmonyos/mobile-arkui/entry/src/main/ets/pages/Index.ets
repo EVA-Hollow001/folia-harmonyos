@@ -434,6 +434,7 @@ struct Index {
                   getNativeCapabilities: function() { return call('getNativeCapabilities', {}); },
                   mnnStatus: function() { return call('mnnStatus', {}); },
                   hifiConfigure: function(cfg) { return call('hifiConfigure', cfg); },
+                  registerHifiProxy: function(url, headers) { return call('registerHifiProxy', { url: url, headers: headers || {} }); },
                   hifiLoad: function(req) { return call('hifiLoad', req); },
                   hifiPlay: function() { return call('hifiPlay', {}); },
                   hifiPause: function() { return call('hifiPause', {}); },
