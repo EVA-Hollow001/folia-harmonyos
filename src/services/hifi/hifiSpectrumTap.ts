@@ -26,6 +26,8 @@ let mobileTapErrorUntil = 0;
 let lastSyncAt = 0;
 let lastPaused = true;
 let gestureHookInstalled = false;
+let realSpectrumBuf: Uint8Array<ArrayBuffer> | null = null;
+const fallbackSpectrumBuf = new Uint8Array(new ArrayBuffer(SPECTRUM_BIN_COUNT));
 
 const isMobileHost = () => (
     typeof window !== 'undefined'
@@ -64,6 +66,7 @@ const ensureGraph = (): boolean => {
     if (isExclusiveOutput()) return false;
     try {
         const el = document.createElement('audio');
+        el.dataset.ohosSpectrumTap = '1';
         el.preload = 'metadata';
         el.volume = 1;
         el.muted = false;
@@ -136,7 +139,8 @@ const applySpectrumSourceNow = (source: HifiTrackSource) => {
         ? (window as unknown as { foliaMobile?: { registerHifiProxy?: (url: string, headers?: Record<string, string>) => Promise<{ proxyUrl?: string }> } }).foliaMobile
         : undefined;
     if (mobileBridge?.registerHifiProxy && /^https:\/\//i.test(source.streamUrl)) {
-        void mobileBridge.registerHifiProxy(source.streamUrl).then((res) => {
+        const headers = (source as { headers?: Record<string, string> }).headers;
+        void mobileBridge.registerHifiProxy(source.streamUrl, headers).then((res) => {
             if (currentIdentity !== identity) return;
             if (res?.proxyUrl) {
                 applyUrl(res.proxyUrl, true);
@@ -206,7 +210,7 @@ const bandEnergy = (spectrum: Uint8Array, minHz: number, maxHz: number): number 
 
 const buildSmoothFallbackSpectrum = (positionSec: number): Uint8Array<ArrayBuffer> => {
     const t = Number.isFinite(positionSec) && positionSec >= 0 ? positionSec : performance.now() / 1000;
-    const spectrum = new Uint8Array(new ArrayBuffer(SPECTRUM_BIN_COUNT));
+    const spectrum = fallbackSpectrumBuf;
     // 自然音乐感频谱包络：低频主鼓点 + 中频人声峰 + 高频空气感闪烁
     const beat = 0.55 + 0.45 * Math.pow(Math.max(0, Math.sin(t * Math.PI * 1.9)), 2);
     const pulse2 = 0.65 + 0.35 * Math.sin(t * 2.7 + 0.8);
@@ -234,7 +238,12 @@ const buildSmoothFallbackSpectrum = (positionSec: number): Uint8Array<ArrayBuffe
  */
 export const frameHifiSpectrum = (positionSec: number, paused: boolean): HifiSpectrumFrame | null => {
     lastPaused = paused;
-    if (paused) return null;
+    if (paused) {
+        if (audioEl && !audioEl.paused) {
+            try { audioEl.pause(); } catch { /* noop */ }
+        }
+        return null;
+    }
 
     if (isMobileHost() && pendingMobileSource && performance.now() >= mobileTapErrorUntil) {
         const src = pendingMobileSource;
@@ -273,7 +282,10 @@ export const frameHifiSpectrum = (positionSec: number, paused: boolean): HifiSpe
             }
         } catch { /* noop */ }
 
-        const real = new Uint8Array(new ArrayBuffer(an.frequencyBinCount));
+        if (!realSpectrumBuf || realSpectrumBuf.length !== an.frequencyBinCount) {
+            realSpectrumBuf = new Uint8Array(new ArrayBuffer(an.frequencyBinCount));
+        }
+        const real = realSpectrumBuf;
         an.getByteFrequencyData(real);
         let maxBin = 0;
         for (let i = 0; i < real.length; i += 1) {

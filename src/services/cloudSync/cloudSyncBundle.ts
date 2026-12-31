@@ -74,6 +74,10 @@ export interface ImportCloudSyncResult {
 }
 
 const SECRET_KEY_RE = /(api_?key|token|cookie|password|secret|credential)/i;
+const PRESERVE_ALWAYS_KEYS = new Set([
+    'folia_mobile_suite_migrated_v1',
+    'folia_mobile_suite_restore_bravais_v2',
+]);
 
 const getElectronHarmony = () => (
     typeof window !== 'undefined'
@@ -277,18 +281,35 @@ export async function importCloudSyncSnapshot(
     }
 
     if (mode === 'overwrite') {
-        const savedSyncCfg = localStorage.getItem('folia_cloud_sync_cfg_v1');
-        localStorage.clear();
-        if (savedSyncCfg) localStorage.setItem('folia_cloud_sync_cfg_v1', savedSyncCfg);
+        const existingKeys: string[] = [];
+        for (let i = 0; i < localStorage.length; i++) {
+            const k = localStorage.key(i);
+            if (k) existingKeys.push(k);
+        }
+        for (const k of existingKeys) {
+            if (k.startsWith('folia_cloud_sync_cfg')) continue;
+            if (PRESERVE_ALWAYS_KEYS.has(k)) continue;
+            if (!snap.includeSecrets && SECRET_KEY_RE.test(k)) continue;
+            try {
+                localStorage.removeItem(k);
+            } catch {
+                // ignore
+            }
+        }
     }
 
     onProgress?.('正在还原界面与系统设置…');
     let appliedKeys = 0;
     for (const [k, v] of Object.entries(snap.localStorage)) {
         if (k.startsWith('folia_cloud_sync_cfg')) continue;
+        if (PRESERVE_ALWAYS_KEYS.has(k)) continue;
         if (typeof v === 'string') {
-            localStorage.setItem(k, v);
-            appliedKeys += 1;
+            try {
+                localStorage.setItem(k, v);
+                appliedKeys += 1;
+            } catch (err) {
+                console.warn('[cloudSync] skipped localStorage key due to storage error:', k, err);
+            }
         }
     }
 

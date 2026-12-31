@@ -93,44 +93,46 @@
   }
 
   function tryUpscaleImg(img) {
-    const src = img.getAttribute('data-xeg-orig') || img.currentSrc || img.src || '';
-    if (!src || img.dataset.xegDone === src || img.dataset.xegBusy === '1') return;
-    if (!state.port) return;
+    const src = img.getAttribute('src') || '';
+    if (!src || !/^https?:\/\//i.test(src) || !state.port) return;
+    if (src.indexOf('http://127.0.0.1:' + state.port) === 0) return;
+    if (img.dataset.xegDone === src || img.dataset.xegBusy === '1') return;
+    const reqSrc = src;
     img.dataset.xegBusy = '1';
-    img.dataset.xegDone = src;
+    img.dataset.xegReq = reqSrc;
     const nw = img.naturalWidth, nh = img.naturalHeight;
 
     // Load super-resolved image from our local XEngine service via <img> GET
     const mode = (state.mode === 'spatial' || state.mode === 'neural2') ? state.mode : 'neural2';
-    const srUrl = 'http://127.0.0.1:' + state.port + '/img?mode=' + mode + '&url=' + encodeURIComponent(src);
+    const srUrl = 'http://127.0.0.1:' + state.port + '/img?mode=' + mode + '&url=' + encodeURIComponent(reqSrc);
     const pre = new Image();
     let settled = false;
     const timer = setTimeout(() => {
       if (!settled) {
         settled = true;
         state.failed++;
-        img.dataset.xegBusy = '';
+        if (img.dataset.xegReq === reqSrc) img.dataset.xegBusy = '';
       }
     }, 15000);
     pre.onload = () => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      if (img.isConnected) {
-        if (!img.getAttribute('data-xeg-orig')) img.setAttribute('data-xeg-orig', src);
-        // Detect whether returned image was upscaled or fallback redirect (redirect would have similar natural size)
-        img.src = pre.src;
+      if (img.isConnected && (img.getAttribute('src') || '') === reqSrc) {
+        img.setAttribute('data-xeg-orig', reqSrc);
+        img.dataset.xegDone = srUrl;
+        img.src = srUrl;
         state.done++;
         report('封面超清替换 #' + state.done + ': 原 ' + nw + 'x' + nh + ' -> 显示 ' + (pre.naturalWidth || 0) + 'x' + (pre.naturalHeight || 0));
       }
-      img.dataset.xegBusy = '';
+      if (img.dataset.xegReq === reqSrc) img.dataset.xegBusy = '';
     };
     pre.onerror = () => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       state.failed++;
-      img.dataset.xegBusy = '';
+      if (img.dataset.xegReq === reqSrc) img.dataset.xegBusy = '';
     };
     pre.src = srUrl;
   }
@@ -139,20 +141,26 @@
     if (!state.enabled || !state.port) return;
     const imgs = Array.from(document.querySelectorAll('img'));
     let picked = 0;
+    const srPrefix = 'http://127.0.0.1:' + state.port;
     for (const img of imgs) {
       if (picked >= 2) break;
       const cur = img.getAttribute('src') || '';
+      if (cur.indexOf(srPrefix) === 0) continue;
+      if (img.dataset.xegOrig && img.dataset.xegOrig !== cur) {
+        img.removeAttribute('data-xeg-orig');
+        delete img.dataset.xegDone;
+        if (img.dataset.xegReq && img.dataset.xegReq !== cur) {
+          img.dataset.xegBusy = '';
+        }
+      }
       if (img.dataset.xegBusy === '1') continue;
       if (img.dataset.xegDone && img.dataset.xegDone === cur) continue;
-      const src = cur;
-      if (!/^https?:\/\//i.test(src)) continue;
+      if (!/^https?:\/\//i.test(cur)) continue;
       if ((img.className || '').toString().includes('login-code')) continue;
       const rect = img.getBoundingClientRect();
       if (rect.width < 180 || rect.height < 180) continue;
       const nw = img.naturalWidth || 0, nh = img.naturalHeight || 0;
       if (nw < 48 || nh < 48 || nw > 1100) continue;
-      // only upscale images that are visibly enlarged on screen (unless already from our service)
-      if (cur.indexOf('http://127.0.0.1:' + state.port) === 0) continue;
       if (rect.width < nw * 1.03 && rect.height < nh * 1.03) continue;
       picked++;
       tryUpscaleImg(img);
@@ -545,7 +553,6 @@
       const tryResume = async () => {
         try {
           if (window.electron && window.electron.hifi && d.url && /^https?:\/\//.test(d.url)) {
-            await window.electron.hifi.configure({ mpvPath: null, audioDevice: 'auto', exclusive: true, dsdMode: 'pcm', softwareVolume: false, volume: 100, muted: false });
             const r = await window.electron.hifi.load({
               trackKey: 'continue-' + Date.now(), songKey: 'continue-' + (d.title || 'song'),
               source: { kind: 'navidrome', url: d.url, fileName: (d.title || 'track') + '.flac' },
@@ -736,10 +743,10 @@
   };
 
   window.addEventListener('keydown', function (ev) {
-    if (!ev || ev.repeat) return;
+    if (!ev) return;
     const k = ev.key || ev.code || '';
     if (k === 'AudioVolumeUp') { window.__ohosHidAdjustVolume(0.05); return; }
     if (k === 'AudioVolumeDown') { window.__ohosHidAdjustVolume(-0.05); return; }
-    if (k === 'AudioVolumeMute') { window.__ohosHidAdjustVolume('mute'); return; }
+    if (k === 'AudioVolumeMute') { if (ev.repeat) return; window.__ohosHidAdjustVolume('mute'); return; }
   }, true);
 })();

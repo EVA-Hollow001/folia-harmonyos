@@ -298,6 +298,8 @@ export function useOhosSwipeSelect<T extends HTMLElement>({
             el.style.touchAction = axis === 'x' ? 'pan-y' : 'none';
         };
         syncTouchAction();
+        const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(syncTouchAction) : null;
+        ro?.observe(el);
 
         let touchStart: { x: number; y: number; t: number; lastEl: HTMLElement | null } | null = null;
 
@@ -357,6 +359,7 @@ export function useOhosSwipeSelect<T extends HTMLElement>({
         el.addEventListener('touchcancel', onTouchEnd, { passive: true });
 
         return () => {
+            ro?.disconnect();
             el.removeEventListener('touchstart', onTouchStart);
             el.removeEventListener('touchmove', onTouchMove);
             el.removeEventListener('touchend', onTouchEnd);

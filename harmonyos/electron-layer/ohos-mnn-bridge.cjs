@@ -17,6 +17,7 @@ let hdModel = null;
 let btModel = null;
 let hdLastUsed = 0;
 let hdIdleTimer = null;
+let hdBusy = false;
 let queue = Promise.resolve();
 
 const stats = {
@@ -48,6 +49,10 @@ function touchHdIdle() {
   hdLastUsed = Date.now();
   if (hdIdleTimer) clearTimeout(hdIdleTimer);
   hdIdleTimer = setTimeout(() => {
+    if (hdBusy) {
+      touchHdIdle();
+      return;
+    }
     if (Date.now() - hdLastUsed >= 175000 && hdModel) {
       try { hdModel.release(); } catch (e) {}
       hdModel = null;
@@ -91,49 +96,55 @@ function enqueue(fn) {
  */
 async function separate(left, right) {
   return enqueue(async () => {
-    const model = ensureHd();
-    touchHdIdle();
-    const total = left.length;
-    const segShape = model.inputShape(0);
-    const segment = (segShape && segShape[segShape.length - 1]) || 172032;
-    const win = buildWindow(segment);
-    const stride = segment - Math.floor(segment / 4);
-    const chunks = Math.max(1, Math.ceil(total / stride));
-    const SOURCES = ['drums', 'bass', 'other', 'vocals'];
-    const out = SOURCES.map(() => [new Float32Array(total), new Float32Array(total)]);
-    const weight = new Float32Array(total);
-    const input = new Float32Array(2 * segment);
-    const tStart = Date.now();
+    hdBusy = true;
+    try {
+      const model = ensureHd();
+      touchHdIdle();
+      const total = left.length;
+      const segShape = model.inputShape(0);
+      const segment = (segShape && segShape[segShape.length - 1]) || 172032;
+      const win = buildWindow(segment);
+      const stride = segment - Math.floor(segment / 4);
+      const chunks = Math.max(1, Math.ceil(total / stride));
+      const SOURCES = ['drums', 'bass', 'other', 'vocals'];
+      const out = SOURCES.map(() => [new Float32Array(total), new Float32Array(total)]);
+      const weight = new Float32Array(total);
+      const input = new Float32Array(2 * segment);
+      const tStart = Date.now();
 
-    for (let c = 0; c < chunks; c++) {
-      const start = c * stride;
-      const end = Math.min(start + segment, total);
-      if (end <= start) break;
-      const n = end - start;
-      input.fill(0);
-      input.set(left.subarray(start, end), 0);
-      input.set(right.subarray(start, end), segment);
-      const res = await model.run([{ data: input, dims: [1, 2, segment] }]);
-      const stems = res[0].data; // [1, 4, 2, segment]
-      for (let s = 0; s < 4; s++) {
-        for (let ch = 0; ch < 2; ch++) {
-          const from = (s * 2 + ch) * segment;
-          const to = out[s][ch];
-          for (let i = 0; i < n; i++) to[start + i] += stems[from + i] * win[i];
+      for (let c = 0; c < chunks; c++) {
+        const start = c * stride;
+        const end = Math.min(start + segment, total);
+        if (end <= start) break;
+        const n = end - start;
+        input.fill(0);
+        input.set(left.subarray(start, end), 0);
+        input.set(right.subarray(start, end), segment);
+        const res = await model.run([{ data: input, dims: [1, 2, segment] }]);
+        const stems = res[0].data; // [1, 4, 2, segment]
+        for (let s = 0; s < 4; s++) {
+          for (let ch = 0; ch < 2; ch++) {
+            const from = (s * 2 + ch) * segment;
+            const to = out[s][ch];
+            for (let i = 0; i < n; i++) to[start + i] += stems[from + i] * win[i];
+          }
         }
+        for (let i = 0; i < n; i++) weight[start + i] += win[i];
       }
-      for (let i = 0; i < n; i++) weight[start + i] += win[i];
+      for (let i = 0; i < total; i++) weight[i] = Math.max(weight[i], 1e-8);
+      const stemsOut = SOURCES.map((_, s) => {
+        const [l, r] = out[s];
+        for (let i = 0; i < total; i++) { l[i] /= weight[i]; r[i] /= weight[i]; }
+        return { left: l, right: r };
+      });
+      stats.hdRuns++;
+      stats.lastHdMs = Date.now() - tStart;
+      console.log(`[ohos-mnn] htdemucs separate ${(total / MODEL_RATE).toFixed(2)}s audio done in ${stats.lastHdMs}ms (${(total / MODEL_RATE / (stats.lastHdMs / 1000)).toFixed(2)}x realtime)`);
+      return stemsOut;
+    } finally {
+      hdBusy = false;
+      touchHdIdle();
     }
-    for (let i = 0; i < total; i++) weight[i] = Math.max(weight[i], 1e-8);
-    const stemsOut = SOURCES.map((_, s) => {
-      const [l, r] = out[s];
-      for (let i = 0; i < total; i++) { l[i] /= weight[i]; r[i] /= weight[i]; }
-      return { left: l, right: r };
-    });
-    stats.hdRuns++;
-    stats.lastHdMs = Date.now() - tStart;
-    console.log(`[ohos-mnn] htdemucs separate ${(total / MODEL_RATE).toFixed(2)}s audio done in ${stats.lastHdMs}ms (${(total / MODEL_RATE / (stats.lastHdMs / 1000)).toFixed(2)}x realtime)`);
-    return stemsOut;
   });
 }
 

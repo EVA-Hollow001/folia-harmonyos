@@ -413,6 +413,12 @@ struct PcmRingBuffer {
         cvWrite.notify_all();
     }
 
+    void NotifySeek() {
+        std::lock_guard<std::mutex> lk(mu);
+        cvWrite.notify_all();
+        cvRead.notify_all();
+    }
+
     void SetEof() {
         std::lock_guard<std::mutex> lk(mu);
         eof = true;
@@ -1907,6 +1913,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
         std::thread decThread([&] {
             std::vector<uint8_t> packBuf;
             bool readEof = false;
+            int consecReadErr = 0;
             while (!decStop.load() && !aborted()) {
                 if (g_direct.seekPending.exchange(false)) {
                     int64_t tUs = g_direct.seekTargetUs.load();
@@ -1915,6 +1922,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
                     g_ff.avcodec_flush_buffers(decCtx);
                     g_direct.ring.ClearData();
                     readEof = false;
+                    consecReadErr = 0;
                     g_direct.eofReached.store(false);
                     g_direct.framesSent.store(static_cast<uint64_t>((static_cast<double>(tUs) / 1000000.0) * lockedSr));
                 }
@@ -1923,6 +1931,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
                         g_ff.avformat_seek_file(fmt, -1, INT64_MIN, 0, 0, 0);
                         g_ff.avcodec_flush_buffers(decCtx);
                         readEof = false;
+                        consecReadErr = 0;
                         continue;
                     }
                     g_direct.ring.SetEof();
@@ -1932,6 +1941,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
                 int rr = g_ff.av_read_frame(fmt, pkt);
                 if (rr < 0) {
                     if (rr == ff_off::kErrEof) {
+                        consecReadErr = 0;
                         g_ff.avcodec_send_packet(decCtx, nullptr);
                         while (!decStop.load() && !aborted() && !g_direct.seekPending.load()) {
                             int fr = g_ff.avcodec_receive_frame(decCtx, frame);
@@ -1946,9 +1956,17 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
                         if (!g_direct.loopFile.load()) g_direct.ring.SetEof();
                         continue;
                     }
+                    consecReadErr++;
+                    if (consecReadErr > 50) {
+                        SetDirectDiag("failed", "av_read_frame error: " + FfErrStr(rr));
+                        readEof = true;
+                        g_direct.ring.SetEof();
+                        break;
+                    }
                     usleep(10000);
                     continue;
                 }
+                consecReadErr = 0;
                 int sIdx = ReadField<int32_t>(pkt, ff_off::kPktStreamIdx);
                 if (sIdx == audioIdx) {
                     if (g_ff.avcodec_send_packet(decCtx, pkt) >= 0) {
@@ -2061,15 +2079,19 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
                     memset(dst, 0, pktBytes);
                 } else {
                     size_t got = g_direct.ring.ReadNonBlocking(dst, pktBytes);
+                    bool atEof = false;
                     if (got < pktBytes) {
                         memset(dst + got, 0, pktBytes - got);
                         if (g_direct.ring.IsEofAndEmpty()) {
                             g_direct.eofReached.store(true);
+                            atEof = true;
                         } else {
                             g_direct.underruns.fetch_add(1);
                         }
                     }
-                    g_direct.framesSent.fetch_add(frames);
+                    if (!(got == 0 && atEof) && !g_direct.eofReached.load()) {
+                        g_direct.framesSent.fetch_add(frames);
+                    }
                 }
                 urb->iso_frame_desc[p].length = static_cast<unsigned int>(pktBytes);
                 outOff += pktBytes;
@@ -2447,14 +2469,25 @@ void IsoThreadLoop(int fd, std::string fifoPath, uint8_t outEp, uint32_t sampleR
             ioctl(fd, USBDEVFS_DISCARDURB, urb);
         }
     }
-    for (int tries = 0; tries < 20; tries++) {
+    for (int tries = 0; tries < 60; tries++) {
+        bool anyLeft = false;
+        for (int i = 0; i < kNumUrbs; i++) {
+            if (slots[i].inFlight) { anyLeft = true; break; }
+        }
+        if (!anyLeft) break;
         void* p = nullptr;
-        if (ioctl(fd, USBDEVFS_REAPURBNDELAY, &p) != 0 || !p) break;
+        if (ioctl(fd, USBDEVFS_REAPURBNDELAY, &p) != 0 || !p) {
+            usleep(2000);
+            continue;
+        }
         struct usbdevfs_urb* rUrb = static_cast<struct usbdevfs_urb*>(p);
         if (reinterpret_cast<uintptr_t>(rUrb->usercontext) == kHidUrbTag) {
             std::lock_guard<std::mutex> lk(g_st.urbDispatchMu);
             g_st.pendingHidReapedUrb = rUrb;
             g_st.urbDispatchCv.notify_all();
+        } else {
+            UrbSlot* slot = static_cast<UrbSlot*>(rUrb->usercontext);
+            if (slot) slot->inFlight = false;
         }
     }
     if (fifoFd >= 0) close(fifoFd);
@@ -2667,6 +2700,15 @@ napi_value OpenExclusiveDevice(napi_env env, napi_callback_info info) {
 
     if (!EnsureUsbLoaded() || !g_usb.connectDevice || !g_usb.getFileDescriptor) {
         return MakeString(env, "{\"ok\":false,\"error\":\"OH_UsbManager connect symbols unavailable\"}");
+    }
+
+    bool needStopDirect = false;
+    {
+        std::lock_guard<std::mutex> lk(g_st.mu);
+        needStopDirect = g_st.open && (g_st.deviceName != devName || g_st.hidDisconnected.load());
+    }
+    if (needStopDirect) {
+        StopDirectExternal();
     }
 
     std::lock_guard<std::mutex> lk(g_st.mu);
@@ -3153,6 +3195,7 @@ napi_value DirectSeek(napi_env env, napi_callback_info info) {
     if (sec < 0.0) sec = 0.0;
     g_direct.seekTargetUs.store(static_cast<int64_t>(sec * 1000000.0));
     g_direct.seekPending.store(true);
+    g_direct.ring.NotifySeek();
     std::ostringstream o;
     o << "{\"ok\":true,\"targetSec\":" << sec << "}";
     return MakeString(env, o.str());

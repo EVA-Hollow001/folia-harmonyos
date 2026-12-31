@@ -20,20 +20,32 @@ type PosState = {
     dock: DockEdge;
 };
 
+const clampPos = (p: PosState): PosState => {
+    const vw = typeof window !== 'undefined' ? window.innerWidth : 1024;
+    const vh = typeof window !== 'undefined' ? window.innerHeight : 768;
+    const maxX = Math.max(8, vw - CARD_WIDTH - 8);
+    const maxY = Math.max(40, vh - 170);
+    return {
+        x: Math.max(8, Math.min(maxX, p.x)),
+        y: Math.max(40, Math.min(maxY, p.y)),
+        dock: p.dock,
+    };
+};
+
 const readSavedPos = (): PosState => {
     try {
         const raw = localStorage.getItem(POS_STORAGE_KEY);
         if (raw) {
             const p = JSON.parse(raw);
             if (p && Number.isFinite(p.x) && Number.isFinite(p.y)) {
-                return { x: p.x, y: p.y, dock: p.dock === 'left' || p.dock === 'right' ? p.dock : null };
+                return clampPos({ x: p.x, y: p.y, dock: p.dock === 'left' || p.dock === 'right' ? p.dock : null });
             }
         }
     } catch {
         // 忽略损坏缓存
     }
     const vw = typeof window !== 'undefined' ? window.innerWidth : 1024;
-    return { x: Math.max(16, vw - CARD_WIDTH - 24), y: 76, dock: null };
+    return clampPos({ x: Math.max(16, vw - CARD_WIDTH - 24), y: 76, dock: null });
 };
 
 const savePos = (pos: PosState) => {
@@ -84,9 +96,14 @@ export const OhosFloatingRemoteOverlay: React.FC = () => {
         const unsubSnap = electron?.onRemoteControlSnapshot?.((snap) => {
             if (snap) setSnapshot(snap as unknown as RemoteControlSnapshot);
         });
+        const onResize = () => {
+            setPos((prev) => clampPos(prev));
+        };
+        window.addEventListener('resize', onResize);
         return () => {
             unsubOverlay?.();
             unsubSnap?.();
+            window.removeEventListener('resize', onResize);
         };
     }, [isOhos]);
 
@@ -115,7 +132,7 @@ export const OhosFloatingRemoteOverlay: React.FC = () => {
     }
 
     const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-        if ((e.target as HTMLElement).closest('button, input')) return;
+        if ((e.target as HTMLElement).closest('button, input, [data-ohos-rc-seek]')) return;
         e.currentTarget.setPointerCapture(e.pointerId);
         dragRef.current = { startX: e.clientX, startY: e.clientY, origX: pos.x, origY: pos.y, moved: false };
         setDragging(true);
@@ -259,6 +276,7 @@ export const OhosFloatingRemoteOverlay: React.FC = () => {
                         <div className="relative z-10 mt-2.5 flex items-center gap-2 text-[10px] tabular-nums text-white/55">
                             <span>{fmtTime(curTime)}</span>
                             <div
+                                data-ohos-rc-seek="1"
                                 className="relative h-1.5 flex-1 cursor-pointer overflow-hidden rounded-full bg-white/15"
                                 onClick={(e) => {
                                     if (duration <= 0) return;

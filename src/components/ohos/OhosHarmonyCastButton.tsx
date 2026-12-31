@@ -33,9 +33,12 @@ export async function invokeOhosHarmony<T = Record<string, unknown>>(action: str
         return await win.electron.ohosHarmony.invoke(action, payload);
     }
     const mobile = getFoliaMobile();
-    if (mobile && action === 'openCastPicker' && typeof mobile.openCastPicker === 'function') {
-        await mobile.openCastPicker();
-        return { ok: true, message: '已拉起系统投播' } as T;
+    if (mobile) {
+        if (action === 'openCastPicker' && typeof mobile.openCastPicker === 'function') {
+            await mobile.openCastPicker();
+            return { ok: true, message: '已拉起系统投播' } as T;
+        }
+        return { ok: false, error: 'desktop-only harmony action' } as T;
     }
     const resp = await fetch(`http://127.0.0.1:19761/harmony-action?action=${encodeURIComponent(action)}`, {
         method: 'POST',
@@ -145,12 +148,31 @@ export const OhosHarmonyCastButton: React.FC<OhosHarmonyCastButtonProps> = ({ is
         };
 
         let rafId = 0;
+        let throttleTimer = 0;
+        let lastMeasureAt = 0;
+        const runMeasure = () => {
+            lastMeasureAt = performance.now();
+            measure();
+        };
         const scheduleMeasure = () => {
-            if (rafId) return;
-            rafId = window.requestAnimationFrame(() => {
-                rafId = 0;
-                measure();
-            });
+            const elapsed = performance.now() - lastMeasureAt;
+            if (elapsed >= 120) {
+                if (rafId) return;
+                rafId = window.requestAnimationFrame(() => {
+                    rafId = 0;
+                    runMeasure();
+                });
+                return;
+            }
+            if (throttleTimer) return;
+            throttleTimer = window.setTimeout(() => {
+                throttleTimer = 0;
+                if (rafId) return;
+                rafId = window.requestAnimationFrame(() => {
+                    rafId = 0;
+                    runMeasure();
+                });
+            }, 120 - elapsed);
         };
 
         const onPointerDown = (e: PointerEvent) => {
@@ -158,36 +180,37 @@ export const OhosHarmonyCastButton: React.FC<OhosHarmonyCastButtonProps> = ({ is
             if (!btn || !btn.contains(e.target as Node | null)) {
                 scheduleMeasure();
             } else {
-                measure();
+                runMeasure();
             }
         };
 
-        measure();
+        runMeasure();
         const mo = new MutationObserver(scheduleMeasure);
         if (document.body) {
-            mo.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style', 'aria-hidden', 'aria-modal', 'role', 'data-folia-keyboard-window', 'data-compact-phase'] });
+            mo.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'aria-hidden', 'aria-modal', 'role', 'data-folia-keyboard-window', 'data-compact-phase'] });
         }
-        const timer = window.setInterval(measure, 180);
-        window.addEventListener('resize', scheduleMeasure);
+        const timer = window.setInterval(runMeasure, 400);
+        window.addEventListener('resize', runMeasure);
         window.addEventListener('scroll', scheduleMeasure, true);
         window.addEventListener('pointerdown', onPointerDown, { capture: true, passive: true });
         document.addEventListener('transitionstart', scheduleMeasure, true);
         document.addEventListener('transitionend', scheduleMeasure, true);
         document.addEventListener('animationstart', scheduleMeasure, true);
         document.addEventListener('animationend', scheduleMeasure, true);
-        document.addEventListener('visibilitychange', measure);
+        document.addEventListener('visibilitychange', runMeasure);
         return () => {
             if (rafId) window.cancelAnimationFrame(rafId);
+            if (throttleTimer) window.clearTimeout(throttleTimer);
             mo.disconnect();
             window.clearInterval(timer);
-            window.removeEventListener('resize', scheduleMeasure);
+            window.removeEventListener('resize', runMeasure);
             window.removeEventListener('scroll', scheduleMeasure, true);
             window.removeEventListener('pointerdown', onPointerDown, { capture: true });
             document.removeEventListener('transitionstart', scheduleMeasure, true);
             document.removeEventListener('transitionend', scheduleMeasure, true);
             document.removeEventListener('animationstart', scheduleMeasure, true);
             document.removeEventListener('animationend', scheduleMeasure, true);
-            document.removeEventListener('visibilitychange', measure);
+            document.removeEventListener('visibilitychange', runMeasure);
             void mobile.setCastAnchor?.({ visible: false, x: 0, y: 0, width: 0, height: 0 });
         };
     }, [isMobile]);

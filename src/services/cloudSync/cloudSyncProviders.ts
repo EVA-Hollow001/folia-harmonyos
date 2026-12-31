@@ -155,6 +155,27 @@ interface CloudHttpInit {
     allowSelfSigned?: boolean;
 }
 
+function utf8ToBase64(str: string): string {
+    return bytesToBase64(new TextEncoder().encode(str));
+}
+
+function safeJsonParse<T>(raw: string): T | null {
+    try {
+        return JSON.parse(raw) as T;
+    } catch {
+        return null;
+    }
+}
+
+function normalizeRespHeaders(raw?: Record<string, string>): Record<string, string> {
+    const out: Record<string, string> = {};
+    if (!raw || typeof raw !== 'object') return out;
+    for (const [k, v] of Object.entries(raw)) {
+        out[k.toLowerCase()] = String(v);
+    }
+    return out;
+}
+
 async function cloudHttp(url: string, init: CloudHttpInit): Promise<HttpResult> {
     const mobile = (window as unknown as {
         foliaMobile?: {
@@ -172,7 +193,7 @@ async function cloudHttp(url: string, init: CloudHttpInit): Promise<HttpResult> 
         };
     }).foliaMobile;
     if (mobile?.httpFetch) {
-        return mobile.httpFetch({
+        const res = await mobile.httpFetch({
             url,
             method: init.method ?? 'GET',
             headers: init.headers ?? {},
@@ -183,6 +204,7 @@ async function cloudHttp(url: string, init: CloudHttpInit): Promise<HttpResult> 
             followRedirects: init.followRedirects,
             allowSelfSigned: init.allowSelfSigned !== false,
         });
+        return { ...res, headers: normalizeRespHeaders(res.headers) };
     }
 
     const invoke = (window as unknown as {
@@ -193,7 +215,7 @@ async function cloudHttp(url: string, init: CloudHttpInit): Promise<HttpResult> 
         };
     }).electron?.ohosHarmony?.invoke;
     if (invoke) {
-        return invoke('cloudHttpRequest', {
+        const res = await invoke('cloudHttpRequest', {
             url,
             method: init.method ?? 'GET',
             headers: init.headers ?? {},
@@ -203,6 +225,7 @@ async function cloudHttp(url: string, init: CloudHttpInit): Promise<HttpResult> 
             timeoutMs: init.timeoutMs ?? 120000,
             followRedirects: init.followRedirects,
         });
+        return { ...res, headers: normalizeRespHeaders(res.headers) };
     }
 
     try {
@@ -251,12 +274,17 @@ function buildObsUrl(cfg: CloudSyncConfig, overridePath?: string): { url: string
     const ep = cfg.obsEndpoint.trim().replace(/\/+$/, '');
     const u = new URL(ep.startsWith('http') ? ep : `https://${ep}`);
     const bucket = cfg.obsBucket.trim();
-    const objPath = (overridePath ?? cfg.remotePath).trim().replace(/^\/+/, '');
+    const encodedPath = (overridePath ?? cfg.remotePath)
+        .trim()
+        .replace(/^\/+/, '')
+        .split('/')
+        .map(encodeURIComponent)
+        .join('/');
     const isStandardObsHost = /\.myhuaweicloud\.com$/i.test(u.host) && !u.host.toLowerCase().startsWith(`${bucket.toLowerCase()}.`);
     const host = isStandardObsHost ? `${bucket}.${u.host}` : u.host;
     return {
-        url: isStandardObsHost ? `${u.protocol}//${host}/${objPath}` : `${u.protocol}//${host}/${bucket}/${objPath}`,
-        canonicalResource: `/${bucket}/${objPath}`,
+        url: isStandardObsHost ? `${u.protocol}//${host}/${encodedPath}` : `${u.protocol}//${host}/${bucket}/${encodedPath}`,
+        canonicalResource: `/${bucket}/${encodedPath}`,
     };
 }
 
@@ -450,7 +478,8 @@ async function uploadToBaidu(token: string, remotePath: string, gzBytes: Uint8Ar
         body: preBody,
     });
     if (!preRes.ok) return { ok: false, message: `百度网盘预创建失败: HTTP ${preRes.status}` };
-    const preJson = JSON.parse(preRes.body) as { errno?: number; uploadid?: string; return_type?: number };
+    const preJson = safeJsonParse<{ errno?: number; uploadid?: string; return_type?: number }>(preRes.body);
+    if (!preJson) return { ok: false, message: '百度网盘预创建响应解析失败' };
     if (preJson.errno && preJson.errno !== 0) return { ok: false, message: `百度网盘预创建错误 errno=${preJson.errno}` };
     if (preJson.return_type === 2) {
         return { ok: true, message: `百度网盘秒传成功：${fullPath}` };
@@ -476,7 +505,8 @@ async function uploadToBaidu(token: string, remotePath: string, gzBytes: Uint8Ar
         body: createBody,
     });
     if (!createRes.ok) return { ok: false, message: `百度网盘合并失败: HTTP ${createRes.status}` };
-    const cJson = JSON.parse(createRes.body) as { errno?: number };
+    const cJson = safeJsonParse<{ errno?: number }>(createRes.body);
+    if (!cJson) return { ok: false, message: '百度网盘合并响应解析失败' };
     if (cJson.errno && cJson.errno !== 0) return { ok: false, message: `百度网盘合并错误 errno=${cJson.errno}` };
     return { ok: true, message: `已上传至百度网盘 ${fullPath}（${Math.round(gzBytes.length / 1024)} KB）` };
 }
@@ -488,7 +518,9 @@ async function downloadFromBaidu(token: string, remotePath: string): Promise<{ o
         { method: 'GET' },
     );
     if (!listRes.ok) return { ok: false, message: `百度网盘列目录失败: HTTP ${listRes.status}` };
-    const listJson = JSON.parse(listRes.body) as { list?: Array<{ fs_id: number; server_filename: string }> };
+    const listJson = safeJsonParse<{ errno?: number; list?: Array<{ fs_id: number; server_filename: string }> }>(listRes.body);
+    if (!listJson) return { ok: false, message: '百度网盘列目录响应解析失败' };
+    if (listJson.errno && listJson.errno !== 0) return { ok: false, message: `百度网盘列目录错误 errno=${listJson.errno}` };
     const hit = (listJson.list || []).find(f => f.server_filename === fileName) || (listJson.list || []).find(f => f.server_filename.includes('folia-sync'));
     if (!hit) return { ok: false, message: `百度网盘 /apps/FoliaSync 未找到同步文件 ${fileName}` };
     const metaRes = await cloudHttp(
@@ -496,8 +528,8 @@ async function downloadFromBaidu(token: string, remotePath: string): Promise<{ o
         { method: 'GET' },
     );
     if (!metaRes.ok) return { ok: false, message: `百度网盘获取下载链接失败: HTTP ${metaRes.status}` };
-    const metaJson = JSON.parse(metaRes.body) as { list?: Array<{ dlink?: string }> };
-    const dlink = metaJson.list?.[0]?.dlink;
+    const metaJson = safeJsonParse<{ list?: Array<{ dlink?: string }> }>(metaRes.body);
+    const dlink = metaJson?.list?.[0]?.dlink;
     if (!dlink) return { ok: false, message: '百度网盘未返回 dlink' };
     const dlRes = await cloudHttp(`${dlink}&access_token=${encodeURIComponent(token)}`, {
         method: 'GET',
@@ -514,8 +546,8 @@ async function quarkEnsureFolder(cookie: string, folderName: string): Promise<st
     const headers = { Cookie: cookie, 'User-Agent': 'Mozilla/5.0', Referer: 'https://pan.quark.cn/' };
     const listRes = await cloudHttp('https://drive-pc.quark.cn/1/clouddrive/file/sort?pr=ucpro&fr=pc&pdir_fid=0&_page=1&_size=100', { method: 'GET', headers });
     if (listRes.ok) {
-        const j = JSON.parse(listRes.body) as { data?: { list?: Array<{ fid: string; file_name: string; dir: boolean }> } };
-        const hit = (j.data?.list || []).find(x => x.dir && x.file_name === folderName);
+        const j = safeJsonParse<{ data?: { list?: Array<{ fid: string; file_name: string; dir: boolean }> } }>(listRes.body);
+        const hit = (j?.data?.list || []).find(x => x.dir && x.file_name === folderName);
         if (hit) return hit.fid;
     }
     const mkRes = await cloudHttp('https://drive-pc.quark.cn/1/clouddrive/file?pr=ucpro&fr=pc', {
@@ -523,8 +555,8 @@ async function quarkEnsureFolder(cookie: string, folderName: string): Promise<st
         headers: { ...headers, 'Content-Type': 'application/json' },
         body: JSON.stringify({ pdir_fid: '0', file_name: folderName, dir_path: '', dir_init_lock: false }),
     });
-    const mkJson = JSON.parse(mkRes.body) as { data?: { fid?: string } };
-    return String(mkJson.data?.fid || '0');
+    const mkJson = safeJsonParse<{ data?: { fid?: string } }>(mkRes.body);
+    return String(mkJson?.data?.fid || '0');
 }
 
 async function uploadToQuark(cookie: string, remotePath: string, gzBytes: Uint8Array, onProgress?: (msg: string) => void): Promise<{ ok: boolean; message: string }> {
@@ -551,8 +583,8 @@ async function uploadToQuark(cookie: string, remotePath: string, gzBytes: Uint8A
         }),
     });
     if (!preRes.ok) return { ok: false, message: `夸克预上传失败: HTTP ${preRes.status}` };
-    const preJson = JSON.parse(preRes.body) as { data?: { task_id: string; upload_id: string; bucket: string; obj_key: string; upload_url: string; callback?: unknown }; metadata?: { part_size?: number } };
-    const d = preJson.data;
+    const preJson = safeJsonParse<{ data?: { task_id: string; upload_id: string; bucket: string; obj_key: string; upload_url: string; callback?: unknown }; metadata?: { part_size?: number } }>(preRes.body);
+    const d = preJson?.data;
     if (!d?.task_id) return { ok: false, message: '夸克预上传未返回 task_id' };
 
     const hashRes = await cloudHttp('https://drive-pc.quark.cn/1/clouddrive/file/update/hash?pr=ucpro&fr=pc', {
@@ -564,7 +596,7 @@ async function uploadToQuark(cookie: string, remotePath: string, gzBytes: Uint8A
         return { ok: true, message: `夸克网盘秒传成功：/${folderName}/${fileName}` };
     }
 
-    const partSize = preJson.metadata?.part_size || 10 * 1024 * 1024;
+    const partSize = preJson?.metadata?.part_size || 10 * 1024 * 1024;
     const totalParts = Math.max(1, Math.ceil(gzBytes.length / partSize));
     const ossHost = new URL(d.upload_url).host;
     const etags: Array<{ part: number; etag: string }> = [];
@@ -579,8 +611,9 @@ async function uploadToQuark(cookie: string, remotePath: string, gzBytes: Uint8A
             headers,
             body: JSON.stringify({ auth_info: '', auth_meta: authMeta, task_id: d.task_id }),
         });
-        const authJson = JSON.parse(authRes.body) as { data?: { auth_key?: string } };
-        const authKey = authJson.data?.auth_key || '';
+        if (!authRes.ok) return { ok: false, message: `夸克分片 ${partNumber} 鉴权失败: HTTP ${authRes.status}` };
+        const authJson = safeJsonParse<{ data?: { auth_key?: string } }>(authRes.body);
+        const authKey = authJson?.data?.auth_key || '';
         const putRes = await cloudHttp(`https://${d.bucket}.${ossHost}/${d.obj_key}?partNumber=${partNumber}&uploadId=${d.upload_id}`, {
             method: 'PUT',
             headers: {
@@ -593,12 +626,14 @@ async function uploadToQuark(cookie: string, remotePath: string, gzBytes: Uint8A
             timeoutMs: 180000,
         });
         if (!putRes.ok) return { ok: false, message: `夸克分片 ${partNumber} 上传失败: HTTP ${putRes.status}` };
-        etags.push({ part: partNumber, etag: putRes.headers?.etag || '' });
+        const etag = putRes.headers?.etag || '';
+        if (!etag) return { ok: false, message: `夸克分片 ${partNumber} 未返回 ETag` };
+        etags.push({ part: partNumber, etag });
     }
 
     onProgress?.('夸克网盘：合并分片并完成上传…');
     const xml = `<CompleteMultipartUpload>${etags.map(x => `<Part><PartNumber>${x.part}</PartNumber><ETag>${x.etag}</ETag></Part>`).join('')}</CompleteMultipartUpload>`;
-    const cbB64 = d.callback ? btoa(JSON.stringify(d.callback)) : '';
+    const cbB64 = d.callback ? utf8ToBase64(JSON.stringify(d.callback)) : '';
     const cDate = new Date().toUTCString();
     const cMeta = `POST\n\napplication/xml\n${cDate}\nx-oss-callback:${cbB64}\nx-oss-date:${cDate}\n/${d.bucket}/${d.obj_key}?uploadId=${d.upload_id}`;
     const cAuthRes = await cloudHttp('https://drive-pc.quark.cn/1/clouddrive/file/upload/auth?pr=ucpro&fr=pc', {
@@ -606,22 +641,25 @@ async function uploadToQuark(cookie: string, remotePath: string, gzBytes: Uint8A
         headers,
         body: JSON.stringify({ auth_info: '', auth_meta: cMeta, task_id: d.task_id }),
     });
-    const cAuthJson = JSON.parse(cAuthRes.body) as { data?: { auth_key?: string } };
-    await cloudHttp(`https://${d.bucket}.${ossHost}/${d.obj_key}?uploadId=${d.upload_id}`, {
+    if (!cAuthRes.ok) return { ok: false, message: `夸克合并鉴权失败: HTTP ${cAuthRes.status}` };
+    const cAuthJson = safeJsonParse<{ data?: { auth_key?: string } }>(cAuthRes.body);
+    const completeRes = await cloudHttp(`https://${d.bucket}.${ossHost}/${d.obj_key}?uploadId=${d.upload_id}`, {
         method: 'POST',
         headers: {
-            Authorization: cAuthJson.data?.auth_key || '',
+            Authorization: cAuthJson?.data?.auth_key || '',
             'Content-Type': 'application/xml',
             'x-oss-callback': cbB64,
             'x-oss-date': cDate,
         },
         body: xml,
     });
-    await cloudHttp('https://drive-pc.quark.cn/1/clouddrive/file/upload/finish?pr=ucpro&fr=pc', {
+    if (!completeRes.ok) return { ok: false, message: `夸克合并分片失败: HTTP ${completeRes.status}` };
+    const finishRes = await cloudHttp('https://drive-pc.quark.cn/1/clouddrive/file/upload/finish?pr=ucpro&fr=pc', {
         method: 'POST',
         headers,
         body: JSON.stringify({ obj_key: d.obj_key, task_id: d.task_id }),
     });
+    if (!finishRes.ok) return { ok: false, message: `夸克完成上传失败: HTTP ${finishRes.status}` };
     return { ok: true, message: `已上传至夸克网盘 /${folderName}/${fileName}（${Math.round(gzBytes.length / 1024)} KB）` };
 }
 
@@ -632,16 +670,17 @@ async function downloadFromQuark(cookie: string, remotePath: string): Promise<{ 
     const pdirFid = await quarkEnsureFolder(cookie, folderName);
     const listRes = await cloudHttp(`https://drive-pc.quark.cn/1/clouddrive/file/sort?pr=ucpro&fr=pc&pdir_fid=${encodeURIComponent(pdirFid)}&_page=1&_size=100&_sort=updated_at:desc`, { method: 'GET', headers });
     if (!listRes.ok) return { ok: false, message: `夸克列目录失败: HTTP ${listRes.status}` };
-    const listJson = JSON.parse(listRes.body) as { data?: { list?: Array<{ fid: string; file_name: string; dir: boolean }> } };
-    const hit = (listJson.data?.list || []).find(f => !f.dir && f.file_name === fileName) || (listJson.data?.list || []).find(f => !f.dir && f.file_name.includes('folia-sync'));
+    const listJson = safeJsonParse<{ data?: { list?: Array<{ fid: string; file_name: string; dir: boolean }> } }>(listRes.body);
+    const hit = (listJson?.data?.list || []).find(f => !f.dir && f.file_name === fileName) || (listJson?.data?.list || []).find(f => !f.dir && f.file_name.includes('folia-sync'));
     if (!hit) return { ok: false, message: `夸克网盘 /${folderName} 未找到同步文件` };
     const dlMeta = await cloudHttp('https://drive-pc.quark.cn/1/clouddrive/file/download?pr=ucpro&fr=pc', {
         method: 'POST',
         headers,
         body: JSON.stringify({ fids: [hit.fid] }),
     });
-    const metaJson = JSON.parse(dlMeta.body) as { data?: Array<{ download_url?: string }> };
-    const dlUrl = metaJson.data?.[0]?.download_url;
+    if (!dlMeta.ok) return { ok: false, message: `夸克获取下载地址失败: HTTP ${dlMeta.status}` };
+    const metaJson = safeJsonParse<{ data?: Array<{ download_url?: string }> }>(dlMeta.body);
+    const dlUrl = metaJson?.data?.[0]?.download_url;
     if (!dlUrl) return { ok: false, message: '夸克未返回下载地址' };
     const fileRes = await cloudHttp(dlUrl, {
         method: 'GET',
@@ -658,8 +697,8 @@ async function pan115EnsureFolder(token: string, folderName: string): Promise<st
     const auth = { Authorization: `Bearer ${token}` };
     const listRes = await cloudHttp('https://proapi.115.com/open/ufile/files?cid=0&limit=200', { method: 'GET', headers: auth });
     if (listRes.ok) {
-        const j = JSON.parse(listRes.body) as { data?: Array<{ fid?: string; fn?: string; fc?: string }> };
-        const hit = (j.data || []).find(x => x.fn === folderName && x.fc === '0');
+        const j = safeJsonParse<{ data?: Array<{ fid?: string; fn?: string; fc?: string }> }>(listRes.body);
+        const hit = (j?.data || []).find(x => x.fn === folderName && x.fc === '0');
         if (hit?.fid) return String(hit.fid);
     }
     const mkRes = await cloudHttp('https://proapi.115.com/open/folder/add', {
@@ -667,8 +706,8 @@ async function pan115EnsureFolder(token: string, folderName: string): Promise<st
         headers: { ...auth, 'Content-Type': 'application/x-www-form-urlencoded' },
         body: `pid=0&file_name=${encodeURIComponent(folderName)}`,
     });
-    const mkJson = JSON.parse(mkRes.body) as { data?: { file_id?: string } };
-    return String(mkJson.data?.file_id || '0');
+    const mkJson = safeJsonParse<{ data?: { file_id?: string } }>(mkRes.body);
+    return String(mkJson?.data?.file_id || '0');
 }
 
 async function uploadTo115(token: string, remotePath: string, gzBytes: Uint8Array, onProgress?: (msg: string) => void): Promise<{ ok: boolean; message: string }> {
@@ -684,12 +723,12 @@ async function uploadTo115(token: string, remotePath: string, gzBytes: Uint8Arra
         body: `file_name=${encodeURIComponent(fileName)}&file_size=${gzBytes.length}&target=U_1_${cid}&fileid=${fullSha1}&preid=${preSha1}`,
     });
     if (!initRes.ok) return { ok: false, message: `115 初始化上传失败: HTTP ${initRes.status}` };
-    const initJson = JSON.parse(initRes.body) as {
+    const initJson = safeJsonParse<{
         state?: boolean;
         message?: string;
         data?: { status?: number; bucket?: string; object?: string; callback?: { callback?: string; callback_var?: string } };
-    };
-    if (!initJson.state) return { ok: false, message: initJson.message || '115 初始化上传被拒绝' };
+    }>(initRes.body);
+    if (!initJson?.state) return { ok: false, message: initJson?.message || '115 初始化上传被拒绝' };
     if (initJson.data?.status === 2) {
         return { ok: true, message: `115 网盘秒传成功：/${folderName}/${fileName}` };
     }
@@ -699,16 +738,17 @@ async function uploadTo115(token: string, remotePath: string, gzBytes: Uint8Arra
         method: 'GET',
         headers: { Authorization: `Bearer ${token}` },
     });
-    const tokJson = JSON.parse(tokRes.body) as { data?: { AccessKeyId: string; AccessKeySecret: string; SecurityToken: string; endpoint: string } };
-    const sts = tokJson.data;
+    if (!tokRes.ok) return { ok: false, message: `115 获取上传凭证失败: HTTP ${tokRes.status}` };
+    const tokJson = safeJsonParse<{ data?: { AccessKeyId: string; AccessKeySecret: string; SecurityToken: string; endpoint: string } }>(tokRes.body);
+    const sts = tokJson?.data;
     const bucket = initJson.data?.bucket || '';
     const objectKey = initJson.data?.object || '';
     if (!sts?.AccessKeyId || !bucket || !objectKey) return { ok: false, message: '115 未返回完整 STS 上传凭证' };
 
     const epHost = sts.endpoint.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
     const date = new Date().toUTCString();
-    const cbB64 = initJson.data?.callback?.callback ? btoa(initJson.data.callback.callback) : '';
-    const cbVarB64 = initJson.data?.callback?.callback_var ? btoa(initJson.data.callback.callback_var) : '';
+    const cbB64 = initJson.data?.callback?.callback ? utf8ToBase64(initJson.data.callback.callback) : '';
+    const cbVarB64 = initJson.data?.callback?.callback_var ? utf8ToBase64(initJson.data.callback.callback_var) : '';
     const ossHeaders: Record<string, string> = {
         'x-oss-security-token': sts.SecurityToken,
     };
@@ -741,17 +781,18 @@ async function downloadFrom115(token: string, remotePath: string): Promise<{ ok:
         headers: { Authorization: `Bearer ${token}` },
     });
     if (!listRes.ok) return { ok: false, message: `115 列目录失败: HTTP ${listRes.status}` };
-    const j = JSON.parse(listRes.body) as { data?: Array<{ fn?: string; pc?: string; fc?: string }> };
-    const hit = (j.data || []).find(x => x.fc !== '0' && x.fn === fileName) || (j.data || []).find(x => x.fc !== '0' && String(x.fn || '').includes('folia-sync'));
+    const j = safeJsonParse<{ data?: Array<{ fn?: string; pc?: string; fc?: string }> }>(listRes.body);
+    const hit = (j?.data || []).find(x => x.fc !== '0' && x.fn === fileName) || (j?.data || []).find(x => x.fc !== '0' && String(x.fn || '').includes('folia-sync'));
     if (!hit?.pc) return { ok: false, message: `115 网盘 /${folderName} 未找到同步文件` };
     const dlMeta = await cloudHttp('https://proapi.115.com/open/ufile/downurl', {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/x-www-form-urlencoded' },
         body: `pick_code=${encodeURIComponent(hit.pc)}`,
     });
-    const metaJson = JSON.parse(dlMeta.body) as { data?: Record<string, { url?: { url?: string } }> };
-    const firstKey = metaJson.data ? Object.keys(metaJson.data)[0] : '';
-    const dlUrl = firstKey ? metaJson.data?.[firstKey]?.url?.url : '';
+    if (!dlMeta.ok) return { ok: false, message: `115 获取下载地址失败: HTTP ${dlMeta.status}` };
+    const metaJson = safeJsonParse<{ data?: Record<string, { url?: { url?: string } }> }>(dlMeta.body);
+    const firstKey = metaJson?.data ? Object.keys(metaJson.data)[0] : '';
+    const dlUrl = firstKey ? metaJson?.data?.[firstKey]?.url?.url : '';
     if (!dlUrl) return { ok: false, message: '115 未返回下载地址' };
     const fileRes = await cloudHttp(dlUrl, { method: 'GET', responseType: 'base64', timeoutMs: 180000 });
     if (!fileRes.ok || !fileRes.body) return { ok: false, message: `115 下载失败: HTTP ${fileRes.status}` };

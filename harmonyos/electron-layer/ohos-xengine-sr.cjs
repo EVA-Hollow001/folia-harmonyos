@@ -9,6 +9,7 @@ const SR_PORT_CANDIDATES = [19761, 19762, 19763, 19764, 19765, 19766];
 let xeg = null;
 let extensions = '';
 let cache = new Map();
+const inFlightUpscale = new Map();
 const MAX_CACHE = 32;
 let loadError = null;
 
@@ -113,68 +114,83 @@ async function upscaleUrl(rawUrl, reqMode) {
   const key = crypto.createHash('sha256').update(rawUrl + '|' + (reqMode || 'auto')).digest('hex');
   if (cache.has(key)) {
     const hit = cache.get(key);
+    cache.delete(key);
+    cache.set(key, hit);
+    return { ...hit, cached: true };
+  }
+  if (inFlightUpscale.has(key)) {
+    const hit = await inFlightUpscale.get(key);
     return { ...hit, cached: true };
   }
 
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 12000);
-  let imgBuf;
+  const job = (async () => {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 12000);
+    let imgBuf;
+    try {
+      const resp = await net.fetch(rawUrl, { signal: ctrl.signal, headers: { 'User-Agent': 'Mozilla/5.0 (HarmonyOS; Folia) Folia/' + (process.versions.electron || '') } });
+      if (!resp.ok) throw new Error('fetch status ' + resp.status);
+      imgBuf = Buffer.from(await resp.arrayBuffer());
+    } finally {
+      clearTimeout(timer);
+    }
+    if (imgBuf.length > 20 * 1024 * 1024) throw new Error('image too large');
+
+    let ni = nativeImage.createFromBuffer(imgBuf);
+    if (ni.isEmpty()) throw new Error('nativeImage decode failed');
+    let sz = ni.getSize();
+    const inW = sz.width, inH = sz.height;
+
+    // Neural upscale prefers input width >= 448; pre-scale tiny thumbnails to >= 512 on the long side first
+    if (Math.max(sz.width, sz.height) < 448) {
+      const scale = 512 / Math.max(sz.width, sz.height);
+      ni = ni.resize({ width: Math.max(64, Math.round(sz.width * scale)), height: Math.max(64, Math.round(sz.height * scale)), quality: 'high' });
+      sz = ni.getSize();
+    }
+    const srcW = sz.width, srcH = sz.height;
+    const longSide = Math.max(srcW, srcH);
+    const targetLong = Math.min(1280, Math.max(1024, Math.round(longSide * 2)));
+    const ratio = targetLong / longSide;
+    const outW = Math.round(srcW * ratio) & ~1;
+    const outH = Math.round(srcH * ratio) & ~1;
+
+    const rgba = toRGBA(ni.toBitmap(), srcW, srcH);
+    const hasNeural2 = extensions.includes('XEG_neural_upscale2');
+    let mode = reqMode === 'spatial' ? 'spatial' : (hasNeural2 ? 'neural2' : 'spatial');
+    let r = bridge.upscale(rgba, srcW, srcH, outW, outH, mode, mode === 'spatial' ? 0.45 : 0.2);
+    if ((!r || !r.ok || r.nonZeroSamples === 0) && mode !== 'spatial') {
+      mode = 'spatial';
+      r = bridge.upscale(rgba, srcW, srcH, outW, outH, 'spatial', 0.45);
+    }
+    if (!r || !r.data || r.nonZeroSamples === 0) {
+      throw new Error('upscale produced no output, glErr=' + (r && r.glError));
+    }
+    // bridge returns RGBA in GL framebuffer order; check orientation matches input (input row0 -> GL v=0 -> readPixels row0, symmetric)
+    const bgra = Buffer.alloc(outW * outH * 4);
+    const raw = Buffer.from(r.data.buffer, r.data.byteOffset, r.data.byteLength);
+    for (let i = 0; i < outW * outH * 4; i += 4) {
+      bgra[i] = raw[i + 2];
+      bgra[i + 1] = raw[i + 1];
+      bgra[i + 2] = raw[i];
+      bgra[i + 3] = 255;
+    }
+    const jpegBuf = nativeImage.createFromBitmap(bgra, { width: outW, height: outH }).toJPEG(92);
+    const dataUrl = 'data:image/jpeg;base64,' + jpegBuf.toString('base64');
+    const result = { ok: true, mode, inW, inH, width: outW, height: outH, ms: r.renderMs, dataUrl, jpegBuf, cached: false };
+    cache.set(key, result);
+    if (cache.size > MAX_CACHE) {
+      const oldest = cache.keys().next().value;
+      cache.delete(oldest);
+    }
+    return result;
+  })();
+
+  inFlightUpscale.set(key, job);
   try {
-    const resp = await net.fetch(rawUrl, { signal: ctrl.signal, headers: { 'User-Agent': 'Mozilla/5.0 (HarmonyOS; Folia) Folia/' + (process.versions.electron || '') } });
-    if (!resp.ok) throw new Error('fetch status ' + resp.status);
-    imgBuf = Buffer.from(await resp.arrayBuffer());
+    return await job;
   } finally {
-    clearTimeout(timer);
+    inFlightUpscale.delete(key);
   }
-  if (imgBuf.length > 20 * 1024 * 1024) throw new Error('image too large');
-
-  let ni = nativeImage.createFromBuffer(imgBuf);
-  if (ni.isEmpty()) throw new Error('nativeImage decode failed');
-  let sz = ni.getSize();
-  const inW = sz.width, inH = sz.height;
-
-  // Neural upscale prefers input width >= 448; pre-scale tiny thumbnails to >= 512 on the long side first
-  if (Math.max(sz.width, sz.height) < 448) {
-    const scale = 512 / Math.max(sz.width, sz.height);
-    ni = ni.resize({ width: Math.max(64, Math.round(sz.width * scale)), height: Math.max(64, Math.round(sz.height * scale)), quality: 'high' });
-    sz = ni.getSize();
-  }
-  const srcW = sz.width, srcH = sz.height;
-  const longSide = Math.max(srcW, srcH);
-  const targetLong = Math.min(1280, Math.max(1024, Math.round(longSide * 2)));
-  const ratio = targetLong / longSide;
-  const outW = Math.round(srcW * ratio) & ~1;
-  const outH = Math.round(srcH * ratio) & ~1;
-
-  const rgba = toRGBA(ni.toBitmap(), srcW, srcH);
-  const hasNeural2 = extensions.includes('XEG_neural_upscale2');
-  let mode = reqMode === 'spatial' ? 'spatial' : (hasNeural2 ? 'neural2' : 'spatial');
-  let r = bridge.upscale(rgba, srcW, srcH, outW, outH, mode, mode === 'spatial' ? 0.45 : 0.2);
-  if ((!r || !r.ok || r.nonZeroSamples === 0) && mode !== 'spatial') {
-    mode = 'spatial';
-    r = bridge.upscale(rgba, srcW, srcH, outW, outH, 'spatial', 0.45);
-  }
-  if (!r || !r.data || r.nonZeroSamples === 0) {
-    throw new Error('upscale produced no output, glErr=' + (r && r.glError));
-  }
-  // bridge returns RGBA in GL framebuffer order; check orientation matches input (input row0 -> GL v=0 -> readPixels row0, symmetric)
-  const bgra = Buffer.alloc(outW * outH * 4);
-  const raw = Buffer.from(r.data.buffer, r.data.byteOffset, r.data.byteLength);
-  for (let i = 0; i < outW * outH * 4; i += 4) {
-    bgra[i] = raw[i + 2];
-    bgra[i + 1] = raw[i + 1];
-    bgra[i + 2] = raw[i];
-    bgra[i + 3] = 255;
-  }
-  const dataUrl = 'data:image/jpeg;base64,' + nativeImage.createFromBitmap(bgra, { width: outW, height: outH }).toJPEG(92).toString('base64');
-  const jpegBuf = nativeImage.createFromBitmap(bgra, { width: outW, height: outH }).toJPEG(92);
-  const result = { ok: true, mode, inW, inH, width: outW, height: outH, ms: r.renderMs, dataUrl, jpegBuf, cached: false };
-  cache.set(key, result);
-  if (cache.size > MAX_CACHE) {
-    const oldest = cache.keys().next().value;
-    cache.delete(oldest);
-  }
-  return result;
 }
 
 let server = null;
@@ -291,7 +307,8 @@ function startServer() {
                 var r = im.getBoundingClientRect();
                 if (r.width < 80 || r.height < 80) continue;
                 var area = r.width * r.height;
-                var src = im.getAttribute('data-xeg-orig') || im.currentSrc || im.src || '';
+                var sRaw = im.getAttribute('src') || '';
+                var src = sRaw.indexOf('http://127.0.0.1:') === 0 ? (im.getAttribute('data-xeg-orig') || '') : (im.currentSrc || im.src || '');
                 if (!/^https?:\\/\\//i.test(src) || src.indexOf('127.0.0.1') >= 0) continue;
                 if (area > bestArea) { bestArea = area; best = src; }
               }
@@ -468,55 +485,49 @@ function startServer() {
         if (u.pathname === '/mnn-htdemucs' && req.method === 'POST') {
           try {
             const n = Number(u.searchParams.get('n') || 0);
-            const bufs = [];
-            req.on('data', (c) => bufs.push(c));
-            req.on('end', async () => {
-              try {
-                if (!(n > 0) || bufs.length === 0) { res.writeHead(400); res.end('bad n'); return; }
-                const raw = Buffer.concat(bufs);
-                if (raw.byteLength !== n * 8) { res.writeHead(400); res.end('size mismatch ' + raw.byteLength + ' != ' + (n * 8)); return; }
-                const ab = raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength);
-                const all = new Float32Array(ab);
-                const left = all.subarray(0, n), right = all.subarray(n, n * 2);
-                const bridge = require('./ohos-mnn-bridge.cjs');
-                const stems = await bridge.separate(left, right);
-                const outBuf = Buffer.alloc(n * 8 * 4);
-                const outArr = new Float32Array(outBuf.buffer, outBuf.byteOffset, n * 8);
-                stems.forEach((s, i) => { outArr.set(s.left, i * 2 * n); outArr.set(s.right, (i * 2 + 1) * n); });
-                res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': outBuf.length, 'Cache-Control': 'no-store' });
-                res.end(outBuf);
-              } catch (err) {
-                try { res.writeHead(500, { 'Content-Type': 'text/plain' }); res.end(String((err && err.message) || err)); } catch (e2) {}
-              }
-            });
-          } catch (e) {
-            try { res.writeHead(500); res.end(String(e)); } catch (e2) {}
+            if (!(n > 0)) { res.writeHead(400); res.end('bad n'); return; }
+            const raw = await readBody(req, 64 * 1024 * 1024);
+            if (!raw.length || raw.byteLength !== n * 8) { res.writeHead(400); res.end('size mismatch ' + raw.byteLength + ' != ' + (n * 8)); return; }
+            const all = (raw.byteOffset % 4 === 0)
+              ? new Float32Array(raw.buffer, raw.byteOffset, n * 2)
+              : new Float32Array(raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength));
+            const left = all.subarray(0, n), right = all.subarray(n, n * 2);
+            const bridge = require('./ohos-mnn-bridge.cjs');
+            const stems = await bridge.separate(left, right);
+            const outBuf = Buffer.alloc(n * 8 * 4);
+            const outArr = new Float32Array(outBuf.buffer, outBuf.byteOffset, n * 8);
+            stems.forEach((s, i) => { outArr.set(s.left, i * 2 * n); outArr.set(s.right, (i * 2 + 1) * n); });
+            res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': outBuf.length, 'Cache-Control': 'no-store' });
+            res.end(outBuf);
+          } catch (err) {
+            try {
+              const code = String(err && err.message || err).includes('too large') ? 413 : 500;
+              res.writeHead(code, { 'Content-Type': 'text/plain' });
+              res.end(String((err && err.message) || err));
+            } catch (e2) {}
           }
           return;
         }
         if (u.pathname === '/mnn-beatthis' && req.method === 'POST') {
           try {
-            let b = '';
-            req.on('data', (c) => { b += c; });
-            req.on('end', async () => {
-              try {
-                const body = JSON.parse(b);
-                const list = (body.chunks || []).map((ch) => {
-                  const raw = Buffer.from(ch.b64, 'base64');
-                  const ab = raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength);
-                  return { frames: ch.frames, data: new Float32Array(ab) };
-                });
-                const bridge = require('./ohos-mnn-bridge.cjs');
-                const r = await bridge.beatThis(list);
-                const toB64 = (f32) => Buffer.from(f32.buffer, f32.byteOffset, f32.byteLength).toString('base64');
-                res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-                res.end(JSON.stringify({ ok: true, beat: r.beat.map(toB64), downbeat: r.downbeat.map(toB64), stats: bridge.status().stats }));
-              } catch (err) {
-                try { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ ok: false, error: String((err && err.message) || err) })); } catch (e2) {}
-              }
+            const rawBody = await readBody(req, 16 * 1024 * 1024);
+            const body = JSON.parse(rawBody.toString('utf8'));
+            const list = (body.chunks || []).map((ch) => {
+              const raw = Buffer.from(ch.b64, 'base64');
+              const ab = raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength);
+              return { frames: ch.frames, data: new Float32Array(ab) };
             });
-          } catch (e) {
-            try { res.writeHead(500); res.end(String(e)); } catch (e2) {}
+            const bridge = require('./ohos-mnn-bridge.cjs');
+            const r = await bridge.beatThis(list);
+            const toB64 = (f32) => Buffer.from(f32.buffer, f32.byteOffset, f32.byteLength).toString('base64');
+            res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+            res.end(JSON.stringify({ ok: true, beat: r.beat.map(toB64), downbeat: r.downbeat.map(toB64), stats: bridge.status().stats }));
+          } catch (err) {
+            try {
+              const isBig = String(err && err.message || err).includes('too large');
+              res.writeHead(isBig ? 413 : 200, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ ok: false, error: String((err && err.message) || err) }));
+            } catch (e2) {}
           }
           return;
         }
@@ -765,7 +776,8 @@ function startServer() {
                   var imgs = Array.from(document.querySelectorAll('img')).filter(function(im){ return !im.closest('#ohos-handmade-glass'); });
                   for (var ii = 0; ii < imgs.length; ii++) {
                     var r2 = imgs[ii].getBoundingClientRect();
-                    var u2 = imgs[ii].getAttribute('data-xeg-orig') || imgs[ii].currentSrc || imgs[ii].src || '';
+                    var sRaw2 = imgs[ii].getAttribute('src') || '';
+                    var u2 = sRaw2.indexOf('http://127.0.0.1:') === 0 ? (imgs[ii].getAttribute('data-xeg-orig') || '') : (imgs[ii].currentSrc || imgs[ii].src || '');
                     if (r2.width >= 90 && (/^https?:\\/\\//.test(u2) || /^data:image\\//.test(u2) || /^file:\\/\\//.test(u2)) && u2.indexOf('127.0.0.1') < 0) { out.coverUrl = u2; break; }
                   }
                 }
@@ -837,9 +849,22 @@ function startServer() {
                 if (sObj.coverUrl) {
                   const dir = path.join(app.getPath('userData'), 'av_covers');
                   fs.mkdirSync(dir, { recursive: true });
-                  let h = 0;
-                  for (let i = 0; i < sObj.coverUrl.length; i++) h = ((h << 5) - h + sObj.coverUrl.charCodeAt(i)) | 0;
-                  const fPath = path.join(dir, 'cover_' + Math.abs(h) + '.jpg');
+                  const hashHex = crypto.createHash('sha1').update(sObj.coverUrl).digest('hex').slice(0, 16);
+                  const fPath = path.join(dir, 'cover_' + hashHex + '.jpg');
+                  const pruneCoverCache = () => {
+                    try {
+                      const files = fs.readdirSync(dir).filter(f => f.startsWith('cover_') && f.endsWith('.jpg'));
+                      if (files.length <= 60) return;
+                      const stats = files.map(f => {
+                        const fp = path.join(dir, f);
+                        return { fp, mtimeMs: fs.statSync(fp).mtimeMs || 0 };
+                      }).sort((a, b) => a.mtimeMs - b.mtimeMs);
+                      const removeCount = stats.length - 45;
+                      for (let i = 0; i < removeCount; i++) {
+                        try { fs.unlinkSync(stats[i].fp); } catch (_) {}
+                      }
+                    } catch (_) {}
+                  };
                   if (sObj.coverUrl.startsWith('data:image/')) {
                     if (fs.existsSync(fPath) && fs.statSync(fPath).size > 256) {
                       sObj.coverPath = fPath;
@@ -850,6 +875,7 @@ function startServer() {
                         if (buf.length > 256) {
                           fs.writeFileSync(fPath, buf);
                           sObj.coverPath = fPath;
+                          pruneCoverCache();
                         }
                       }
                     }
@@ -862,8 +888,10 @@ function startServer() {
                     sObj.coverPath = fPath;
                   } else {
                     const ok = await downloadCoverToFile(sObj.coverUrl, fPath);
-                    if (ok) sObj.coverPath = fPath;
-                    else { try { fs.unlinkSync(fPath); } catch (e) {} }
+                    if (ok) {
+                      sObj.coverPath = fPath;
+                      pruneCoverCache();
+                    } else { try { fs.unlinkSync(fPath); } catch (e) {} }
                   }
                 }
               } catch (e) {}
@@ -1021,19 +1049,28 @@ function startServer() {
         if (u.pathname === '/img') {
           const rawUrl = u.searchParams.get('url') || '';
           const mode = u.searchParams.get('mode') || 'auto';
+          let safeRedirect = '';
+          if (/^https?:\/\//i.test(rawUrl)) {
+            try { safeRedirect = new URL(rawUrl).href; } catch (_) { safeRedirect = ''; }
+          }
+          if (!safeRedirect) {
+            res.writeHead(400, { 'Content-Type': 'text/plain' });
+            res.end('invalid url');
+            return;
+          }
           try {
-            const out = await upscaleUrl(rawUrl, mode);
+            const out = await upscaleUrl(safeRedirect, mode);
             if (out.jpegBuf) {
               res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Cache-Control': 'public, max-age=86400', 'X-XEG-Mode': out.mode, 'X-XEG-Size': out.width + 'x' + out.height });
               res.end(out.jpegBuf);
             } else {
-              res.writeHead(302, { 'Location': rawUrl });
+              res.writeHead(302, { 'Location': safeRedirect });
               res.end();
             }
             console.info(`[ohos-gpu] [XEG-SR] GET /img ${out.inW}x${out.inH} -> ${out.width}x${out.height} via ${out.mode} ${out.ms.toFixed(1)}ms${out.cached ? ' (cached)' : ''}`);
           } catch (e) {
             console.warn('[ohos-gpu] [XEG-SR] /img fail: ' + String(e && e.message || e));
-            res.writeHead(302, { 'Location': rawUrl });
+            res.writeHead(302, { 'Location': safeRedirect });
             res.end();
           }
           return;
