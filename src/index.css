@@ -465,14 +465,14 @@ html[data-click-through='active'] body .click-through-interactive * {
 
 /* 鸿蒙原生沉浸光感选项条与弹性高亮胶囊（默认令牌挂在 :root，确保祖先 ohosImmersiveTokens(isDaylight) 正常继承而不被子级覆写） */
 :root {
-    --ohos-glow-tint: color-mix(in srgb, var(--st-accent, var(--text-accent, #ffffff)) 55%, #ffffff);
+    --ohos-glow-tint: #ffffff;
     --ohos-glow-blend: screen;
-    --ohos-glow-fill: color-mix(in srgb, var(--ohos-glow-tint) 18%, transparent);
-    --ohos-glow-mid: color-mix(in srgb, var(--ohos-glow-tint) 6%, transparent);
-    --ohos-glow-edge: color-mix(in srgb, var(--ohos-glow-tint) 78%, transparent);
-    --ohos-glow-line: color-mix(in srgb, var(--ohos-glow-tint) 86%, transparent);
+    --ohos-glow-fill: rgba(255, 255, 255, 0.14);
+    --ohos-glow-mid: rgba(255, 255, 255, 0.04);
+    --ohos-glow-edge: rgba(255, 255, 255, 0.72);
+    --ohos-glow-line: rgba(255, 255, 255, 0.82);
     --ohos-pill-shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
-    --ohos-pill-scrub-shadow: 0 2px 6px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.34), inset 0 0 0 1px color-mix(in srgb, var(--ohos-glow-tint) 42%, transparent);
+    --ohos-pill-scrub-shadow: 0 2px 6px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.34), inset 0 0 0 1px rgba(255, 255, 255, 0.32);
 }
 
 @layer components {

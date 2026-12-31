@@ -57,14 +57,8 @@ export const SettingsSideList: React.FC<SettingsSideListProps> = ({
                 type="button"
                 aria-current={isActive ? 'page' : undefined}
                 onClick={onSelect}
-                className={`relative z-10 flex h-8 w-full shrink-0 items-center gap-2.5 whitespace-nowrap rounded-lg px-2.5 text-left text-[13px] transition-colors ${isActive ? 'bg-[color-mix(in_srgb,var(--st-accent)_9%,transparent)] font-medium text-[color:var(--st-t1)]' : 'text-[color:var(--st-t2)] hover:bg-[var(--st-fill)]'}`}
+                className={`relative z-10 flex h-8 w-full shrink-0 items-center gap-2.5 whitespace-nowrap rounded-lg px-2.5 text-left text-[13px] transition-colors ${isActive ? 'bg-transparent font-semibold text-[color:var(--st-t1)] ring-1 ring-inset ring-[var(--st-line2)]' : 'bg-transparent text-[color:var(--st-t2)] hover:text-[color:var(--st-t1)]'}`}
             >
-                {isActive && (
-                    <span
-                        aria-hidden
-                        className="pointer-events-none absolute left-0.5 top-1/2 h-4 w-[3px] -translate-y-1/2 rounded-full bg-[var(--st-accent)]"
-                    />
-                )}
                 <Icon size={16} className={`shrink-0 ${isActive ? '' : 'opacity-70'}`} />
                 <span className="truncate">{label}</span>
             </button>
