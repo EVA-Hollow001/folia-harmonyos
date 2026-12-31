@@ -50,6 +50,7 @@ export const GridViewTabs: React.FC<GridViewTabsProps> = ({ tabs, isDaylight, on
     const { ref: stripRef, handlers: stripHandlers } = useOhosSwipeSelect<HTMLDivElement>({
         axis: 'x',
         itemSelector: 'button[data-grid-view-tab]',
+        glowOnly: tabs.length > 5,
         onSelectByEl: (el) => {
             const tabId = el.dataset.gridViewTab;
             const found = tabs.find(item => item.id === tabId);

@@ -49,6 +49,7 @@ export const Segments = <T extends string>({ value, options, onChange, size = 'm
     const { ref: stripRef, bindGlowHost, handlers: stripHandlers } = useOhosSwipeSelect<HTMLDivElement>({
         axis: 'x',
         itemSelector: 'button[data-segment-value]',
+        glowOnly: options.length > 4,
         onSelectByEl: (el) => {
             const nextVal = el.dataset.segmentValue as T | undefined;
             if (nextVal !== undefined && nextVal !== value) onChange(nextVal);

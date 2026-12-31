@@ -41,6 +41,7 @@ export const Tabs: React.FC<TabsProps> = ({ tabs, activeId, onSelect, action, co
     const { bindRef: bindSwipeRef, bindGlowHost, handlers: swipeHandlers } = useOhosSwipeSelect<HTMLDivElement>({
         axis: 'x',
         itemSelector: 'button[data-tab-id]',
+        glowOnly: true,
         onSelectByEl: (el) => {
             const nextId = el.dataset.tabId;
             if (nextId && nextId !== activeId) onSelect(nextId);

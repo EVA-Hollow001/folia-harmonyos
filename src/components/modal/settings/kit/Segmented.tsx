@@ -29,6 +29,7 @@ export const Segmented = <T extends string>({ value, options, onChange, fill, di
         axis: 'x',
         itemSelector: 'button[data-seg-value]',
         disabled,
+        glowOnly: options.length > 4,
         onSelectByEl: (el) => {
             const nextVal = el.dataset.segValue as T | undefined;
             if (nextVal !== undefined && nextVal !== value) onChange(nextVal);

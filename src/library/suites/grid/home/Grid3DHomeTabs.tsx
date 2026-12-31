@@ -35,6 +35,7 @@ export const Grid3DHomeTabs: React.FC<Grid3DHomeTabsProps> = ({
     const { ref: stripRef, bindGlowHost, handlers: stripHandlers } = useOhosSwipeSelect<HTMLDivElement>({
         axis: 'x',
         itemSelector: 'button',
+        glowOnly: true,
         onSelectByEl: (el) => {
             const gKey = el.dataset.homeGroup;
             if (gKey) {

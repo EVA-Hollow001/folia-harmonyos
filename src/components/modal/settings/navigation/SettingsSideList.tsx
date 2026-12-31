@@ -39,6 +39,7 @@ export const SettingsSideList: React.FC<SettingsSideListProps> = ({
     const { ref: navSwipeRef, bindGlowHost, handlers: navSwipeHandlers } = useOhosSwipeSelect<HTMLElement>({
         axis: 'y',
         itemSelector: 'button[data-settings-nav-item]',
+        glowOnly: true,
         onSelectByEl: (el) => {
             const id = el.dataset.settingsNavItem;
             if (!id) return;

@@ -13,6 +13,8 @@ type UseOhosSwipeSelectOptions = {
     itemSelector: string;
     onSelectByEl: (el: HTMLElement) => void;
     disabled?: boolean;
+    /** 仅保留随动沉浸光感，禁用滑动选择（不拦截点击、不改 touch-action、全 passive 监听）。 */
+    glowOnly?: boolean;
     /** 进入滑选的位移阈值，默认 5px。 */
     thresholdPx?: number;
 };
@@ -45,6 +47,7 @@ export function useOhosSwipeSelect<T extends HTMLElement>({
     itemSelector,
     onSelectByEl,
     disabled = false,
+    glowOnly = false,
     thresholdPx = 5,
 }: UseOhosSwipeSelectOptions) {
     const containerRef = useRef<T | null>(null);
@@ -187,7 +190,7 @@ export function useOhosSwipeSelect<T extends HTMLElement>({
     }, []);
 
     const isSwipeDisabledNow = useCallback((): boolean => {
-        if (disabled) return true;
+        if (disabled || glowOnly) return true;
         const container = containerRef.current;
         // 双端统一：沿主轴本身可滚动的容器一律让位给原生顺滑滚动（仅保留随动沉浸光感），防止滑选误切或锁死滚动
         if (container) {
@@ -197,7 +200,7 @@ export function useOhosSwipeSelect<T extends HTMLElement>({
         // 手机/小屏：纵向列表始终禁用滑选以免抢占滚动
         if (isCompactTouchDevice() && axis === 'y') return true;
         return false;
-    }, [axis, disabled]);
+    }, [axis, disabled, glowOnly]);
 
     const canEnterScrub = useCallback((dx: number, dy: number, _elapsedMs: number, isTouch: boolean) => {
         if (isSwipeDisabledNow()) return false;
@@ -220,6 +223,7 @@ export function useOhosSwipeSelect<T extends HTMLElement>({
         }
         suppressClickRef.current = false;
         updateGlow(e.clientX, e.clientY, 1);
+        if (glowOnly) return;
         swipeRef.current = {
             pointerId: e.pointerId,
             pointerType: e.pointerType || 'mouse',
@@ -229,7 +233,7 @@ export function useOhosSwipeSelect<T extends HTMLElement>({
             lastEl: hitTestItem(e.clientX, e.clientY, false),
             startAt: performance.now(),
         };
-    }, [disabled, hitTestItem, updateGlow]);
+    }, [disabled, glowOnly, hitTestItem, updateGlow]);
 
     const onPointerMove = useCallback((e: React.PointerEvent<T>) => {
         if (e.pointerType === 'touch') {
@@ -241,7 +245,7 @@ export function useOhosSwipeSelect<T extends HTMLElement>({
         const st = swipeRef.current;
         const isPressed = Boolean(st && e.pointerId === st.pointerId) || e.buttons > 0 || e.pointerType === 'touch';
         updateGlow(e.clientX, e.clientY, isPressed ? 1 : 0.78);
-        if (!st || disabled || e.pointerId !== st.pointerId) return;
+        if (glowOnly || !st || disabled || e.pointerId !== st.pointerId) return;
 
         const dx = Math.abs(e.clientX - st.startX);
         const dy = Math.abs(e.clientY - st.startY);
@@ -265,7 +269,7 @@ export function useOhosSwipeSelect<T extends HTMLElement>({
             st.lastEl = hit;
             selectItemSafely(hit);
         }
-    }, [canEnterScrub, disabled, hitTestItem, selectItemSafely, setScrubbingAttr, updateGlow]);
+    }, [canEnterScrub, disabled, glowOnly, hitTestItem, selectItemSafely, setScrubbingAttr, updateGlow]);
 
     const endSwipe = useCallback((e: React.PointerEvent<T>) => {
         if (e.pointerType === 'touch') {
@@ -307,7 +311,7 @@ export function useOhosSwipeSelect<T extends HTMLElement>({
     }, [hideGlow]);
 
     const onClickCapture = useCallback((e: React.MouseEvent<T>) => {
-        if (isInternalClickRef.current) return;
+        if (glowOnly || isInternalClickRef.current) return;
         const isSynthetic = e.nativeEvent && e.nativeEvent.isTrusted === false;
         if (isSynthetic) return;
         if (suppressClickRef.current) {
@@ -319,9 +323,9 @@ export function useOhosSwipeSelect<T extends HTMLElement>({
             e.preventDefault();
             e.stopPropagation();
         }
-    }, []);
+    }, [glowOnly]);
 
-    // 原生 touch-action 与按需 passive:false 兜底：可滚动容器保持 passive:true 不阻塞 120Hz 滚动
+    // 原生 touch-action 与按需 passive:false 兜底：可滚动容器与 glowOnly 模式保持全 passive:true 不阻塞 120Hz 滚动
     useEffect(() => {
         const el = containerRef.current;
         if (!el) return;
@@ -330,6 +334,51 @@ export function useOhosSwipeSelect<T extends HTMLElement>({
             setScrubbingAttr(false);
             el.style.touchAction = '';
             return;
+        }
+        if (glowOnly) {
+            el.style.touchAction = '';
+            let touchTracking = false;
+            const onGlowTouchStart = (ev: TouchEvent) => {
+                if (ev.touches.length !== 1) return;
+                lastTouchAtRef.current = performance.now();
+                touchTracking = true;
+                const t = ev.touches[0];
+                updateGlow(t.clientX, t.clientY, 1);
+            };
+            const onGlowTouchMove = (ev: TouchEvent) => {
+                if (!touchTracking || ev.touches.length !== 1) return;
+                lastTouchAtRef.current = performance.now();
+                const t = ev.touches[0];
+                updateGlow(t.clientX, t.clientY, 1);
+            };
+            const onGlowTouchEnd = () => {
+                lastTouchAtRef.current = performance.now();
+                touchTracking = false;
+                hideGlow();
+            };
+            const onGlowScroll = () => {
+                if (performance.now() - lastTouchAtRef.current < 1000) hideGlow();
+            };
+            const onGlowBlur = () => {
+                touchTracking = false;
+                hideGlow();
+            };
+            el.addEventListener('touchstart', onGlowTouchStart, { passive: true });
+            el.addEventListener('touchmove', onGlowTouchMove, { passive: true });
+            el.addEventListener('touchend', onGlowTouchEnd, { passive: true });
+            el.addEventListener('touchcancel', onGlowTouchEnd, { passive: true });
+            el.addEventListener('scroll', onGlowScroll, { passive: true });
+            window.addEventListener('blur', onGlowBlur);
+            return () => {
+                el.removeEventListener('touchstart', onGlowTouchStart);
+                el.removeEventListener('touchmove', onGlowTouchMove);
+                el.removeEventListener('touchend', onGlowTouchEnd);
+                el.removeEventListener('touchcancel', onGlowTouchEnd);
+                el.removeEventListener('scroll', onGlowScroll);
+                window.removeEventListener('blur', onGlowBlur);
+                hideGlow();
+                setScrubbingAttr(false);
+            };
         }
 
         let touchStart: { x: number; y: number; t: number; lastEl: HTMLElement | null } | null = null;
@@ -440,7 +489,7 @@ export function useOhosSwipeSelect<T extends HTMLElement>({
                 clearSuppressTimerRef.current = null;
             }
         };
-    }, [axis, canEnterScrub, disabled, hideGlow, hitTestItem, isSwipeDisabledNow, scheduleClearSuppress, selectItemSafely, setScrubbingAttr, updateGlow]);
+    }, [axis, canEnterScrub, disabled, glowOnly, hideGlow, hitTestItem, isSwipeDisabledNow, scheduleClearSuppress, selectItemSafely, setScrubbingAttr, updateGlow]);
 
     const bindRef = useCallback((node: T | null) => {
         containerRef.current = node;

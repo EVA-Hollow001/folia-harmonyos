@@ -43,6 +43,7 @@ const SearchTabs: React.FC<SearchTabsProps> = ({ sources, source, kinds, kind, o
     const { ref: sourceSwipeRef, bindGlowHost: bindSourceGlowHost, handlers: sourceSwipeHandlers } = useOhosSwipeSelect<HTMLElement>({
         axis: 'x',
         itemSelector: 'button[data-search-source]',
+        glowOnly: true,
         onSelectByEl: (el) => {
             const next = el.dataset.searchSource as SearchSource | undefined;
             if (next && next !== source) onSelectSource(next);
@@ -51,6 +52,7 @@ const SearchTabs: React.FC<SearchTabsProps> = ({ sources, source, kinds, kind, o
     const { ref: kindSwipeRef, bindGlowHost: bindKindGlowHost, handlers: kindSwipeHandlers } = useOhosSwipeSelect<HTMLDivElement>({
         axis: 'x',
         itemSelector: 'button[data-search-kind]',
+        glowOnly: true,
         onSelectByEl: (el) => {
             const next = el.dataset.searchKind as SearchKind | undefined;
             if (next && next !== kind) onSelectKind(next);

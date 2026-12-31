@@ -79,6 +79,7 @@ export function FoliumHomePage({ entry, extraTabs, account, surfaceProps }: Foli
     const { ref: navSwipeRef, bindGlowHost: bindNavGlowHost, handlers: navSwipeHandlers } = useOhosSwipeSelect<HTMLElement>({
         axis: 'x',
         itemSelector: 'button[data-folium-nav-item]',
+        glowOnly: true,
         onSelectByEl: (el) => {
             const gKey = el.dataset.homeGroup;
             if (gKey) {
