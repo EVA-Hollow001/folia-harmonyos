@@ -176,6 +176,8 @@ export class MobileUsbDacService {
   private lastError: string = '';
   private autoAttachTimer: number = -1;
   private autoAttachInterval: number = -1;
+  private autoPromptedDevices: Set<string> = new Set<string>();
+  private autoPromptInFlight: boolean = false;
 
   constructor(emit: (event: string, dataJson: string) => void, onDebugLog?: (line: string) => void) {
     this.emit = emit;
@@ -711,6 +713,17 @@ export class MobileUsbDacService {
       }
       const list = this.listDevices();
       const devices = list.ok ? list.devices : [];
+      const present: Set<string> = new Set<string>();
+      for (let i = 0; i < devices.length; i++) {
+        if (devices[i].deviceName) present.add(devices[i].deviceName);
+      }
+      const stalePrompted: string[] = [];
+      this.autoPromptedDevices.forEach((name: string) => {
+        if (!present.has(name)) stalePrompted.push(name);
+      });
+      for (let i = 0; i < stalePrompted.length; i++) {
+        this.autoPromptedDevices.delete(stalePrompted[i]);
+      }
       let st: RawNativeStatus = {};
       try { st = JSON.parse(foliaNative.usbGetStatus()) as RawNativeStatus; } catch { /* ignore */ }
 
@@ -730,7 +743,10 @@ export class MobileUsbDacService {
         }
       }
 
-      if (devices.length === 0) return;
+      if (devices.length === 0) {
+        this.autoPromptedDevices.clear();
+        return;
+      }
       let target: UsbAudioDeviceInfo | null = null;
       for (let i = 0; i < devices.length; i++) {
         const dev = devices[i];
@@ -739,7 +755,26 @@ export class MobileUsbDacService {
           break;
         }
       }
-      if (!target) return;
+      if (!target) {
+        // HarmonyOS resets USB HasRight after reinstall/replug; auto-prompt once per plug-in session.
+        let unauth: UsbAudioDeviceInfo | null = null;
+        for (let i = 0; i < devices.length; i++) {
+          const dev = devices[i];
+          if (!dev.hasPermission && (dev.hasHid || this.directModeEnabled)) {
+            unauth = dev;
+            break;
+          }
+        }
+        if (unauth && !this.autoPromptInFlight && !this.autoPromptedDevices.has(unauth.deviceName)) {
+          this.autoPromptedDevices.add(unauth.deviceName);
+          this.autoPromptInFlight = true;
+          this.log(`auto-requesting USB permission: ${unauth.deviceName} (${unauth.productName || 'USB DAC'})`);
+          void this.requestPermission(unauth.deviceName).finally(() => {
+            this.autoPromptInFlight = false;
+          });
+        }
+        return;
+      }
       const needOpen = st.open !== true
         || st.deviceName !== target.deviceName
         || (target.hasHid && st.hidClaimed !== true && st.hidKernelRebound !== true);

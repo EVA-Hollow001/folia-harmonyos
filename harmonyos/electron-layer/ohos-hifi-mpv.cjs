@@ -737,6 +737,9 @@ function ohosSpawnMpv(cmd, args, opts) {
           }, 80);
           return;
         }
+        if (!isAppend && usbDac && typeof usbDac.isDirectEnabled === 'function' && usbDac.isDirectEnabled()) {
+          if (typeof usbDac.autoPromptIfNeeded === 'function') usbDac.autoPromptIfNeeded();
+        }
         if (!isAppend && (directActive || directStarting)) {
           cleanupDirect();
         }
@@ -794,7 +797,7 @@ function ohosSpawnMpv(cmd, args, opts) {
               return;
             }
             const mpvVol = Math.max(0, Math.min(150, rawVol));
-            const appPct = Math.max(0, Math.min(100, Math.round(Math.pow(Math.min(100, mpvVol) / 100, 3) * 100)));
+            const appPct = Math.max(0, Math.min(100, Math.round(Math.min(100, mpvVol))));
             directCachedMpvVol = mpvVol;
             directCachedVol = appPct;
             usbDac.setHardwareVolume(appPct, directCachedMuted);

@@ -24,6 +24,7 @@ import { registerFoliumHostActions } from '../folium/services';
 import { stepFoliumHostBack } from './hostBack';
 import { showRefreshedLyrics } from './hostEvents';
 import { registerFoliumQueueWriter, replaceFoliumQueue } from './queue/hostQueueReplace';
+import { installAlbumWallDataBridge } from './albumWallDataBridge';
 
 // src/mods/runtime/hostActions.ts
 // App registers the real host actions behind folium.playback / folium.ui here.
@@ -97,6 +98,10 @@ export const useFoliumHostActions = (actions: FoliumAppActions) => {
             closeSearch: () => actionsRef.current.closeSearchView(),
         });
         (window as unknown as { __foliaStepHostBack?: () => boolean }).__foliaStepHostBack = stepBack;
+        (window as unknown as { __foliaToast?: (text: string, type?: 'info' | 'success' | 'error') => void }).__foliaToast = (text, type = 'info') => {
+            setStatusMessage({ type, text });
+        };
+        const disposeAlbumWallBridge = installAlbumWallDataBridge(actionsRef);
         let lastRootBackAt = 0;
         const mobileApi = (window as unknown as {
             foliaMobile?: {
@@ -208,6 +213,8 @@ export const useFoliumHostActions = (actions: FoliumAppActions) => {
         });
         return () => {
             try { offMobileBack?.(); } catch { /* ignore */ }
+            disposeAlbumWallBridge();
+            delete (window as unknown as { __foliaToast?: unknown }).__foliaToast;
             delete (window as unknown as { __foliaStepHostBack?: () => boolean }).__foliaStepHostBack;
             registerFoliumHostActions(null);
             registerFoliumQueueWriter(null);

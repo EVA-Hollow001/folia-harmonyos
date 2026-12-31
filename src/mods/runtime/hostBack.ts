@@ -110,12 +110,12 @@ const pressEscape = (): boolean => {
                 dispatchEscapeEvent(shadowTarget ?? document.body);
                 return true;
             }
-            const hadAwFs = Boolean(shadow?.querySelector('.aw-root.aw-fs'));
-            const hadAwDetail = Boolean(shadow && Array.from(shadow.querySelectorAll<HTMLElement>('.aw-page')).some(el => getComputedStyle(el).display === 'flex'));
+            const hadAwFs = Boolean(shadow?.querySelector('.aw-root.aw-fs, .awu-root.awu-fs'));
+            const hadAwDetail = Boolean(shadow && Array.from(shadow.querySelectorAll<HTMLElement>('.aw-page, .awu-page.awu-open, .awu-popover.awu-open')).some(el => getComputedStyle(el).display !== 'none'));
             const hadShadowDialog = hasOpenShadowDialog(shadow);
             if (shadowTarget) {
                 const res = dispatchEscapeEvent(shadowTarget);
-                const stillHasAwFs = Boolean(shadow?.querySelector('.aw-root.aw-fs'));
+                const stillHasAwFs = Boolean(shadow?.querySelector('.aw-root.aw-fs, .awu-root.awu-fs'));
                 const stillHasShadowDialog = hasOpenShadowDialog(shadow);
                 // 仅当模组实际消费（preventDefault）或关闭了自身子层时视为已处理，绝不让外层 stopPropagation 锁死返回
                 if (res.defaultPrevented || hadAwDetail || (hadAwFs && !stillHasAwFs) || (hadShadowDialog && !stillHasShadowDialog)) {

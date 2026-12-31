@@ -428,6 +428,12 @@ export const HifiOutputGroup: React.FC = () => {
                 }
                 return (
                 <>
+                    {dev && !dev.hasPermission && (
+                        <Row
+                            sub
+                            notice={`检测到外置声卡（${dev.productName || dev.deviceName}），但尚未获得系统 USB 独占授权（重装或重新插拔后鸿蒙会重置权限）。请点击下方「申请 USB 独占授权」并在系统弹窗中点允许，即可接管小尾巴 HID 按键并启用 UAC2 硬件直通。`}
+                        />
+                    )}
                     <Row
                         label="外置 USB DAC 独占授权与 HID 联动"
                         hint={usbHint}

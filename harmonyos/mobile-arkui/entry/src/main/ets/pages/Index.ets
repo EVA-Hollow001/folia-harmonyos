@@ -1277,11 +1277,11 @@ struct Index {
         this.bridge.usbDac.emitExternalKey('toggle-mute', 'arkui-key', code);
         return false;
       }
-      if (code === 16 && this.bridge.usbDac.isOpen() && (this.bridge.usbDac.isDirectModeEnabled() || this.bridge.usbDac.isAcClaimed())) {
+      if (code === 16 && this.bridge.usbDac.isOpen()) {
         this.bridge.usbDac.emitExternalKey('volume-up', 'arkui-key', code);
         return true;
       }
-      if (code === 17 && this.bridge.usbDac.isOpen() && (this.bridge.usbDac.isDirectModeEnabled() || this.bridge.usbDac.isAcClaimed())) {
+      if (code === 17 && this.bridge.usbDac.isOpen()) {
         this.bridge.usbDac.emitExternalKey('volume-down', 'arkui-key', code);
         return true;
       }

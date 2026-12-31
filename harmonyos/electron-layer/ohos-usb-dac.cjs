@@ -19,6 +19,8 @@ let lastHidEvent = null;
 let lastOpenInfo = null;
 let lastFallbackDispatch = { action: '', at: 0 };
 let lastAttachAttempt = { deviceName: '', at: 0, failCount: 0 };
+const autoPromptedDevices = new Set();
+let autoPromptInFlight = false;
 
 function prefsPath() {
   try { return path.join(app.getPath('userData'), PREFS_FILE); } catch (_) { return ''; }
@@ -190,6 +192,62 @@ function dispatchHidAction(evt) {
   }
 }
 
+function pushStatusToast(text) {
+  try {
+    const win = mainWindow();
+    if (!win || !win.webContents || win.webContents.isDestroyed()) return;
+    const msgJson = JSON.stringify(String(text || ''));
+    win.webContents.executeJavaScript(`(function(){
+      try {
+        if (typeof window.__foliaToast === 'function') { window.__foliaToast(${msgJson}, 'info'); return true; }
+      } catch (e) {}
+      return false;
+    })()`, true).catch(() => {});
+  } catch (_) {}
+}
+
+function autoPromptForDevice(devName, productName) {
+  if (!devName || autoPromptInFlight || autoPromptedDevices.has(devName)) return false;
+  const win = mainWindow();
+  if (!win || !win.webContents || win.webContents.isDestroyed()) return false;
+  autoPromptedDevices.add(devName);
+  autoPromptInFlight = true;
+  console.info('[ohos-usb-hid] auto-requesting USB permission for unauthorized device: ' + devName + ' (' + (productName || '') + ')');
+  requestPermission(devName).then((res) => {
+    if (res && res.granted) {
+      console.info('[ohos-usb-hid] auto-requested USB permission GRANTED: ' + devName);
+      pushStatusToast('已接管外置声卡 HID 按键联动');
+    } else {
+      console.info('[ohos-usb-hid] auto-requested USB permission denied/pending: ' + devName + ' -> ' + JSON.stringify(res));
+    }
+  }).catch((e) => {
+    console.warn('[ohos-usb-hid] auto-request permission err: ' + String(e));
+  }).finally(() => {
+    autoPromptInFlight = false;
+  });
+  return true;
+}
+
+function autoPromptIfNeeded() {
+  try {
+    loadPrefs();
+    const listed = listDevices();
+    const devices = (listed && Array.isArray(listed.devices)) ? listed.devices : [];
+    const present = new Set(devices.map((d) => d && d.deviceName).filter(Boolean));
+    for (const k of Array.from(autoPromptedDevices)) {
+      if (!present.has(k)) autoPromptedDevices.delete(k);
+    }
+    const permDev = devices.find((d) => d && d.hasPermission && (d.hasHid || directModeEnabled));
+    if (permDev) return false;
+    const unauthDev = devices.find((d) => d && !d.hasPermission && (d.hasHid || directModeEnabled));
+    if (!unauthDev) return false;
+    return autoPromptForDevice(unauthDev.deviceName, unauthDev.productName || '');
+  } catch (e) {
+    console.warn('[ohos-usb-hid] autoPromptIfNeeded err: ' + String(e));
+    return false;
+  }
+}
+
 let autoHidTimer = null;
 function autoAttachAuthorizedHid() {
   try {
@@ -202,6 +260,12 @@ function autoAttachAuthorizedHid() {
     const listed = listDevices();
     const devices = (listed && Array.isArray(listed.devices)) ? listed.devices : [];
 
+    // 清理已拔出设备的已弹窗记录，保证重新插拔后可再次自动弹窗授权
+    const present = new Set(devices.map((d) => d && d.deviceName).filter(Boolean));
+    for (const k of Array.from(autoPromptedDevices)) {
+      if (!present.has(k)) autoPromptedDevices.delete(k);
+    }
+
     // 热插拔自愈：若已打开但检测到断连，或当前 USB 列表里已无该设备名，立即释放旧句柄
     if (st && st.open) {
       const stillPresent = devices.some((d) => d && d.deviceName === st.deviceName);
@@ -213,13 +277,19 @@ function autoAttachAuthorizedHid() {
 
     if (devices.length === 0) {
       lastAttachAttempt = { deviceName: '', at: 0, failCount: 0 };
+      autoPromptedDevices.clear();
       return;
     }
     const cur = getStatus();
-    // 只挂载已获得系统授权且包含 HID 接口的 USB 声卡（或用户开启直通时已授权的任意 USB DAC）
+    // 优先挂载已获得系统授权且包含 HID 接口的 USB 声卡（或用户开启直通时已授权的任意 USB DAC）
     const permDev = devices.find((d) => d && d.hasPermission && (d.hasHid || directModeEnabled));
     if (!permDev) {
       lastAttachAttempt = { deviceName: '', at: 0, failCount: 0 };
+      // 鸿蒙重装/重插后会重置 HasRight；检测到未授权声卡时自动拉起一次系统「允许访问此设备」弹窗
+      const unauthDev = devices.find((d) => d && !d.hasPermission && (d.hasHid || directModeEnabled));
+      if (unauthDev) {
+        autoPromptForDevice(unauthDev.deviceName, unauthDev.productName || '');
+      }
       return;
     }
     if (lastAttachAttempt.deviceName !== permDev.deviceName) {
@@ -339,6 +409,11 @@ async function requestPermission(deviceName) {
   console.info('[ohos-usb-dac] requestPermission(' + target + ') -> ' + JSON.stringify(res));
   if (res && res.granted) {
     ensureOpen(target);
+    loadPrefs();
+    if (preferredDeviceName !== target) {
+      preferredDeviceName = String(target);
+      if (directModeEnabled) savePrefs();
+    }
   }
   return res;
 }
@@ -534,6 +609,7 @@ const exportedApi = {
   setHardwareVolume,
   dispatchHidAction,
   installMediaKeyFallback,
+  autoPromptIfNeeded,
   isDirectEnabled: () => { loadPrefs(); return directModeEnabled; },
   isDirectReady,
   probeFfDecoder,
