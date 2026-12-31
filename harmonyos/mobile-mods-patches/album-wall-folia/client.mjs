@@ -238,7 +238,10 @@ async function findMountHostUrl() {
 // FoliumMountHost 模块，调用它导出的 ref 解析函数（宿主自己的 hu = ref → 内部歌曲对象），
 // 读取现有歌曲对象上的封面信息。不访问 folium.internals、不扫描/修改全局 DOM，
 // 也不改写任何宿主状态。
-function getLocalCoverBridge() {
+function getLocalCoverBridge(sampleRef) {
+  if (typeof window !== 'undefined' && typeof window.__foliaResolveSongRef === 'function') {
+    return Promise.resolve(window.__foliaResolveSongRef);
+  }
   if (localCoverBridgePromise) return localCoverBridgePromise;
   localCoverBridgePromise = (async () => {
     try {
@@ -246,8 +249,21 @@ function getLocalCoverBridge() {
       if (!found) { localCoverBridgePromise = null; return null; }
       const url = new URL(found.url, location.href);
       const bridge = await import(url.href);
-      if (typeof bridge.c !== 'function') return null;
-      return bridge.c;
+      if (typeof bridge.resolveFoliumSongRef === 'function') return bridge.resolveFoliumSongRef;
+      if (typeof sampleRef === 'string' && sampleRef.startsWith('song-')) {
+        for (const fn of Object.values(bridge)) {
+          if (typeof fn !== 'function' || fn.length > 1) continue;
+          try {
+            const hit = fn(sampleRef);
+            if (hit && typeof hit === 'object' && ('id' in hit || 'name' in hit || 'album' in hit)) {
+              return fn;
+            }
+          } catch (_) {}
+        }
+      }
+      if (typeof bridge.c === 'function') return bridge.c;
+      localCoverBridgePromise = null;
+      return null;
     } catch (_) {
       localCoverBridgePromise = null;
       return null;
@@ -311,7 +327,7 @@ function hostSongCoverCandidates(song) {
 // 第一个可能是在线元数据里的 https 地址，取不到时还要能退回本地资源 id。
 async function readLocalCoverCandidates(ref) {
   try {
-    const resolveRef = await getLocalCoverBridge();
+    const resolveRef = await getLocalCoverBridge(ref);
     if (!resolveRef) return [];
     const song = resolveRef(ref);
     if (!song) return [];
@@ -359,7 +375,9 @@ async function resolveCoverCandidates(folium, album) {
       }
     } catch (_) {}
   }
-  originalCoverCache.set(ref, out);
+  if (out.length > 0) {
+    originalCoverCache.set(ref, out);
+  }
   return out;
 }
 
@@ -724,6 +742,7 @@ async function mountWall(folium, container, session) {
       font-family:inherit;font-size:12px;padding:8px 13px;border-radius:999px;letter-spacing:.5px;
       backdrop-filter:blur(8px);opacity:.8;transition:opacity .25s ease;}
     .aw-fs-btn:hover{background:color-mix(in srgb, var(--text-primary,#f7f4ee) 16%, transparent);opacity:1;}
+    @media (max-width:768px){.aw-fs-btn{left:auto;right:14px;top:14px;bottom:auto;padding:5px 10px;font-size:11px;}}
     .aw-wall{position:absolute;inset:0;}
     .aw-wall > canvas{display:block;position:absolute;inset:0;width:100%;height:100%;touch-action:none;}
     .aw-title{position:absolute;left:26px;top:22px;z-index:4;font-size:15px;font-weight:600;letter-spacing:1px;
@@ -799,7 +818,6 @@ async function mountWall(folium, container, session) {
       display:flex;align-items:center;justify-content:center;}
     /* 封面与黑胶放在同一个居中组合里：任何窗口宽度下遮掩比例都固定 */
     .aw-combo{position:relative;flex:none;width:min(100%,1080px);height:min(100%,680px);transform:scale(1.26);}
-@media (max-width:760px){.aw-combo{transform:none;width:100%;height:100%;}.aw-tonearm{opacity:0.9;}}
     /* 封面槽只作为几何/取色代理，不可见：详情页封面位置由「墙上那张专辑盒的 3D 模型」接管。 */
     .aw-stage-cover{position:absolute;left:6%;top:50%;width:calc(53% - 14px);aspect-ratio:1/1;
       transform:translateY(-50%) rotate(-4deg);object-fit:cover;z-index:2;
@@ -879,16 +897,31 @@ async function mountWall(folium, container, session) {
     .aw-page.vinyl-out.arm-ready .aw-arm-canvas{opacity:1;pointer-events:auto;}
     .aw-arm-canvas.aw-grabbing{cursor:grabbing;}
     .aw-page.arm-up .aw-vinyl{animation-play-state:paused;}
+    .aw-root.aw-mobile .aw-stage-cover{visibility:visible !important;pointer-events:none;}
+    .aw-root.aw-mobile .aw-cover-3d{display:none !important;}
     @media (max-width:900px){
       .aw-page-inner{flex-direction:column;padding:20px;gap:16px;}
       .aw-page-list{width:100%;max-height:38%;padding-right:0;padding-bottom:12px;
         border-right:0;border-bottom:1px solid rgba(255,255,255,.09);}
       .aw-page-stage{min-height:0;}
     }
+    @media (max-width:768px){
+      .aw-count{right:16px;top:50px;}
+      .aw-cap{bottom:calc(96px + var(--safe-area-bottom,0px));}
+      .aw-page-back{left:12px;top:10px;opacity:.82;}
+      .aw-page-inner{flex-direction:column;padding:44px 16px calc(92px + var(--safe-area-bottom,0px));gap:12px;}
+      .aw-page-list{width:100%;max-height:40%;padding-right:0;padding-bottom:10px;
+        border-right:0;border-bottom:1px solid color-mix(in srgb,var(--text-primary,#f7f4ee) 9%,transparent);}
+      .aw-page-name{font-size:20px;}
+      .aw-track{padding:10px 10px;font-size:14px;}
+      .aw-page-stage{flex:1;min-height:220px;}
+      .aw-combo{transform:none;width:min(100%,360px);height:min(100%,260px);}
+    }
   `;
 
+  const isMobileAw = typeof window !== 'undefined' && (window.foliaMobile?.platform === 'openharmony-mobile' || window.innerWidth <= 900);
   const root = document.createElement('div');
-  root.className = 'aw-root';
+  root.className = isMobileAw ? 'aw-root aw-mobile' : 'aw-root';
   root.setAttribute('data-album-wall-root', '1');
   root.innerHTML = `
     <div class="aw-wall">
@@ -954,11 +987,35 @@ async function mountWall(folium, container, session) {
     loadEl.textContent = `WebGL 画布创建失败：${String((e && e.message) || e)}`;
     return baseDispose;
   }
-  renderer.setPixelRatio(1);
+  // 动态超分：默认禁用 CPU 回读 overlay（neural2 在宽幅画布下会出现右侧水平拉丝花屏且降到 0.5x 模糊），
+  // 改由马良 935 GPU 硬件直出渲染；仅当 localStorage.aw_dynamic_sr === 'true' 时手动开启。
+  const dynamicSr = (() => {
+    try {
+      if (localStorage.getItem('aw_dynamic_sr') !== 'true') return null;
+      const sr = window.__ohosDynamicSR;
+      return sr && sr.available && sr.enabled ? sr : null;
+    } catch (_) { return null; }
+  })();
+  renderer.setPixelRatio(dynamicSr ? 0.5 : Math.min(window.devicePixelRatio || 1, 1.5));
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   renderer.toneMappingExposure = 1.25;
   wallLayer.insertBefore(renderer.domElement, wallLayer.firstChild);
+  let wallSr = null;
+  if (dynamicSr) {
+    try {
+      wallSr = dynamicSr.attach(renderer.domElement, {
+        maxInputWidth: 750,
+        background: () => getComputedStyle(root).getPropertyValue('--bg-color') || '#070707',
+        onUnavailable: () => {
+          // 超分不可用：恢复 GPU 硬件直出分辨率渲染并移除覆盖层，画面不至于停在半分辨率上。
+          try { renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5)); fitCamera(); } catch (_) {}
+          try { if (wallSr) wallSr.dispose(); } catch (_) {}
+          wallSr = null;
+        },
+      });
+    } catch (_) { wallSr = null; }
+  }
 
   // root 作为 container 子节点自然铺满宿主页签内容区；Folia 原生底栏/进度条始终在最上层。
   // container 在切页动画中可能暂时 0 尺寸，fitCamera 会随 ResizeObserver 重算。
@@ -967,8 +1024,14 @@ async function mountWall(folium, container, session) {
   function fitCamera() {
     const w = root.clientWidth || 1, h = root.clientHeight || 1;
     camera.aspect = w / h;
-    camera.position.set(0, 0.05, THREE.MathUtils.clamp(7.0 * (2.0 / camera.aspect), 6.5, 14));
-    camera.lookAt(0, 0, 0);
+    if (camera.aspect < 1) {
+      const z = THREE.MathUtils.clamp(9.0 / Math.max(camera.aspect, 0.52), 11.2, 16.0);
+      camera.position.set(0, -0.35, z);
+      camera.lookAt(0, -0.15, 0);
+    } else {
+      camera.position.set(0, 0.05, THREE.MathUtils.clamp(7.0 * (2.0 / camera.aspect), 6.5, 14));
+      camera.lookAt(0, 0, 0);
+    }
     camera.updateProjectionMatrix();
     renderer.setSize(w, h, false);
   }
@@ -1094,7 +1157,7 @@ async function mountWall(folium, container, session) {
     });
 
     if (!url) return Promise.resolve(null);
-    if (/^(data:|blob:)/i.test(url)) return loadSrc(url);
+    if (/^(data:|blob:)/i.test(url)) return loadSrc(url, false);
     // http(s) 与自定义协议都先转 blob：这样贴图和取主色都不会被跨源污染。
     return coverBlobUrl(url).then((blobUrl) => {
       if (blobUrl) return loadSrc(blobUrl, true);
@@ -1102,7 +1165,6 @@ async function mountWall(folium, container, session) {
     });
   }
 
-  const isMobileAw = typeof window !== 'undefined' && (window.foliaMobile?.platform === 'openharmony-mobile' || window.innerWidth <= 900);
   const loadedTexOrder = [];
   const MAX_MOBILE_TEXTURES = 32;
   function downscaleCoverIfNeeded(img) {
@@ -1125,11 +1187,30 @@ async function mountWall(folium, container, session) {
       return img;
     }
   }
+  function safeStageCoverSrc(album, img, texSource) {
+    if (album && album.cover && !String(album.cover).startsWith('blob:')) return album.cover;
+    if (img && img.src && !String(img.src).startsWith('blob:')) return img.src;
+    if (texSource && typeof texSource.toDataURL === 'function') {
+      try { return texSource.toDataURL('image/jpeg', 0.88); } catch (_) {}
+    }
+    try {
+      if (img && (img.naturalWidth || img.width) > 2) {
+        const w = Math.min(512, img.naturalWidth || img.width);
+        const h = Math.min(512, img.naturalHeight || img.height);
+        const c = document.createElement('canvas'); c.width = w; c.height = h;
+        const cx = c.getContext('2d');
+        if (cx) { cx.drawImage(img, 0, 0, w, h); return c.toDataURL('image/jpeg', 0.88); }
+      }
+    } catch (_) {}
+    return '';
+  }
   function applyCover(i, img) {
     const it = items[i]; if (!it) return;
-    let dom;
+    let dom = null;
     try { dom = dominant(img); } catch (_) { dom = null; }
-    if (!dom) throw new Error('dominant failed');
+    if (!dom) {
+      dom = (typeof domFromHue === 'function' ? domFromHue(hueOf(i), .42, .26) : null) || { r: 44, g: 52, b: 68, hex: '#2c3444', lum: 0.21, sat: 0.35 };
+    }
     if (isMobileAw) {
       const prevIdx = loadedTexOrder.indexOf(i);
       if (prevIdx >= 0) loadedTexOrder.splice(prevIdx, 1);
@@ -1137,47 +1218,56 @@ async function mountWall(folium, container, session) {
       while (loadedTexOrder.length > MAX_MOBILE_TEXTURES) {
         const evictI = loadedTexOrder.shift();
         const evictIt = items[evictI];
-        if (evictIt && evictI !== i && evictI !== pageAlbumIdx && evictIt.mesh?.material?.[4]?.map) {
-          try { evictIt.mesh.material[4].map.dispose(); } catch (_) {}
-          evictIt.mesh.material[4].map = null;
-          evictIt.coverState = 0;
+        if (evictIt && evictI !== i && evictI !== pageAlbumIdx) {
+          const mat4 = evictIt.mesh && evictIt.mesh.material && evictIt.mesh.material[4];
+          const mat5 = evictIt.mesh && evictIt.mesh.material && evictIt.mesh.material[5];
+          const texToDispose = (mat4 && mat4.map) || (mat5 && mat5.map) || null;
+          if (texToDispose) {
+            try { texToDispose.dispose(); } catch (_) {}
+          }
+          if (mat4) { mat4.map = null; mat4.needsUpdate = true; }
+          if (mat5) { mat5.map = null; mat5.needsUpdate = true; }
+          evictIt.cover = null;
+          evictIt.tried = false;
         }
       }
     }
     const texSource = downscaleCoverIfNeeded(img);
-    const tex = new THREE.Texture(texSource);
-    tex.colorSpace = THREE.SRGBColorSpace;
-    // 斜视角下发糊的主因：各向异性不足 + 三线性过滤把相邻两级 mip 混在一起。
-    // 用满设备支持的各向异性，并改成「单层 mip 内线性、不跨层混合」，斜看时字和纹理更利。
-    try {
-      const maxA = renderer.capabilities.getMaxAnisotropy();
-      tex.anisotropy = maxA || 1;
-      tex.minFilter = THREE.LinearMipmapNearestFilter;
-      tex.magFilter = THREE.LinearFilter;
-      tex.generateMipmaps = true;
-      tex.wrapS = tex.wrapT = THREE.ClampToEdgeWrapping;
-    } catch (_) {}
-    tex.needsUpdate = true;
-    const old = it.mesh.material.slice();
-    it.mesh.material[4] = new THREE.MeshPhysicalMaterial({ map: tex, roughness: .3, metalness: .02, clearcoat: .5, clearcoatRoughness: .22 });
-    it.mesh.material[5] = new THREE.MeshStandardMaterial({ map: tex, color: 0x929292, roughness: .5, metalness: .04 });
-    const spineMap = spineTexture(it.a.artist, it.a.title, dom);
-    it.mesh.material[0] = new THREE.MeshStandardMaterial({ map: spineMap, roughness: .6, metalness: .02 });
-    it.mesh.material[1] = it.mesh.material[0];
     it.dom = dom;
-    it.cover = tex;
     it.img = img;
+    it.stageSrc = safeStageCoverSrc(it.a, img, texSource);
+    try {
+      const tex = new THREE.Texture(texSource);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      try {
+        const maxA = renderer.capabilities.getMaxAnisotropy();
+        tex.anisotropy = maxA || 1;
+        tex.minFilter = THREE.LinearMipmapNearestFilter;
+        tex.magFilter = THREE.LinearFilter;
+        tex.generateMipmaps = true;
+        tex.wrapS = tex.wrapT = THREE.ClampToEdgeWrapping;
+      } catch (_) {}
+      tex.needsUpdate = true;
+      const old = it.mesh.material.slice();
+      it.mesh.material[4] = new THREE.MeshPhysicalMaterial({ map: tex, roughness: .3, metalness: .02, clearcoat: .5, clearcoatRoughness: .22 });
+      it.mesh.material[5] = new THREE.MeshStandardMaterial({ map: tex, color: 0x929292, roughness: .5, metalness: .04 });
+      const spineMap = spineTexture(it.a.artist, it.a.title, dom);
+      it.mesh.material[0] = new THREE.MeshStandardMaterial({ map: spineMap, roughness: .6, metalness: .02 });
+      it.mesh.material[1] = it.mesh.material[0];
+      it.cover = tex;
+      for (const m of old) { if (m && m !== EDGE_MAT && m.dispose) { try { m.dispose(); } catch (_) {} } }
+    } catch (_) {}
     // 若详情页已在展示这张专辑，原封面后到时同步更新大图和背景。
     try {
       if (pageAlbumIdx === i && stageCover) {
-        stageCover.src = img.src;
+        const nextSrc = it.stageSrc || safeStageCoverSrc(it.a, img, texSource);
+        if (nextSrc) stageCover.src = nextSrc;
         renderCover3D();   // 3D 封面盒同步换上刚解码完成的高清贴图
         page.style.setProperty('--vr', dom.r);
         page.style.setProperty('--vg', dom.g);
         page.style.setProperty('--vb', dom.b);
       }
     } catch (_) {}
-    for (const m of old) { if (m && m !== EDGE_MAT && m.dispose) { try { m.dispose(); } catch (_) {} } }
   }
 
   // 书脊先上色+竖排文字（只在被请求到时才做，避免 293 张一次性建画布）
@@ -1460,65 +1550,62 @@ async function mountWall(folium, container, session) {
     if (armRenderer) return true;
     try {
       armRenderer = new THREE.WebGLRenderer({ canvas: tonearm, antialias: !isMobileAw, alpha: true });
-    armRenderer.setPixelRatio(1);
-    armRenderer.setClearColor(0x000000, 0);
-    armRenderer.outputColorSpace = THREE.SRGBColorSpace;
-    armRenderer.toneMapping = THREE.ACESFilmicToneMapping;
-    armRenderer.toneMappingExposure = 1.05;
-    armScene = new THREE.Scene();
-    // 棚拍环境：程序化渐变 + 三条高光，让银杆出真实长条反光
-    const ec = document.createElement('canvas'); ec.width = 1024; ec.height = 512;
-    const ex = ec.getContext('2d');
-    const g = ex.createLinearGradient(0, 0, 0, 512);
-    g.addColorStop(0, '#6e747d'); g.addColorStop(.5, '#3a3f47'); g.addColorStop(1, '#181b20');
-    ex.fillStyle = g; ex.fillRect(0, 0, 1024, 512);
-    for (const [bx, bw] of [[170, 90], [500, 55], [820, 80]]) {
-      const lg = ex.createLinearGradient(bx - bw, 0, bx + bw, 0);
-      lg.addColorStop(0, 'rgba(255,255,255,0)');
-      lg.addColorStop(.5, 'rgba(255,255,255,.92)');
-      lg.addColorStop(1, 'rgba(255,255,255,0)');
-      ex.fillStyle = lg; ex.fillRect(bx - bw, 0, bw * 2, 512);
-    }
-    const envTex = new THREE.CanvasTexture(ec);
-    envTex.mapping = THREE.EquirectangularReflectionMapping;
-    envTex.colorSpace = THREE.SRGBColorSpace;
-    const pmrem = new THREE.PMREMGenerator(armRenderer);
-    armScene.environment = pmrem.fromEquirectangular(envTex).texture;
-    pmrem.dispose();
-    armScene.add(new THREE.AmbientLight(0xffffff, .6));
-    const key = new THREE.DirectionalLight(0xffffff, 2.0); key.position.set(-3, 6, 8); armScene.add(key);
-    const fill = new THREE.DirectionalLight(0xffffff, .9); fill.position.set(4, -2, 5); armScene.add(fill);
-    const silver = new THREE.MeshPhysicalMaterial({ color: 0xf0f2f4, metalness: 1, roughness: .16, clearcoat: .4, clearcoatRoughness: .2, envMapIntensity: 1.9 });
-    const black = new THREE.MeshStandardMaterial({ color: 0x141518, roughness: .78, metalness: .08 });
-    const blackSoft = new THREE.MeshStandardMaterial({ color: 0x1b1d21, roughness: .62, metalness: .12 });
-    armRes.push(silver, black, blackSoft);
-    const ORTHO_H = 9.2;
-    armCamera = new THREE.OrthographicCamera(-ORTHO_H * 400 / 760 / 2, ORTHO_H * 400 / 760 / 2, ORTHO_H / 2, -ORTHO_H / 2, .1, 100);
-    armCamera.position.set(0, 0, 10); armCamera.lookAt(0, 0, 0); armCamera.updateProjectionMatrix();
-    armGroup = new THREE.Group(); armGroup.position.set(0, 1.55, 0); armScene.add(armGroup);
-    const addArm = (geo, mat, x, y, z, rz) => {
-      const m = new THREE.Mesh(geo, mat); m.position.set(x, y, z || 0);
-      if (rz) m.rotation.z = rz; armGroup.add(m); armRes.push(geo); return m;
-    };
-    // 阶梯黑色转轴座（纤细化，位置不变）
-    addArm(new THREE.BoxGeometry(.60, .36, .35), black, .05, -.02);
-    addArm(new THREE.BoxGeometry(.34, .22, .29), blackSoft, -.19, .27, .02);
-    addArm(new THREE.BoxGeometry(.19, .09, .19), black, -.19, .47, .02);
-    // 顶端短套管 + 银色细杆 + 末端短套管（半径收细，沿杆方向位置不变以锁定落点）
-    addArm(new THREE.CylinderGeometry(.085, .085, .30, 24), black, .16, -.38);
-    addArm(new THREE.CylinderGeometry(.095, .095, 4.30, 28), silver, .16, -2.72);
-    addArm(new THREE.CylinderGeometry(.078, .078, .26, 24), black, .16, -4.99);
-    // 规整梯形唱头（缩小到 0.8 倍、下端平齐位置不变），左倾 -0.13；无外露长针
-    const hs = new THREE.Shape();
-    hs.moveTo(-.08, .272); hs.lineTo(.112, .272); hs.lineTo(.16, -.272); hs.lineTo(-.16, -.272); hs.closePath();
-    const hg = new THREE.ExtrudeGeometry(hs, { depth: .24, bevelEnabled: true, bevelThickness: .02, bevelSize: .02, bevelSegments: 2 });
-    hg.translate(0, 0, -.12);
-    addArm(hg, black, .16, -5.408, 0, -.13);
-    addArm(new THREE.BoxGeometry(.21, .145, .22), blackSoft, .16, -5.14, 0, -.13);
-    armRenderer.setSize(400, 760, false);
-    armGroup.rotation.z = armCur;
-    tonearm.style.display = '';
-    return true;
+      armRenderer.setPixelRatio(1);
+      armRenderer.setClearColor(0x000000, 0);
+      armRenderer.outputColorSpace = THREE.SRGBColorSpace;
+      armRenderer.toneMapping = THREE.ACESFilmicToneMapping;
+      armRenderer.toneMappingExposure = 1.05;
+      armScene = new THREE.Scene();
+      const ec = document.createElement('canvas'); ec.width = 1024; ec.height = 512;
+      const ex = ec.getContext('2d');
+      const g = ex.createLinearGradient(0, 0, 0, 512);
+      g.addColorStop(0, '#6e747d'); g.addColorStop(.5, '#3a3f47'); g.addColorStop(1, '#181b20');
+      ex.fillStyle = g; ex.fillRect(0, 0, 1024, 512);
+      for (const [bx, bw] of [[170, 90], [500, 55], [820, 80]]) {
+        const lg = ex.createLinearGradient(bx - bw, 0, bx + bw, 0);
+        lg.addColorStop(0, 'rgba(255,255,255,0)');
+        lg.addColorStop(.5, 'rgba(255,255,255,.92)');
+        lg.addColorStop(1, 'rgba(255,255,255,0)');
+        ex.fillStyle = lg; ex.fillRect(bx - bw, 0, bw * 2, 512);
+      }
+      const envTex = new THREE.CanvasTexture(ec);
+      envTex.mapping = THREE.EquirectangularReflectionMapping;
+      envTex.colorSpace = THREE.SRGBColorSpace;
+      const pmrem = new THREE.PMREMGenerator(armRenderer);
+      armScene.environment = pmrem.fromEquirectangular(envTex).texture;
+      envTex.dispose();
+      pmrem.dispose();
+      armScene.add(new THREE.AmbientLight(0xffffff, .6));
+      const key = new THREE.DirectionalLight(0xffffff, 2.0); key.position.set(-3, 6, 8); armScene.add(key);
+      const fill = new THREE.DirectionalLight(0xffffff, .9); fill.position.set(4, -2, 5); armScene.add(fill);
+      const silver = new THREE.MeshPhysicalMaterial({ color: 0xf0f2f4, metalness: 1, roughness: .16, clearcoat: .4, clearcoatRoughness: .2, envMapIntensity: 1.9 });
+      const black = new THREE.MeshStandardMaterial({ color: 0x141518, roughness: .78, metalness: .08 });
+      const blackSoft = new THREE.MeshStandardMaterial({ color: 0x1b1d21, roughness: .62, metalness: .12 });
+      armRes.push(silver, black, blackSoft);
+      const ORTHO_H = 9.2;
+      armCamera = new THREE.OrthographicCamera(-ORTHO_H * 400 / 760 / 2, ORTHO_H * 400 / 760 / 2, ORTHO_H / 2, -ORTHO_H / 2, .1, 100);
+      armCamera.position.set(0, 0, 10); armCamera.lookAt(0, 0, 0); armCamera.updateProjectionMatrix();
+      armGroup = new THREE.Group(); armGroup.position.set(0, 1.55, 0); armScene.add(armGroup);
+      const addArm = (geo, mat, x, y, z, rz) => {
+        const m = new THREE.Mesh(geo, mat); m.position.set(x, y, z || 0);
+        if (rz) m.rotation.z = rz; armGroup.add(m); armRes.push(geo); return m;
+      };
+      addArm(new THREE.BoxGeometry(.60, .36, .35), black, .05, -.02);
+      addArm(new THREE.BoxGeometry(.34, .22, .29), blackSoft, -.19, .27, .02);
+      addArm(new THREE.BoxGeometry(.19, .09, .19), black, -.19, .47, .02);
+      addArm(new THREE.CylinderGeometry(.085, .085, .30, 24), black, .16, -.38);
+      addArm(new THREE.CylinderGeometry(.095, .095, 4.30, 28), silver, .16, -2.72);
+      addArm(new THREE.CylinderGeometry(.078, .078, .26, 24), black, .16, -4.99);
+      const hs = new THREE.Shape();
+      hs.moveTo(-.08, .272); hs.lineTo(.112, .272); hs.lineTo(.16, -.272); hs.lineTo(-.16, -.272); hs.closePath();
+      const hg = new THREE.ExtrudeGeometry(hs, { depth: .24, bevelEnabled: true, bevelThickness: .02, bevelSize: .02, bevelSegments: 2 });
+      hg.translate(0, 0, -.12);
+      addArm(hg, black, .16, -5.408, 0, -.13);
+      addArm(new THREE.BoxGeometry(.21, .145, .22), blackSoft, .16, -5.14, 0, -.13);
+      armRenderer.setSize(400, 760, false);
+      armGroup.rotation.z = armCur;
+      tonearm.style.display = '';
+      return true;
     } catch (e) {
       folium.log.error('3D 唱臂初始化失败', String((e && e.message) || e));
       tonearm.style.display = 'none';
@@ -1604,6 +1691,7 @@ async function mountWall(folium, container, session) {
   let coverMotion = null;                 // { start }：进入详情页后从斜置插值到正面
   const COVER_MOTION_MS = 560;
   function ensureCoverLayer() {
+    if (isMobileAw) return false;
     if (coverRenderer) return true;
     try {
       coverRenderer = new THREE.WebGLRenderer({ canvas: cover3d, antialias: true, alpha: true });
@@ -2035,8 +2123,13 @@ async function mountWall(folium, container, session) {
     setArm(false, false);   // 进专辑先停转，点歌 / 开始播放后才落臂
     lastPlayState = readPlayState();   // 以打开瞬间为基准，避免替换队列时误判为手动暂停
 
-    // 封面：优先用已加载的原图；失败则退到程序生成的占位图
-    const src = (it && it.img && it.img.src) || a.cover || '';
+    // 封面：优先用已加载的原图；尚未载入则立即主动触发 requestCover(i) 补拉原图
+    if (it && (!it.cover || !it.img)) {
+      it.tried = false;
+      requestCover(i);
+    }
+    const safeImgSrc = (it && it.img && it.img.src && !String(it.img.src).startsWith('blob:')) ? it.img.src : '';
+    const src = (it && it.stageSrc) || a.cover || safeImgSrc || '';
     const fallback = placeholderDataURL(i);
     const useFallback = () => {
       stageCover.onerror = null;
@@ -2167,10 +2260,11 @@ async function mountWall(folium, container, session) {
     requestAnimationFrame(() => {
       switchView(true);   // 先让详情页 display:flex 生效并启动交叉淡入淡出
       fitArm();           // 详情页布局生效后再定位唱臂画布
-      ensureCoverLayer(); // 详情页画布就绪；封面盒复用墙上同一只 mesh
-      coverMotion = { start: performance.now() };
-      cover3d.style.opacity = '1';
-      renderCover3D();
+      if (ensureCoverLayer()) { // 桌面端复用墙上同一只 mesh；移动端直接使用 .aw-stage-cover 避免跨 WebGL 上下文报错
+        coverMotion = { start: performance.now() };
+        cover3d.style.opacity = '1';
+        renderCover3D();
+      }
     });
   }
 
@@ -2401,7 +2495,7 @@ async function mountWall(folium, container, session) {
   }
   on(el, 'pointerdown', e => {
     dragging = true; moved = false; flingVel = 0;
-    edgeBack = e.clientX <= 28;
+    edgeBack = !isMobileAw && e.clientX <= 28;
     startX = lastX = e.clientX; startTarget = target; velocity = 0; lastTime = performance.now();
     try { el.setPointerCapture(e.pointerId); } catch (_) {}
   });
@@ -2456,6 +2550,13 @@ async function mountWall(folium, container, session) {
     }
   });
   on(el, 'pointercancel', () => { dragging = false; edgeBack = false; });
+  on(el, 'webglcontextlost', (e) => { e.preventDefault(); }, false);
+  on(el, 'webglcontextrestored', () => {
+    for (let i = 0; i < items.length; i++) {
+      if (items[i]) { items[i].cover = null; items[i].tried = false; }
+    }
+    fitCamera();
+  }, false);
   on(el, 'wheel', e => {
     e.preventDefault(); closeFace();
     setTarget(target + (e.deltaY > 0 ? 1 : -1) * (Math.abs(e.deltaY) > 60 ? 2 : 1));
@@ -2530,6 +2631,7 @@ async function mountWall(folium, container, session) {
   function animateArm() {
     if (disposed || !armRenderer || page.style.display !== 'flex') { armRaf = 0; return; }
     armRaf = requestAnimationFrame(animateArm);
+    if (document.hidden) return;
     armCur += (armTarget - armCur) * .12;
     armGroup.rotation.z = armCur;
     armRenderer.render(armScene, armCamera);
@@ -2543,6 +2645,7 @@ async function mountWall(folium, container, session) {
     // 根节点被外部移除（切页/清理/残留回收）→ 自动结束渲染循环并完整释放
     if (!root.isConnected) { baseDispose(); return; }
     raf = requestAnimationFrame(animate);
+    if (document.hidden || root.clientWidth <= 0 || root.clientHeight <= 0) return;
 
     // 播放列表为空：显示空状态提示，不跑依赖专辑的环形计算（避免 N=0 除零）。
     if (N === 0) {
@@ -2621,13 +2724,17 @@ async function mountWall(folium, container, session) {
         countEl.textContent = `${String(shown + 1).padStart(2, '0')} / ${N}`;
       }
       const dom = items[shown] && items[shown].dom;
-      if (dom) tintTarget = new THREE.Color('#' + dom.hex).multiplyScalar(.55 + (1 - dom.sat) * .18);
+      if (dom) {
+        const tintHex = dom.hex && String(dom.hex).startsWith('#') ? String(dom.hex) : '#' + (dom.hex || '161a1c');
+        tintTarget = new THREE.Color(tintHex).multiplyScalar(.55 + (1 - (dom.sat ?? 0.3)) * .18);
+      }
     }
     tintCur.lerp(tintTarget, .035);
     tintLight.color.copy(tintCur).multiplyScalar(1.8);
     // 页面背景跟随宿主系统主题（.aw-root 的 var(--bg-color)），不再叠加封面主色光晕。
 
     renderer.render(scene, camera);
+    if (wallSr) wallSr.capture();
     // 详情页开着时逐帧渲染封面画布：同一个 mesh 临时借到详情场景做位姿运动，
     // 渲染完立刻还回墙 group（renderCover3D 内部完成借还），墙上始终不缺盒子。
     if (coverRenderer && page.style.display === 'flex') renderCover3D();
@@ -2657,6 +2764,7 @@ async function mountWall(folium, container, session) {
     disposeArmLayer();
     try { renderer.forceContextLoss(); } catch (_) {}
     try { renderer.dispose(); } catch (_) {}
+    if (wallSr) { try { wallSr.dispose(); } catch (_) {} wallSr = null; }
     if (renderer.domElement.parentNode) renderer.domElement.remove();
     if (coverRenderer) { try { coverRenderer.forceContextLoss(); } catch (_) {} try { coverRenderer.dispose(); } catch (_) {} coverRenderer = null; }
     baseDispose();

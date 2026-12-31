@@ -103,7 +103,20 @@ export async function handleBiliMvRpc(name: string, args: unknown[]): Promise<un
         return { loggedIn: false, mid: 0, uname: '', vip: false, qualityLimit: '720p' };
     }
     if (name === 'cacheStats') return { count: 0, bytes: 0, maxBytes: 0, dir: 'mobile' };
-    if (name === 'clearCache' || name === 'removeCache') return { ok: true, removed: 0 };
+    if (name === 'clearCache' || name === 'removeCache' || name === 'signOut') return { ok: true, removed: 0 };
+    if (name === 'mvPreview') {
+        const req = (args[0] && typeof args[0] === 'object') ? (args[0] as { query?: string; title?: string; artist?: string }) : {};
+        const kw = String(req.query || `${req.title || ''} ${req.artist || ''}`).trim();
+        const hits = kw ? await searchBiliCandidates(kw) : [];
+        const hit = hits[0];
+        return {
+            ok: true,
+            cover: hit?.cover || '',
+            bvid: hit?.bvid || '',
+            title: hit?.title || '',
+            durationText: hit?.durationText || '',
+        };
+    }
     if (name === 'qrGenerate' || name === 'qrPoll') {
         return { ok: false, error: '移动端 MV 暂支持免登录 B站 HTML5 播放，无需扫码' };
     }

@@ -5,7 +5,10 @@ import { zlib, BusinessError } from '@kit.BasicServicesKit';
 
 export interface MobileModManifestSource {
   id: string;
+  name?: string | Record<string, string>;
   displayName?: string | Record<string, string>;
+  requires?: string[];
+  keepForMatching?: boolean;
 }
 
 export interface MobileModManifest {
@@ -18,6 +21,7 @@ export interface MobileModManifest {
   main?: string;
   permissions?: string[];
   kind?: string;
+  defaultEnabled?: boolean;
   folium?: number;
   experimental?: string[];
   embedOrigins?: string[];
@@ -27,7 +31,10 @@ export interface MobileModManifest {
 export interface MobileModSourceEntry {
   localId: string;
   id: string;
+  name?: string;
   state: string;
+  requires?: string[];
+  keepForMatching?: boolean;
 }
 
 export interface MobileModEntry {
@@ -60,6 +67,7 @@ interface BuiltinModIndexItem {
   hasMain?: boolean;
   permissions?: string[];
   kind?: string;
+  defaultEnabled?: boolean;
   folium?: number;
   experimental?: string[];
   embedOrigins?: string[];
@@ -121,6 +129,25 @@ const MOBILE_DEFAULT_OFF_MODS: string[] = [
   'kuwo-music',
   'youtube-music-plus',
 ];
+const DESKTOP_ONLY_OFF_MODS: string[] = [
+  'remote-window-kit',
+  'transparent-mov-export',
+  'just-enough-setting-steam',
+  'workbuddy-bridge',
+];
+const OBSOLETE_REMOVED_MODS: string[] = [
+  'sample-progress-bar',
+  'kugou-mv-cinema',
+];
+const MOBILE_PROTECTED_BUILTIN_MODS: string[] = [
+  'album-wall-folia',
+  'folia-wallpaper-enhanced',
+  'particles3d',
+  'sonic-bg',
+  'antialias-ssaa-msaa',
+  'spectrum-visualizer',
+  'ohos-hw-center',
+];
 const MAX_FILE_CACHE_BYTES = 256 * 1024;
 const MAX_FILE_CACHE_ENTRIES = 64;
 
@@ -175,12 +202,34 @@ export class MobileModStore {
     if (prevVersion === idx.bundleVersion) return;
 
     // Remove stale disk copies for mods now shipped cleanly inside rawfile/mobile-mods
-    // while preserving registry.json (user toggle preferences) and user-only mods!
+    // and obsolete deleted mods, and reset builtin registry entries to tablet-aligned defaults
+    // while preserving any non-builtin user-installed mod entries!
+    const builtinIdSet = new Set<string>();
+    const reg = this.readRegistry();
+    const nextEnabled: Record<string, boolean> = {};
     for (let i = 0; i < idx.mods.length; i++) {
-      const id = idx.mods[i].id;
+      const b = idx.mods[i];
+      const id = b.id;
       if (!id || id.indexOf('/') >= 0 || id.indexOf('..') >= 0) continue;
+      builtinIdSet.add(id);
       this.removeDirRecursive(`${this.modsDir}/${id}`);
+      if (b.defaultEnabled !== undefined) {
+        nextEnabled[id] = b.defaultEnabled === true;
+      } else {
+        nextEnabled[id] = MOBILE_DEFAULT_OFF_MODS.indexOf(id) < 0;
+      }
     }
+    for (let i = 0; i < OBSOLETE_REMOVED_MODS.length; i++) {
+      this.removeDirRecursive(`${this.modsDir}/${OBSOLETE_REMOVED_MODS[i]}`);
+    }
+    const prevKeys = Object.keys(reg.enabled);
+    for (let i = 0; i < prevKeys.length; i++) {
+      const k = prevKeys[i];
+      if (!builtinIdSet.has(k) && OBSOLETE_REMOVED_MODS.indexOf(k) < 0) {
+        nextEnabled[k] = reg.enabled[k];
+      }
+    }
+    this.writeRegistry({ enabled: nextEnabled });
     try {
       const f = fs.openSync(versionFile, fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.WRITE_ONLY);
       fs.writeSync(f.fd, idx.bundleVersion);
@@ -336,9 +385,12 @@ export class MobileModStore {
         const b = this.builtinIndex.mods[i];
         if (!b || !b.id) continue;
         const explicit = reg.enabled[b.id];
-        const enabled = explicit !== undefined ? explicit !== false : (MOBILE_DEFAULT_OFF_MODS.indexOf(b.id) < 0);
+        const enabled = explicit !== undefined
+          ? explicit !== false
+          : (b.defaultEnabled !== undefined ? b.defaultEnabled === true : (MOBILE_DEFAULT_OFF_MODS.indexOf(b.id) < 0));
         const clientFile = b.client ?? '';
         const hasMain = b.hasMain === true;
+        const isSource = b.kind === 'source' || (Array.isArray(b.sources) && b.sources.length > 0);
         const entry: MobileModEntry = {
           id: b.id,
           name: b.name || b.id,
@@ -354,7 +406,7 @@ export class MobileModStore {
           folium: typeof b.folium === 'number' ? b.folium : 1,
           experimental: Array.isArray(b.experimental) ? b.experimental : [],
           embedOrigins: Array.isArray(b.embedOrigins) ? b.embedOrigins : [],
-          kind: b.kind === 'source' ? 'source' : 'standard',
+          kind: isSource ? 'source' : 'standard',
           sources: Array.isArray(b.sources) ? b.sources : undefined,
           builtin: true,
         };
@@ -381,9 +433,13 @@ export class MobileModStore {
             ? m.sources.map((s: MobileModManifestSource): MobileModSourceEntry => ({
                 localId: s.id,
                 id: `${m.id}:${s.id}`,
+                name: pickLocaleText(s.name ?? s.displayName, s.id),
                 state: 'enabled',
+                requires: Array.isArray(s.requires) ? s.requires : [],
+                keepForMatching: Boolean(s.keepForMatching),
               }))
             : undefined;
+          const isDiskSource = m.kind === 'source' || (Array.isArray(m.sources) && m.sources.length > 0);
           const entry: MobileModEntry = {
             id: m.id,
             name: pickLocaleText(m.name, m.id),
@@ -399,7 +455,7 @@ export class MobileModStore {
             folium: typeof m.folium === 'number' ? m.folium : 1,
             experimental: Array.isArray(m.experimental) ? m.experimental : [],
             embedOrigins: Array.isArray(m.embedOrigins) ? m.embedOrigins : [],
-            kind: m.kind === 'source' ? 'source' : 'standard',
+            kind: isDiskSource ? 'source' : 'standard',
             sources: mappedSources,
             builtin: byId.has(m.id),
           };
@@ -649,6 +705,12 @@ export class MobileModStore {
           // ignore malformed manifest
         }
       }
+      if (MOBILE_PROTECTED_BUILTIN_MODS.indexOf(mod.id) >= 0) {
+        // Keep mobile-patched built-in files intact; only sync enabled switch
+        reg.enabled[mod.id] = mod.enabled !== false;
+        imported += 1;
+        continue;
+      }
       const targetDir = `${this.modsDir}/${mod.id}`;
       this.removeDirRecursive(targetDir);
       this.ensureDir(targetDir);
@@ -680,13 +742,29 @@ export class MobileModStore {
           }
         }
       }
-      reg.enabled[mod.id] = MOBILE_DEFAULT_OFF_MODS.indexOf(mod.id) >= 0 ? false : (mod.enabled !== false);
+      reg.enabled[mod.id] = mod.enabled !== false;
       imported += 1;
     }
     this.writeRegistry(reg);
     this.clearFileCache();
     const okRes: MobileModBundleImportResult = { ok: true, imported };
     return okRes;
+  }
+
+  syncModStates(enabledMap: Record<string, boolean>): MobileModEntry[] {
+    const reg = this.readRegistry();
+    const keys = enabledMap ? Object.keys(enabledMap) : [];
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      if (!k || k.indexOf('/') >= 0 || k.indexOf('..') >= 0) continue;
+      if (DESKTOP_ONLY_OFF_MODS.indexOf(k) >= 0) {
+        reg.enabled[k] = false;
+      } else {
+        reg.enabled[k] = enabledMap[k] !== false;
+      }
+    }
+    this.writeRegistry(reg);
+    return this.listMods();
   }
 
   readModFile(modId: string, relPath: string): ArrayBuffer | null {

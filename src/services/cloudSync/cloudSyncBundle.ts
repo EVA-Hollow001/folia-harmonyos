@@ -116,13 +116,32 @@ const getMobileBridge = () => (
     typeof window !== 'undefined'
         ? (window as unknown as {
             foliaMobile?: {
+                listMobileMods?: () => Promise<Array<{ id: string; version: string; builtin?: boolean; enabled: boolean }>>;
                 exportMobileModsBundle?: () => Promise<PureModBundleEntry[]>;
                 importMobileModsBundle?: (mods: PureModBundleEntry[]) => Promise<{ ok: boolean; imported: number }>;
+                syncMobileModStates?: (enabledMap: Record<string, boolean>) => Promise<unknown>;
                 vaultSet?: (key: string, value: string) => Promise<boolean>;
             };
         }).foliaMobile
         : undefined
 );
+
+const MOBILE_PROTECTED_BUILTIN_IDS = new Set([
+    'album-wall-folia',
+    'folia-wallpaper-enhanced',
+    'particles3d',
+    'sonic-bg',
+    'antialias-ssaa-msaa',
+    'spectrum-visualizer',
+    'ohos-hw-center',
+]);
+
+const MOBILE_DESKTOP_ONLY_OFF_IDS = new Set([
+    'remote-window-kit',
+    'transparent-mov-export',
+    'just-enough-setting-steam',
+    'workbuddy-bridge',
+]);
 
 export function detectSyncPlatform(): FoliaCloudSyncSnapshot['sourcePlatform'] {
     if (getMobileBridge()?.exportMobileModsBundle) return 'openharmony-mobile';
@@ -417,24 +436,111 @@ export async function importCloudSyncSnapshot(
         }
     } else if (mobile?.importMobileModsBundle) {
         const candidates = Array.isArray(snap.modPackages) && snap.modPackages.length > 0 ? snap.modPackages : (snap.pureMods || []);
-        const pureOnly = candidates.filter((m) => {
-            if (m.hasMain) {
-                skippedDesktopMods += 1;
-                return false;
+        const existingMap = new Map<string, { version: string; builtin: boolean }>();
+        try {
+            const curMods = (await mobile.listMobileMods?.()) ?? [];
+            for (const cm of curMods) {
+                if (cm && cm.id) existingMap.set(cm.id, { version: String(cm.version || ''), builtin: cm.builtin === true });
             }
-            return true;
-        });
-        if (pureOnly.length > 0) {
-            onProgress?.(`正在导入 ${pureOnly.length} 个纯前端模组…`);
-            try {
-                const res = await mobile.importMobileModsBundle(pureOnly);
-                if (res && res.ok) {
-                    importedMods = Number(res.imported || 0);
-                    void notifyMobileModsReload();
+        } catch {
+            // non-fatal
+        }
+
+        const desiredStates: Record<string, boolean> = {};
+        const msEnabled = (snap.modSystem as { mods?: { enabled?: Record<string, { enabled?: boolean }> } } | null)?.mods?.enabled;
+        if (msEnabled && typeof msEnabled === 'object') {
+            for (const [id, st] of Object.entries(msEnabled)) {
+                if (st && typeof st.enabled === 'boolean') {
+                    desiredStates[id] = MOBILE_DESKTOP_ONLY_OFF_IDS.has(id) ? false : st.enabled;
                 }
-            } catch {
-                // non-fatal
             }
+        }
+        if (Array.isArray(snap.modsCatalog)) {
+            for (const cat of snap.modsCatalog) {
+                if (cat && cat.id && typeof cat.enabled === 'boolean') {
+                    desiredStates[cat.id] = MOBILE_DESKTOP_ONLY_OFF_IDS.has(cat.id) ? false : cat.enabled;
+                }
+            }
+        }
+
+        for (let i = 0; i < candidates.length; i++) {
+            const m = candidates[i];
+            if (!m || !m.id) continue;
+            let hasClient = !m.hasMain;
+            if (!hasClient && m.files && typeof m.files['mod.json'] === 'string' && !m.files['mod.json'].startsWith('b64:')) {
+                try {
+                    const mf = JSON.parse(m.files['mod.json']) as { client?: string };
+                    hasClient = Boolean(mf.client);
+                } catch {
+                    hasClient = false;
+                }
+            }
+            if (!hasClient) {
+                skippedDesktopMods += 1;
+                continue;
+            }
+            desiredStates[m.id] = MOBILE_DESKTOP_ONLY_OFF_IDS.has(m.id) ? false : (m.enabled !== false);
+            const existing = existingMap.get(m.id);
+            if (MOBILE_PROTECTED_BUILTIN_IDS.has(m.id) || (existing && existing.builtin && existing.version === String(m.version || ''))) {
+                importedMods += 1;
+                continue;
+            }
+            let approxLen = 0;
+            try { approxLen = JSON.stringify(m).length; } catch { approxLen = Infinity; }
+            if (approxLen > 3 * 1024 * 1024) {
+                marketFailedMods.push(`${m.id}: 体积超过移动端单包上限，保留内置版本`);
+                continue;
+            }
+            onProgress?.(`正在同步模组 ${m.id} (${i + 1}/${candidates.length})…`);
+            try {
+                const res = await mobile.importMobileModsBundle([m]);
+                if (res && res.ok) {
+                    importedMods += Number(res.imported || 0);
+                }
+            } catch (err) {
+                console.warn('[cloudSync] failed to import mobile mod:', m.id, err);
+            }
+        }
+
+        // Restore small JSON mod config files into mobile mod storage + vault
+        const modDataBucket = snap.modsData?.['mods-data'];
+        if (modDataBucket && typeof modDataBucket === 'object') {
+            for (const [rel, rawContent] of Object.entries(modDataBucket)) {
+                if (typeof rawContent !== 'string' || rawContent.startsWith('b64:') || rawContent.length > 256 * 1024) continue;
+                const lower = rel.toLowerCase();
+                if (!lower.endsWith('.json')) continue;
+                const slash = rel.indexOf('/');
+                if (slash <= 0) continue;
+                const modId = rel.slice(0, slash);
+                const fname = rel.slice(slash + 1);
+                if (fname.includes('/')) continue;
+                if (!/(storage|config|settings|prefs)\.json$/i.test(fname)) continue;
+                try {
+                    const parsed = JSON.parse(rawContent) as unknown;
+                    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                        const storeKey = `folia_mod_storage_${modId}`;
+                        const existingRaw = localStorage.getItem(storeKey);
+                        const merged = existingRaw
+                            ? { ...(JSON.parse(existingRaw) as Record<string, unknown>), ...(parsed as Record<string, unknown>) }
+                            : parsed;
+                        const serialized = JSON.stringify(merged);
+                        try { localStorage.setItem(storeKey, serialized); } catch { /* quota fallback */ }
+                        if (mobileBridgeForVault?.vaultSet) {
+                            await mobileBridgeForVault.vaultSet(storeKey, serialized).catch(() => undefined);
+                        }
+                        restoredDataFiles += 1;
+                    }
+                } catch {
+                    // skip non-JSON or malformed config
+                }
+            }
+        }
+
+        try {
+            await mobile.syncMobileModStates?.(desiredStates);
+            void notifyMobileModsReload();
+        } catch {
+            // non-fatal
         }
     }
 

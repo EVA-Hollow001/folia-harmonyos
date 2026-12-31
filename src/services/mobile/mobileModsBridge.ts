@@ -20,7 +20,7 @@ interface MobileModEntry {
     experimental?: string[];
     embedOrigins?: string[];
     kind?: string;
-    sources?: Array<{ localId: string; id: string; state: string }>;
+    sources?: Array<{ localId: string; id: string; name?: string; state: string; requires?: string[]; keepForMatching?: boolean }>;
 }
 
 interface MobileModsNativeBridge {
@@ -102,10 +102,10 @@ function toRuntimeInfo(m: MobileModEntry): ModRuntimeInfo {
             ? m.sources.map((s) => ({
                 localId: s.localId,
                 id: s.id,
-                name: s.localId,
+                name: s.name || s.localId,
                 state: (s.state === 'disabled' ? 'disabled' : 'enabled') as 'enabled' | 'disabled',
-                requires: [],
-                keepForMatching: false,
+                requires: Array.isArray(s.requires) ? s.requires : [],
+                keepForMatching: Boolean(s.keepForMatching),
                 takeover: false,
             }))
             : [],

@@ -141,6 +141,9 @@ interface HttpResult {
     headers?: Record<string, string>;
     body: string;
     isBase64?: boolean;
+    blobUrl?: string;
+    rawBytes?: Uint8Array;
+    byteLength?: number;
     error?: string;
 }
 
@@ -189,10 +192,13 @@ async function cloudHttp(url: string, init: CloudHttpInit): Promise<HttpResult> 
                 timeoutMs?: number;
                 followRedirects?: boolean;
                 allowSelfSigned?: boolean;
+                streamToBlob?: boolean;
+                preferBlobUrl?: boolean;
             }) => Promise<HttpResult>;
         };
     }).foliaMobile;
     if (mobile?.httpFetch) {
+        const wantBlob = init.responseType === 'base64';
         const res = await mobile.httpFetch({
             url,
             method: init.method ?? 'GET',
@@ -203,7 +209,22 @@ async function cloudHttp(url: string, init: CloudHttpInit): Promise<HttpResult> 
             timeoutMs: init.timeoutMs ?? 120000,
             followRedirects: init.followRedirects,
             allowSelfSigned: init.allowSelfSigned !== false,
+            ...(wantBlob ? { streamToBlob: true, preferBlobUrl: true } : {}),
         });
+        if (res.blobUrl) {
+            try {
+                const r = await fetch(res.blobUrl);
+                const ab = await r.arrayBuffer();
+                return { ...res, headers: normalizeRespHeaders(res.headers), rawBytes: new Uint8Array(ab) };
+            } catch (err) {
+                return {
+                    ...res,
+                    ok: false,
+                    headers: normalizeRespHeaders(res.headers),
+                    error: `读取本地同步缓存失败: ${err instanceof Error ? err.message : String(err)}`,
+                };
+            }
+        }
         return { ...res, headers: normalizeRespHeaders(res.headers) };
     }
 
@@ -254,8 +275,22 @@ function basicAuthHeader(user: string, pass: string): string {
 
 function joinUrl(base: string, rel: string): string {
     const b = base.trim().replace(/\/+$/, '');
-    const r = rel.trim().startsWith('/') ? rel.trim() : `/${rel.trim()}`;
-    return `${b}${r}`;
+    const encodedRel = rel
+        .trim()
+        .replace(/^\/+/, '')
+        .split('/')
+        .filter(Boolean)
+        .map((seg) => {
+            try { return encodeURIComponent(decodeURIComponent(seg)); } catch { return encodeURIComponent(seg); }
+        })
+        .join('/');
+    return encodedRel ? `${b}/${encodedRel}` : b;
+}
+
+function extractResponseBytes(res: HttpResult): Uint8Array | null {
+    if (res.rawBytes && res.rawBytes.length > 0) return res.rawBytes;
+    if (res.body && res.body.length > 0) return base64ToBytes(res.body);
+    return null;
 }
 
 function remoteFileName(remotePath: string): string {
@@ -547,8 +582,10 @@ async function downloadFromBaidu(token: string, remotePath: string): Promise<{ o
         responseType: 'base64',
         timeoutMs: 180000,
     });
-    if (!dlRes.ok || !dlRes.body) return { ok: false, message: `百度网盘下载失败: HTTP ${dlRes.status}` };
-    return { ok: true, bytes: base64ToBytes(dlRes.body), message: '百度网盘拉取成功' };
+    if (!dlRes.ok) return { ok: false, message: `百度网盘下载失败: HTTP ${dlRes.status} ${dlRes.error || ''}`.trim() };
+    const baiduBytes = extractResponseBytes(dlRes);
+    if (!baiduBytes) return { ok: false, message: '百度网盘下载响应为空' };
+    return { ok: true, bytes: baiduBytes, message: '百度网盘拉取成功' };
 }
 
 // ---- 夸克网盘 Cookie 真实上传 / 下载 ----
@@ -703,8 +740,10 @@ async function downloadFromQuark(cookie: string, remotePath: string): Promise<{ 
         responseType: 'base64',
         timeoutMs: 180000,
     });
-    if (!fileRes.ok || !fileRes.body) return { ok: false, message: `夸克下载失败: HTTP ${fileRes.status}` };
-    return { ok: true, bytes: base64ToBytes(fileRes.body), message: '夸克网盘拉取成功' };
+    if (!fileRes.ok) return { ok: false, message: `夸克下载失败: HTTP ${fileRes.status} ${fileRes.error || ''}`.trim() };
+    const quarkBytes = extractResponseBytes(fileRes);
+    if (!quarkBytes) return { ok: false, message: '夸克下载响应为空' };
+    return { ok: true, bytes: quarkBytes, message: '夸克网盘拉取成功' };
 }
 
 // ---- 115 开放平台 Bearer Token 真实上传 / 下载 ----
@@ -811,8 +850,10 @@ async function downloadFrom115(token: string, remotePath: string): Promise<{ ok:
     const dlUrl = firstKey ? metaJson?.data?.[firstKey]?.url?.url : '';
     if (!dlUrl) return { ok: false, message: '115 未返回下载地址' };
     const fileRes = await cloudHttp(dlUrl, { method: 'GET', responseType: 'base64', timeoutMs: 180000 });
-    if (!fileRes.ok || !fileRes.body) return { ok: false, message: `115 下载失败: HTTP ${fileRes.status}` };
-    return { ok: true, bytes: base64ToBytes(fileRes.body), message: '115 网盘拉取成功' };
+    if (!fileRes.ok) return { ok: false, message: `115 下载失败: HTTP ${fileRes.status} ${fileRes.error || ''}`.trim() };
+    const p115Bytes = extractResponseBytes(fileRes);
+    if (!p115Bytes) return { ok: false, message: '115 下载响应为空' };
+    return { ok: true, bytes: p115Bytes, message: '115 网盘拉取成功' };
 }
 
 export async function uploadCloudSync(
@@ -930,13 +971,30 @@ export async function downloadCloudSync(
         onProgress?.('WebDAV：正在拉取全量快照…');
         const headers: Record<string, string> = {};
         if (cfg.webdavUser) headers.Authorization = basicAuthHeader(cfg.webdavUser, cfg.webdavPass);
-        let res = await cloudHttp(joinUrl(cfg.webdavUrl, cfg.remotePath), { method: 'GET', headers, responseType: 'base64', timeoutMs: 180000 });
-        if (res.status === 404 && cfg.remotePath.endsWith('.gz')) {
-            const legacyPath = '/FoliaSync/folia-sync.json';
-            res = await cloudHttp(joinUrl(cfg.webdavUrl, legacyPath), { method: 'GET', headers, responseType: 'base64', timeoutMs: 180000 });
+        const tryPaths: string[] = [cfg.remotePath];
+        const cleanBase = cfg.webdavUrl.trim().replace(/\/+$/, '');
+        const cleanRemote = cfg.remotePath.trim();
+        if (/\/FoliaSync$/i.test(cleanBase) && /^\/?FoliaSync\//i.test(cleanRemote)) {
+            tryPaths.push(cleanRemote.replace(/^\/?FoliaSync/i, ''));
         }
-        if (!res.ok || !res.body) return { ok: false, message: `WebDAV 拉取失败: HTTP ${res.status}` };
-        return parseBytes(base64ToBytes(res.body), 'WebDAV 拉取成功');
+        if (cleanRemote.endsWith('.gz')) {
+            tryPaths.push('/FoliaSync/folia-sync.json');
+            if (/\/FoliaSync$/i.test(cleanBase)) tryPaths.push('/folia-sync.json');
+        }
+        let res: HttpResult = { ok: false, status: 0, body: '', error: '未发起请求' };
+        for (let i = 0; i < tryPaths.length; i++) {
+            res = await cloudHttp(joinUrl(cfg.webdavUrl, tryPaths[i]), {
+                method: 'GET',
+                headers,
+                responseType: 'base64',
+                timeoutMs: 180000,
+            });
+            if (res.ok || res.status !== 404) break;
+        }
+        if (!res.ok) return { ok: false, message: `WebDAV 拉取失败: HTTP ${res.status} ${res.error || ''}`.trim() };
+        const bytes = extractResponseBytes(res);
+        if (!bytes) return { ok: false, message: 'WebDAV 返回空文件' };
+        return parseBytes(bytes, 'WebDAV 拉取成功');
     }
 
     if (cfg.provider === 'huaweicloud-obs') {
@@ -963,8 +1021,10 @@ export async function downloadCloudSync(
             const sig2 = await hmacSha1Base64(cfg.obsSecretKey, `GET\n\n\n${date}\n${leg.canonicalResource}`);
             res = await cloudHttp(leg.url, { method: 'GET', headers: { Date: date, Authorization: `OBS ${cfg.obsAccessKey}:${sig2}` }, responseType: 'base64', timeoutMs: 180000 });
         }
-        if (!res.ok || !res.body) return { ok: false, message: `华为云 OBS 拉取失败: HTTP ${res.status}` };
-        return parseBytes(base64ToBytes(res.body), '华为云 OBS 拉取成功');
+        if (!res.ok) return { ok: false, message: `华为云 OBS 拉取失败: HTTP ${res.status} ${res.error || ''}`.trim() };
+        const obsBytes = extractResponseBytes(res);
+        if (!obsBytes) return { ok: false, message: '华为云 OBS 返回空文件' };
+        return parseBytes(obsBytes, '华为云 OBS 拉取成功');
     }
 
     if (cfg.provider === 's3') {
@@ -978,8 +1038,10 @@ export async function downloadCloudSync(
         } catch (err) {
             return { ok: false, message: `S3 地址格式无效：${err instanceof Error ? err.message : String(err)}` };
         }
-        if (!res.ok || !res.body) return { ok: false, message: `S3 拉取失败: HTTP ${res.status}` };
-        return parseBytes(base64ToBytes(res.body), 'S3 拉取成功');
+        if (!res.ok) return { ok: false, message: `S3 拉取失败: HTTP ${res.status} ${res.error || ''}`.trim() };
+        const s3Bytes = extractResponseBytes(res);
+        if (!s3Bytes) return { ok: false, message: 'S3 返回空文件' };
+        return parseBytes(s3Bytes, 'S3 拉取成功');
     }
 
     if (cfg.provider === 'lan') {
@@ -992,8 +1054,9 @@ export async function downloadCloudSync(
             responseType: 'base64',
             timeoutMs: 120000,
         });
-        if (!res.ok || !res.body) return { ok: false, message: `从平板拉取失败: HTTP ${res.status} ${res.error || ''}`.trim() };
-        const bytes = base64ToBytes(res.body);
+        if (!res.ok) return { ok: false, message: `从平板拉取失败: HTTP ${res.status} ${res.error || ''}`.trim() };
+        const bytes = extractResponseBytes(res);
+        if (!bytes) return { ok: false, message: '平板返回空响应' };
         if (bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b) {
             return parseBytes(bytes, '从平板拉取成功');
         }

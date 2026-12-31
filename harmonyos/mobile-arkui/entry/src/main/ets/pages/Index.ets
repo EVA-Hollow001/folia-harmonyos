@@ -20,6 +20,7 @@ const APP_ORIGIN = 'https://folia.local';
 const LOCAL_AUDIO_PREFIX = 'https://folia.local/local-audio/';
 const MOBILE_MEDIA_PREFIX = 'https://folia.local/mobile-media/';
 const MOBILE_MODS_PREFIX = 'https://folia.local/mobile-mods/';
+const MOBILE_BLOB_PREFIX = 'https://folia.local/mobile-blob/';
 
 const MIME_MAP: Record<string, string> = {
   'html': 'text/html',
@@ -393,6 +394,24 @@ struct Index {
     if (url.startsWith(MOBILE_MEDIA_PREFIX)) {
       return this.handleMobileMediaRequest(url, headers);
     }
+    if (url.startsWith(MOBILE_BLOB_PREFIX) && this.bridge) {
+      const token = url.substring(MOBILE_BLOB_PREFIX.length).split('?')[0].split('#')[0];
+      const buf = this.bridge.readHttpBlob(token);
+      if (buf) {
+        const resp = new WebResourceResponse();
+        resp.setResponseData(buf);
+        resp.setResponseMimeType('application/octet-stream');
+        resp.setResponseCode(200);
+        resp.setReasonMessage('OK');
+        resp.setResponseHeader([
+          { headerKey: 'Content-Length', headerValue: String(buf.byteLength) },
+          { headerKey: 'Cache-Control', headerValue: 'no-store' },
+          { headerKey: 'Access-Control-Allow-Origin', headerValue: '*' },
+        ]);
+        return resp;
+      }
+      return null;
+    }
     if (url.startsWith(MOBILE_MODS_PREFIX) && this.bridge) {
       const rest = url.substring(MOBILE_MODS_PREFIX.length).split('?')[0].split('#')[0];
       const slash = rest.indexOf('/');
@@ -575,7 +594,12 @@ struct Index {
                   installMobileModZip: 1,
                   installMobileModFromUrl: 1,
                   usbDacInvoke: 1,
-                  saveCloudSyncFile: 1
+                  saveCloudSyncFile: 1,
+                  httpFetch: 1,
+                  importMobileModsBundle: 1,
+                  exportMobileModsBundle: 1,
+                  syncMobileModStates: 1,
+                  stageUploadChunk: 1
                 };
 
                 function call(action, payload) {
@@ -599,9 +623,56 @@ struct Index {
                   });
                 }
 
+                var __foliaOrigFetch = (typeof window.fetch === 'function') ? window.fetch.bind(window) : null;
+
+                function __foliaBytesToBase64(bytes) {
+                  var parts = [];
+                  var chunk = 0x8000;
+                  for (var i = 0; i < bytes.length; i += chunk) {
+                    var sub = bytes.subarray(i, Math.min(i + chunk, bytes.length));
+                    parts.push(String.fromCharCode.apply(null, sub));
+                  }
+                  return btoa(parts.join(''));
+                }
+
+                function mobileHttpFetch(req) {
+                  var payload = Object.assign({}, req || {});
+                  var bodyB64 = (typeof payload.bodyBase64 === 'string') ? payload.bodyBase64 : '';
+                  var stagePromise = Promise.resolve();
+                  if (bodyB64.length > 512 * 1024) {
+                    var uploadId = 'up_' + Date.now() + '_' + (++seq);
+                    var CHUNK = 262144;
+                    var offset = 0;
+                    var first = true;
+                    payload.bodyBase64 = '';
+                    payload.bodyBlobId = uploadId;
+                    stagePromise = (function sendNext() {
+                      if (offset >= bodyB64.length) return Promise.resolve();
+                      var slice = bodyB64.slice(offset, offset + CHUNK);
+                      var append = !first;
+                      first = false;
+                      offset += CHUNK;
+                      return call('stageUploadChunk', { uploadId: uploadId, chunkBase64: slice, append: append }).then(sendNext);
+                    })();
+                  }
+                  return stagePromise.then(function() {
+                    return call('httpFetch', payload);
+                  }).then(function(res) {
+                    if (res && res.blobUrl && !payload.preferBlobUrl) {
+                      var f = __foliaOrigFetch || window.fetch;
+                      return f(res.blobUrl).then(function(r) { return r.arrayBuffer(); }).then(function(ab) {
+                        var bytes = new Uint8Array(ab);
+                        res.body = res.isBase64 ? __foliaBytesToBase64(bytes) : new TextDecoder('utf-8').decode(bytes);
+                        return res;
+                      });
+                    }
+                    return res;
+                  });
+                }
+
                 window.foliaMobile = {
                   platform: 'openharmony-mobile',
-                  httpFetch: function(req) { return call('httpFetch', req); },
+                  httpFetch: mobileHttpFetch,
                   syncAvSession: function(meta) { return call('syncAvSession', meta); },
                   setBackgroundPlaying: function(playing) { return call('setBackgroundPlaying', { playing: !!playing }); },
                   pickLocalAudio: function(maxSelect) { return call('pickLocalAudio', { maxSelect: maxSelect || 50 }); },
@@ -637,6 +708,7 @@ struct Index {
                   uninstallMobileMod: function(modId) { return call('uninstallMobileMod', { modId: modId }); },
                   exportMobileModsBundle: function() { return call('exportMobileModsBundle', {}); },
                   importMobileModsBundle: function(mods) { return call('importMobileModsBundle', { mods: mods || [] }); },
+                  syncMobileModStates: function(enabledMap) { return call('syncMobileModStates', { enabledMap: enabledMap || {} }); },
                   usbDacInvoke: function(action, payload) { return call('usbDacInvoke', { action: action, payload: payload || {} }); },
                   pickLocalMedia: function(accept, maxSelect) { return call('pickLocalMedia', { accept: accept || 'any', maxSelect: maxSelect || 10 }); },
                   listLocalMedia: function() { return call('listLocalMedia', {}); },

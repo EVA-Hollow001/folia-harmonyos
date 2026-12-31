@@ -1,5 +1,6 @@
 import { http } from '@kit.NetworkKit';
 import { util } from '@kit.ArkTS';
+import { fileIo as fs } from '@kit.CoreFileKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 
 export interface HttpProxyRequest {
@@ -8,10 +9,13 @@ export interface HttpProxyRequest {
   headers?: Record<string, string>;
   body?: string;
   bodyBase64?: string;
+  bodyFilePath?: string;
   responseType?: string;
   timeoutMs?: number;
   followRedirects?: boolean;
   allowSelfSigned?: boolean;
+  streamToBlob?: boolean;
+  preferBlobUrl?: boolean;
 }
 
 export interface HttpProxyResponse {
@@ -21,7 +25,19 @@ export interface HttpProxyResponse {
   setCookies: string[];
   body: string;
   isBase64: boolean;
+  byteLength?: number;
   error?: string;
+}
+
+function isCustomWebDavMethod(upper: string): boolean {
+  return upper === 'MKCOL'
+    || upper === 'PROPFIND'
+    || upper === 'PROPPATCH'
+    || upper === 'MOVE'
+    || upper === 'COPY'
+    || upper === 'LOCK'
+    || upper === 'UNLOCK'
+    || upper === 'PATCH';
 }
 
 function toHttpMethod(method: string): http.RequestMethod {
@@ -31,18 +47,6 @@ function toHttpMethod(method: string): http.RequestMethod {
   if (upper === 'DELETE') return http.RequestMethod.DELETE;
   if (upper === 'HEAD') return http.RequestMethod.HEAD;
   if (upper === 'OPTIONS') return http.RequestMethod.OPTIONS;
-  if (
-    upper === 'MKCOL'
-    || upper === 'PROPFIND'
-    || upper === 'PROPPATCH'
-    || upper === 'MOVE'
-    || upper === 'COPY'
-    || upper === 'LOCK'
-    || upper === 'UNLOCK'
-    || upper === 'PATCH'
-  ) {
-    return upper as http.RequestMethod;
-  }
   return http.RequestMethod.GET;
 }
 
@@ -152,10 +156,99 @@ function collectSetCookies(rawHeader: Object | undefined, rawCookies: string | u
 export class NetProxyService {
   private base64Helper: util.Base64Helper = new util.Base64Helper();
 
+  private readAllFileBytes(fpath: string): ArrayBuffer | null {
+    let f: fs.File | null = null;
+    try {
+      const st = fs.statSync(fpath);
+      if (st.size <= 0) return new ArrayBuffer(0);
+      f = fs.openSync(fpath, fs.OpenMode.READ_ONLY);
+      const buf = new ArrayBuffer(st.size);
+      const outBytes = new Uint8Array(buf);
+      let totalRead = 0;
+      while (totalRead < st.size) {
+        const remain = st.size - totalRead;
+        const chunk = new ArrayBuffer(remain);
+        const n = fs.readSync(f.fd, chunk, { offset: 0, length: remain });
+        if (n <= 0) break;
+        outBytes.set(new Uint8Array(chunk, 0, n), totalRead);
+        totalRead += n;
+      }
+      return totalRead < st.size ? buf.slice(0, totalRead) : buf;
+    } catch {
+      return null;
+    } finally {
+      if (f) {
+        try { fs.closeSync(f); } catch { /* ignore */ }
+      }
+    }
+  }
+
+  private unlinkSafe(fpath: string | undefined): void {
+    if (!fpath) return;
+    try { fs.unlinkSync(fpath); } catch { /* ignore */ }
+  }
+
+  private formatError(err: Object | undefined): string {
+    const e = err as BusinessError;
+    if (e && e.code !== undefined && e.code !== 0) {
+      return `[${e.code}] ${e.message ?? String(err)}`;
+    }
+    return e?.message ?? String(err);
+  }
+
+  private buildRequestOptions(req: HttpProxyRequest, forStream: boolean): http.HttpRequestOptions {
+    const reqHeaders: Record<string, string> = {};
+    if (req.headers) {
+      const hKeys = Object.keys(req.headers);
+      for (let i = 0; i < hKeys.length; i++) {
+        const hk = hKeys[i];
+        reqHeaders[hk] = req.headers[hk];
+      }
+    }
+    const upperMethod = (req.method ?? 'GET').toUpperCase();
+    const options: http.HttpRequestOptions = {
+      method: toHttpMethod(upperMethod),
+      header: reqHeaders,
+      connectTimeout: 20000,
+      readTimeout: req.timeoutMs ?? 60000,
+    };
+    if (!forStream) {
+      // 统一按 ARRAY_BUFFER 读取，避免外部图片/二进制被 UTF-8 强行解码损坏
+      options.expectDataType = http.HttpDataType.ARRAY_BUFFER;
+      // API 23+ http.request 文档上限为 50 MB，超大数据请走 fetchToFile/requestInStream
+      options.maxLimit = 50 * 1024 * 1024;
+    }
+    if (isCustomWebDavMethod(upperMethod)) {
+      options.method = http.RequestMethod.GET;
+      options.customMethod = upperMethod;
+    }
+    if (req.followRedirects === false) {
+      options.maxRedirects = 0;
+    }
+    if (req.allowSelfSigned === true) {
+      options.remoteValidation = 'skip';
+    }
+    if (upperMethod !== 'GET' && upperMethod !== 'HEAD') {
+      if (req.bodyFilePath) {
+        const fileBuf = this.readAllFileBytes(req.bodyFilePath);
+        if (fileBuf) {
+          options.extraData = fileBuf;
+        }
+      } else if (req.bodyBase64 !== undefined && req.bodyBase64.length > 0) {
+        const rawBytes = this.base64Helper.decodeSync(req.bodyBase64.replace(/\s+/g, ''));
+        options.extraData = rawBytes.buffer.slice(rawBytes.byteOffset, rawBytes.byteOffset + rawBytes.byteLength);
+      } else if (req.body !== undefined && req.body.length > 0) {
+        options.extraData = req.body;
+      }
+    }
+    return options;
+  }
+
   async fetch(req: HttpProxyRequest): Promise<HttpProxyResponse> {
     const rawUrl = typeof req.url === 'string' ? req.url.trim() : '';
     const lowerUrl = rawUrl.toLowerCase();
     if (!rawUrl || (!lowerUrl.startsWith('http://') && !lowerUrl.startsWith('https://'))) {
+      this.unlinkSafe(req.bodyFilePath);
       return {
         ok: false,
         status: 0,
@@ -170,38 +263,7 @@ export class NetProxyService {
     const decoder = util.TextDecoder.create('utf-8', { ignoreBOM: true });
     try {
       const wantBinary = req.responseType === 'base64' || req.responseType === 'arraybuffer';
-      const reqHeaders: Record<string, string> = {};
-      if (req.headers) {
-        const hKeys = Object.keys(req.headers);
-        for (let i = 0; i < hKeys.length; i++) {
-          const hk = hKeys[i];
-          reqHeaders[hk] = req.headers[hk];
-        }
-      }
-      const options: http.HttpRequestOptions = {
-        method: toHttpMethod(req.method ?? 'GET'),
-        header: reqHeaders,
-        // 统一按 ARRAY_BUFFER 读取，避免外部图片/二进制被 UTF-8 强行解码损坏
-        expectDataType: http.HttpDataType.ARRAY_BUFFER,
-        connectTimeout: 20000,
-        readTimeout: req.timeoutMs ?? 60000,
-        maxLimit: 100 * 1024 * 1024,
-      };
-      if (req.followRedirects === false) {
-        options.maxRedirects = 0;
-      }
-      if (req.allowSelfSigned === true) {
-        options.remoteValidation = 'skip';
-      }
-      const upperMethod = (req.method ?? 'GET').toUpperCase();
-      if (upperMethod !== 'GET' && upperMethod !== 'HEAD') {
-        if (req.bodyBase64 !== undefined && req.bodyBase64.length > 0) {
-          const rawBytes = this.base64Helper.decodeSync(req.bodyBase64.replace(/\s+/g, ''));
-          options.extraData = rawBytes.buffer.slice(rawBytes.byteOffset, rawBytes.byteOffset + rawBytes.byteLength);
-        } else if (req.body !== undefined && req.body.length > 0) {
-          options.extraData = req.body;
-        }
-      }
+      const options = this.buildRequestOptions(req, false);
 
       const res = await client.request(rawUrl, options);
       const status = res.responseCode as number;
@@ -220,8 +282,10 @@ export class NetProxyService {
 
       let bodyStr = '';
       let isBase64 = false;
+      let byteLength = 0;
       if (res.result instanceof ArrayBuffer) {
         const bytes = new Uint8Array(res.result);
+        byteLength = bytes.byteLength;
         if (respIsBinary) {
           bodyStr = this.base64Helper.encodeToStringSync(bytes);
           isBase64 = true;
@@ -231,8 +295,10 @@ export class NetProxyService {
         }
       } else if (typeof res.result === 'string') {
         bodyStr = res.result;
+        byteLength = bodyStr.length;
       } else if (res.result !== undefined && res.result !== null) {
         bodyStr = JSON.stringify(res.result);
+        byteLength = bodyStr.length;
       }
 
       return {
@@ -242,9 +308,9 @@ export class NetProxyService {
         setCookies,
         body: bodyStr,
         isBase64,
+        byteLength,
       };
     } catch (err) {
-      const e = err as BusinessError;
       return {
         ok: false,
         status: 0,
@@ -252,9 +318,88 @@ export class NetProxyService {
         setCookies: [],
         body: '',
         isBase64: false,
-        error: e?.message ?? String(err),
+        error: this.formatError(err as Object),
       };
     } finally {
+      this.unlinkSafe(req.bodyFilePath);
+      client.destroy();
+    }
+  }
+
+  async fetchToFile(req: HttpProxyRequest, destPath: string): Promise<HttpProxyResponse> {
+    const rawUrl = typeof req.url === 'string' ? req.url.trim() : '';
+    const lowerUrl = rawUrl.toLowerCase();
+    if (!rawUrl || (!lowerUrl.startsWith('http://') && !lowerUrl.startsWith('https://'))) {
+      this.unlinkSafe(req.bodyFilePath);
+      return {
+        ok: false,
+        status: 0,
+        headers: {},
+        setCookies: [],
+        body: '',
+        isBase64: true,
+        byteLength: 0,
+        error: 'invalid url',
+      };
+    }
+    const client = http.createHttp();
+    let outFile: fs.File | null = null;
+    let totalBytes = 0;
+    let rawHeader: Object | undefined = undefined;
+    let writeErr: string = '';
+    let shouldUnlink = false;
+    try {
+      outFile = fs.openSync(destPath, fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.WRITE_ONLY);
+      const options = this.buildRequestOptions(req, true);
+      client.on('headersReceive', (h: Object) => {
+        rawHeader = h;
+      });
+      client.on('dataReceive', (chunk: ArrayBuffer) => {
+        if (!outFile || writeErr || !chunk || chunk.byteLength <= 0) return;
+        try {
+          fs.writeSync(outFile.fd, chunk);
+          totalBytes += chunk.byteLength;
+        } catch (err) {
+          writeErr = this.formatError(err as Object);
+        }
+      });
+      const status = await client.requestInStream(rawUrl, options);
+      const headers = normalizeHeaders(rawHeader);
+      const setCookies = collectSetCookies(rawHeader, undefined);
+      const ok = status >= 200 && status < 300 && !writeErr;
+      if (!ok) {
+        shouldUnlink = true;
+      }
+      return {
+        ok,
+        status,
+        headers,
+        setCookies,
+        body: '',
+        isBase64: true,
+        byteLength: totalBytes,
+        error: writeErr || (!ok ? `HTTP ${status}` : undefined),
+      };
+    } catch (err) {
+      shouldUnlink = true;
+      return {
+        ok: false,
+        status: 0,
+        headers: {},
+        setCookies: [],
+        body: '',
+        isBase64: true,
+        byteLength: 0,
+        error: this.formatError(err as Object),
+      };
+    } finally {
+      if (outFile) {
+        try { fs.closeSync(outFile); } catch { /* ignore */ }
+      }
+      if (shouldUnlink) {
+        this.unlinkSafe(destPath);
+      }
+      this.unlinkSafe(req.bodyFilePath);
       client.destroy();
     }
   }

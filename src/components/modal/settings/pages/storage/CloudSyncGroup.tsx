@@ -65,6 +65,7 @@ export const CloudSyncGroup: React.FC = () => {
         setMsg('正在检测连接…');
         try {
             const res = await testCloudSyncConnection(cfg);
+            if (!res.ok) console.error('[FoliaCloudSync] test failed:', res.message);
             setMsg(res.message);
             setStatusMessage({ type: res.ok ? 'success' : 'error', text: res.message });
         } finally {
@@ -86,11 +87,13 @@ export const CloudSyncGroup: React.FC = () => {
             const summary = summarizeSyncSnapshot(snap);
             const res = await uploadCloudSync(cfg, snap, (p) => setMsg(p));
             const text = res.ok ? `${res.message} · ${summary}` : res.message;
+            if (!res.ok) console.error('[FoliaCloudSync] upload failed:', text);
             setMsg(text);
             if (res.ok) recordSync(summary);
             setStatusMessage({ type: res.ok ? 'success' : 'error', text });
         } catch (err) {
             const text = err instanceof Error ? err.message : String(err);
+            console.error('[FoliaCloudSync] upload threw:', text);
             setMsg(`上传失败：${text}`);
             setStatusMessage({ type: 'error', text: `上传失败：${text}` });
         } finally {
@@ -126,6 +129,7 @@ export const CloudSyncGroup: React.FC = () => {
         try {
             const dl = await downloadCloudSync(cfg, (p) => setMsg(p));
             if (!dl.ok || !dl.snapshot) {
+                console.error('[FoliaCloudSync] download failed:', dl.message);
                 setMsg(dl.message);
                 setStatusMessage({ type: 'error', text: dl.message });
                 return;
@@ -133,6 +137,7 @@ export const CloudSyncGroup: React.FC = () => {
             await applySnapshot(dl.snapshot);
         } catch (err) {
             const text = err instanceof Error ? err.message : String(err);
+            console.error('[FoliaCloudSync] download threw:', text);
             setMsg(`拉取失败：${text}`);
             setStatusMessage({ type: 'error', text: `拉取失败：${text}` });
         } finally {

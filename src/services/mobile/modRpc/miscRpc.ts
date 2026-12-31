@@ -71,6 +71,18 @@ export async function handleDesktopOnlyFallbackRpc(modId: string, name: string):
     if (modId === 'transparent-mov-export') {
         return { ok: false, error: '透明 MOV 歌词导出依赖桌面 FFmpeg 编码器，暂不支持移动端' };
     }
+    if (modId === 'just-enough-setting') {
+        if (name === 'lyricWs.status' || name === 'remote.status') {
+            return { ok: true, enabled: false, running: false, port: 0, devices: [] };
+        }
+        if (name === 'together.consent.get') {
+            return { ok: true, accepted: false };
+        }
+        if (name === 'remote.config') {
+            return { ok: true, config: {} };
+        }
+        return { ok: true };
+    }
     if (modId === 'workbuddy-bridge') {
         if (name === 'status' || name === 'login-status' || name === 'current-login') {
             return { ok: false, connected: false, loggedIn: false, reason: 'WorkBuddy 本机网关仅支持桌面端' };

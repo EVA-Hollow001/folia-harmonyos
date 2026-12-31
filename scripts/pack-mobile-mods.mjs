@@ -7,7 +7,10 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const repoRoot = path.resolve(__dirname, '..');
 
-const DESKTOP_MODS_DIR = 'C:\\Users\\34045\\Documents\\Trae-CN\\temp_20261229_01\\backup_before_v13\\files\\mods';
+const LIVE_TABLET_MODS_DIR = 'C:\\Users\\34045\\Documents\\Trae-CN\\temp_20261229_01\\tablet_live_mods';
+const FALLBACK_DESKTOP_MODS_DIR = 'C:\\Users\\34045\\Documents\\Trae-CN\\temp_20261229_01\\backup_before_v13\\files\\mods';
+const DESKTOP_MODS_DIR = fs.existsSync(LIVE_TABLET_MODS_DIR) ? LIVE_TABLET_MODS_DIR : FALLBACK_DESKTOP_MODS_DIR;
+const TABLET_MOD_SYSTEM_PATH = 'C:\\Users\\34045\\Documents\\Trae-CN\\temp_20261229_01\\tablet_mod_system.json';
 const BUILTIN_MODS_DIR = path.join(repoRoot, 'harmonyos', 'builtin-mods');
 const PATCHES_DIR = path.join(repoRoot, 'harmonyos', 'mobile-mods-patches');
 const TARGET_DIRS = [
@@ -15,7 +18,13 @@ const TARGET_DIRS = [
   'e:\\folia oh\\folia-mobile-arkui\\entry\\src\\main\\resources\\rawfile\\mobile-mods',
 ];
 
-const BUNDLE_VERSION = '2026-12-31-build243-v1';
+const BUNDLE_VERSION = '2026-12-31-build244-v2';
+const DESKTOP_ONLY_DEFAULT_OFF = new Set([
+  'remote-window-kit',
+  'transparent-mov-export',
+  'just-enough-setting-steam',
+  'workbuddy-bridge',
+]);
 
 const SKIP_DIRS = new Set([
   'node_modules', '.git', 'test', 'tests', '__tests__', 'docs', 'scripts',
@@ -86,6 +95,18 @@ function rmDirSafe(dir) {
 }
 
 function packAll() {
+  let tabletEnabledMap = {};
+  try {
+    if (fs.existsSync(TABLET_MOD_SYSTEM_PATH)) {
+      const ms = JSON.parse(fs.readFileSync(TABLET_MOD_SYSTEM_PATH, 'utf8'));
+      if (ms && ms.mods && ms.mods.enabled && typeof ms.mods.enabled === 'object') {
+        tabletEnabledMap = ms.mods.enabled;
+      }
+    }
+  } catch (err) {
+    console.warn('WARN: failed to read tablet_mod_system.json:', err.message);
+  }
+
   const sources = [];
   if (fs.existsSync(DESKTOP_MODS_DIR)) {
     for (const name of fs.readdirSync(DESKTOP_MODS_DIR).sort()) {
@@ -157,13 +178,25 @@ function packAll() {
     }
 
     totalBytes += modBytes;
+    const isSource = manifest.kind === 'source' || (Array.isArray(manifest.sources) && manifest.sources.length > 0);
     const mappedSources = Array.isArray(manifest.sources)
       ? manifest.sources.map((s) => ({
           localId: s.id,
           id: `${id}:${s.id}`,
+          name: pickLocale(s.name || s.displayName, s.id),
           state: 'enabled',
+          requires: Array.isArray(s.requires) ? s.requires : [],
+          keepForMatching: Boolean(s.keepForMatching),
         }))
       : undefined;
+    const tabletEntry = tabletEnabledMap[id];
+    const defaultEnabled = id === 'ohos-hw-center'
+      ? true
+      : DESKTOP_ONLY_DEFAULT_OFF.has(id)
+        ? false
+        : (tabletEntry && typeof tabletEntry.enabled === 'boolean')
+          ? Boolean(tabletEntry.enabled)
+          : true;
 
     indexMods.push({
       id,
@@ -174,7 +207,8 @@ function packAll() {
       client: clientEntry,
       hasMain: Boolean(manifest.main),
       permissions: Array.isArray(manifest.permissions) ? manifest.permissions : [],
-      kind: manifest.kind === 'source' ? 'source' : 'standard',
+      kind: isSource ? 'source' : 'standard',
+      defaultEnabled,
       folium: typeof manifest.folium === 'number' ? manifest.folium : 1,
       experimental: Array.isArray(manifest.experimental) ? manifest.experimental : [],
       embedOrigins: Array.isArray(manifest.embedOrigins) ? manifest.embedOrigins : [],
@@ -182,7 +216,7 @@ function packAll() {
     });
   }
 
-  // Verify critical three.js bundles exist
+  // Verify critical three.js & newly synced mod bundles exist
   const mustExist = [
     'album-wall-folia/vendor/three.module.js',
     'particles3d/vendor/three.module.min.js',
@@ -191,6 +225,13 @@ function packAll() {
     'jiafee-together-listen/client.mjs',
     'spectrum-visualizer/client.mjs',
     'ohos-hw-center/client.mjs',
+    ...(DESKTOP_MODS_DIR === LIVE_TABLET_MODS_DIR
+      ? [
+          'bili-mv-cinema/client.mjs',
+          'just-enough-setting/client.mjs',
+          'lyric-ai-director-plus/client.mjs',
+        ]
+      : []),
   ];
   for (const rel of mustExist) {
     const p = path.join(primary, ...rel.split('/'));

@@ -2,6 +2,7 @@ import { common, Want } from '@kit.AbilityKit';
 import { vibrator } from '@kit.SensorServiceKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { util } from '@kit.ArkTS';
+import { fileIo as fs } from '@kit.CoreFileKit';
 import { webview } from '@kit.ArkWeb';
 import { HttpProxyRequest, NetProxyService } from './NetProxyService';
 import { AvSessionManager, AvSessionPayload } from './AvSessionManager';
@@ -90,6 +91,40 @@ interface InstallModUrlPayload {
   url?: string;
 }
 
+interface BridgeHttpFetchReq extends HttpProxyRequest {
+  bodyBlobId?: string;
+}
+
+interface StageUploadChunkPayload {
+  uploadId?: string;
+  chunkBase64?: string;
+  append?: boolean;
+}
+
+interface SyncModStatesPayload {
+  enabledMap?: Record<string, boolean>;
+}
+
+interface HttpBlobEntry {
+  path: string;
+  createdAt: number;
+}
+
+interface HttpBlobResponse {
+  ok: boolean;
+  status: number;
+  headers: Record<string, string>;
+  setCookies: string[];
+  body: string;
+  isBase64: boolean;
+  blobUrl: string;
+  byteLength: number;
+  error?: string;
+}
+
+const HTTP_BLOB_TTL_MS = 10 * 60 * 1000;
+const INLINE_BODY_LIMIT = 512 * 1024;
+
 export class FoliaMobileBridge {
   private context: common.UIAbilityContext;
   private webController: webview.WebviewController;
@@ -109,6 +144,8 @@ export class FoliaMobileBridge {
   private onDebugLog: ((line: string) => void) | null = null;
   private bgStopTimer: number = -1;
   private initPromise: Promise<void>;
+  private httpBlobs: Map<string, HttpBlobEntry> = new Map<string, HttpBlobEntry>();
+  private uploadBlobs: Map<string, string> = new Map<string, string>();
 
   constructor(
     context: common.UIAbilityContext,
@@ -197,11 +234,160 @@ export class FoliaMobileBridge {
     return JSON.stringify({ top, bottom, left, right });
   }
 
+  private pruneExpiredHttpBlobs(): void {
+    const now = Date.now();
+    const expired: string[] = [];
+    this.httpBlobs.forEach((entry: HttpBlobEntry, key: string) => {
+      if (now - entry.createdAt > HTTP_BLOB_TTL_MS) {
+        expired.push(key);
+      }
+    });
+    for (let i = 0; i < expired.length; i++) {
+      const k = expired[i];
+      const entry = this.httpBlobs.get(k);
+      if (entry) {
+        try { fs.unlinkSync(entry.path); } catch { /* ignore */ }
+      }
+      this.httpBlobs.delete(k);
+    }
+  }
+
+  readHttpBlob(token: string): ArrayBuffer | null {
+    if (!token || !/^[a-zA-Z0-9_-]+$/.test(token)) return null;
+    this.pruneExpiredHttpBlobs();
+    const entry = this.httpBlobs.get(token);
+    if (!entry) return null;
+    let f: fs.File | null = null;
+    try {
+      const st = fs.statSync(entry.path);
+      if (st.size <= 0) return new ArrayBuffer(0);
+      f = fs.openSync(entry.path, fs.OpenMode.READ_ONLY);
+      const buf = new ArrayBuffer(st.size);
+      const outBytes = new Uint8Array(buf);
+      let totalRead = 0;
+      while (totalRead < st.size) {
+        const remain = st.size - totalRead;
+        const chunk = new ArrayBuffer(remain);
+        const n = fs.readSync(f.fd, chunk, { offset: 0, length: remain });
+        if (n <= 0) break;
+        outBytes.set(new Uint8Array(chunk, 0, n), totalRead);
+        totalRead += n;
+      }
+      return totalRead < st.size ? buf.slice(0, totalRead) : buf;
+    } catch {
+      return null;
+    } finally {
+      if (f) {
+        try { fs.closeSync(f); } catch { /* ignore */ }
+      }
+    }
+  }
+
+  private writeHttpBlobFile(bytes: Uint8Array): string {
+    const token = `hb_${Date.now()}_${Math.floor(Math.random() * 1000000)}`;
+    const destPath = `${this.context.cacheDir}/${token}.bin`;
+    let f: fs.File | null = null;
+    try {
+      f = fs.openSync(destPath, fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.WRITE_ONLY);
+      if (bytes.byteLength > 0) {
+        fs.writeSync(f.fd, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+      }
+      this.httpBlobs.set(token, { path: destPath, createdAt: Date.now() });
+      return `https://folia.local/mobile-blob/${token}`;
+    } catch {
+      return '';
+    } finally {
+      if (f) {
+        try { fs.closeSync(f); } catch { /* ignore */ }
+      }
+    }
+  }
+
   private async dispatch(callId: string, action: string, payloadJson: string): Promise<void> {
     try {
+      if (action === 'stageUploadChunk') {
+        const p = JSON.parse(payloadJson) as StageUploadChunkPayload;
+        const safeId = typeof p.uploadId === 'string' && /^[a-zA-Z0-9_-]+$/.test(p.uploadId) ? p.uploadId : '';
+        if (!safeId) {
+          this.resolveCall(callId, { ok: false, error: 'invalid uploadId' });
+          return;
+        }
+        const destPath = `${this.context.cacheDir}/up_blob_${safeId}.bin`;
+        const b64 = new util.Base64Helper();
+        const bytes = p.chunkBase64 ? b64.decodeSync(p.chunkBase64.replace(/\s+/g, '')) : new Uint8Array(0);
+        const mode = p.append
+          ? (fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.APPEND)
+          : (fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.WRITE_ONLY);
+        let f: fs.File | null = null;
+        try {
+          f = fs.openSync(destPath, mode);
+          if (bytes.byteLength > 0) {
+            fs.writeSync(f.fd, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+          }
+          this.uploadBlobs.set(safeId, destPath);
+          const okRes: Record<string, Object> = { 'ok': true, 'uploadId': safeId };
+          this.resolveCall(callId, { ok: true, data: okRes as Object });
+        } finally {
+          if (f) {
+            try { fs.closeSync(f); } catch { /* ignore */ }
+          }
+        }
+        return;
+      }
       if (action === 'httpFetch') {
-        const req = JSON.parse(payloadJson) as HttpProxyRequest;
+        this.pruneExpiredHttpBlobs();
+        const req = JSON.parse(payloadJson) as BridgeHttpFetchReq;
+        if (req.bodyBlobId && this.uploadBlobs.has(req.bodyBlobId)) {
+          req.bodyFilePath = this.uploadBlobs.get(req.bodyBlobId);
+          this.uploadBlobs.delete(req.bodyBlobId);
+        }
+        if (req.streamToBlob === true || req.responseType === 'base64') {
+          const token = `hb_${Date.now()}_${Math.floor(Math.random() * 1000000)}`;
+          const destPath = `${this.context.cacheDir}/${token}.bin`;
+          const resp = await this.netProxy.fetchToFile(req, destPath);
+          if (resp.ok) {
+            this.httpBlobs.set(token, { path: destPath, createdAt: Date.now() });
+            const blobResp: HttpBlobResponse = {
+              ok: true,
+              status: resp.status,
+              headers: resp.headers,
+              setCookies: resp.setCookies,
+              body: '',
+              isBase64: true,
+              blobUrl: `https://folia.local/mobile-blob/${token}`,
+              byteLength: resp.byteLength ?? 0,
+            };
+            this.resolveCall(callId, { ok: true, data: blobResp as Object });
+          } else {
+            this.resolveCall(callId, { ok: true, data: resp as Object });
+          }
+          return;
+        }
         const resp = await this.netProxy.fetch(req);
+        if (resp.body && resp.body.length > INLINE_BODY_LIMIT) {
+          let bytes: Uint8Array;
+          if (resp.isBase64) {
+            bytes = new util.Base64Helper().decodeSync(resp.body.replace(/\s+/g, ''));
+          } else {
+            bytes = util.TextEncoder.create('utf-8').encodeInto(resp.body);
+          }
+          const blobUrl = this.writeHttpBlobFile(bytes);
+          if (blobUrl) {
+            const blobResp: HttpBlobResponse = {
+              ok: resp.ok,
+              status: resp.status,
+              headers: resp.headers,
+              setCookies: resp.setCookies,
+              body: '',
+              isBase64: resp.isBase64,
+              blobUrl,
+              byteLength: bytes.byteLength,
+              error: resp.error,
+            };
+            this.resolveCall(callId, { ok: true, data: blobResp as Object });
+            return;
+          }
+        }
         this.resolveCall(callId, { ok: true, data: resp as Object });
         return;
       }
@@ -539,6 +725,12 @@ export class FoliaMobileBridge {
         this.resolveCall(callId, { ok: res.ok, data: res as Object });
         return;
       }
+      if (action === 'syncMobileModStates') {
+        const p = JSON.parse(payloadJson) as SyncModStatesPayload;
+        const list = this.mods.syncModStates(p.enabledMap ?? {});
+        this.resolveCall(callId, { ok: true, data: list as Object });
+        return;
+      }
       if (action === 'setContinuationState') {
         AppStorage.setOrCreate<string>('foliaContinuationState', payloadJson || '{}');
         this.resolveCall(callId, { ok: true, data: null });
@@ -592,6 +784,14 @@ export class FoliaMobileBridge {
 
   async destroy(): Promise<void> {
     this.cancelBgStopTimer();
+    this.httpBlobs.forEach((entry: HttpBlobEntry) => {
+      try { fs.unlinkSync(entry.path); } catch { /* ignore */ }
+    });
+    this.httpBlobs.clear();
+    this.uploadBlobs.forEach((fpath: string) => {
+      try { fs.unlinkSync(fpath); } catch { /* ignore */ }
+    });
+    this.uploadBlobs.clear();
     this.ws.destroy();
     this.hifiProxy.destroy();
     this.hifi.destroy();

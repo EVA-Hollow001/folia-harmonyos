@@ -65,7 +65,7 @@ export async function mobileInvokeModRpc(
             result = await handleBilingualRubyRpc(name);
         } else if (modId === 'ai-music-recommend') {
             result = await handleAiRecommendRpc(name, args);
-        } else if (modId === 'bili-mv-window') {
+        } else if (modId === 'bili-mv-window' || modId === 'bili-mv-cinema') {
             result = await handleBiliMvRpc(name, args);
         } else if (modId === 'kugou-mv-cinema') {
             result = await handleKugouMvRpc(name, args);
