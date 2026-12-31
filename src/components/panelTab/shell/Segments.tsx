@@ -83,7 +83,7 @@ export const Segments = <T extends string>({ value, options, onChange, size = 'm
                 ref={stripRef}
                 {...stripHandlers}
                 role="group"
-                className={`relative z-10 flex h-full ${fill ? 'w-full' : ''} min-w-0 items-center overflow-x-auto hide-scrollbar`}
+                className={`relative z-10 flex h-full ${fill ? 'w-full' : ''} min-w-0 items-center overflow-x-auto hide-scrollbar ${look.option}`}
             >
                 {options.map((option) => {
                     const selected = option.value === value;

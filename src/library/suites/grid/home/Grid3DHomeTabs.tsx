@@ -62,7 +62,7 @@ export const Grid3DHomeTabs: React.FC<Grid3DHomeTabsProps> = ({
             className={`ohos-immersive-strip ohos-immersive-clip relative ${navPillBg} backdrop-blur-md p-1 rounded-3xl scale-90 md:scale-100 origin-center max-w-full`}
         >
             {/* 窄屏改为单行顺滑横滚，防止多模组折成多行撑爆顶部；桌面宽度照旧折行居中。 */}
-            <div ref={stripRef} {...stripHandlers} className="relative z-10 flex max-w-full flex-nowrap items-center gap-0 overflow-x-auto [scrollbar-width:none] sm:inline-flex sm:flex-wrap sm:justify-center sm:overflow-visible" role="navigation">
+            <div ref={stripRef} {...stripHandlers} className="relative z-10 flex max-w-full flex-nowrap items-center gap-0 overflow-x-auto rounded-[20px] [scrollbar-width:none] sm:inline-flex sm:flex-wrap sm:justify-center sm:overflow-visible" role="navigation">
                 {groups.map((group) => {
                     return (
                         <span key={group.key} title={group.disabledReason || group.label} className="inline-flex">

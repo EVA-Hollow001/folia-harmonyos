@@ -736,8 +736,6 @@ async function mountWall(folium, container, session) {
        详情页里的封面 3D / 唱臂画布不在这层，保留自己的 left/top。 */
     /* 沉浸全屏：铺满窗口，盖住 Folia 顶栏/底栏 */
     .aw-root.aw-fs{position:fixed;inset:0;width:100vw;height:100vh;min-width:0;min-height:0;z-index:2147483000;}
-    .aw-root.aw-fs .aw-title{top:calc(22px + var(--safe-area-top, 0px));}
-    .aw-root.aw-fs .aw-count{top:calc(24px + var(--safe-area-top, 0px));}
     .aw-fs-btn{position:absolute;left:26px;bottom:22px;z-index:4;appearance:none;cursor:pointer;
       border:1px solid color-mix(in srgb, var(--text-primary,#f7f4ee) 22%, transparent);
       background:color-mix(in srgb, var(--bg-color,#070707) 55%, transparent);color:inherit;
@@ -753,7 +751,6 @@ async function mountWall(folium, container, session) {
       text-shadow:0 2px 12px color-mix(in srgb, var(--bg-color,#070707) 90%, transparent);opacity:0;}
     .aw-cap .t{font-size:14px;font-weight:600;letter-spacing:.5px;}
     .aw-cap .a{font-size:11px;opacity:.7;margin-top:4px;}
-    .aw-cap .hint{font-size:11px;opacity:.55;margin-top:6px;letter-spacing:.3px;}
     .aw-count{position:absolute;right:26px;top:24px;z-index:4;font-size:11px;opacity:.45;
       letter-spacing:2px;font-variant-numeric:tabular-nums;pointer-events:none;}
     .aw-load{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;
@@ -909,15 +906,8 @@ async function mountWall(folium, container, session) {
       .aw-page-stage{min-height:0;}
     }
     @media (max-width:768px){
-      .aw-title{left:16px;top:18px;}
       .aw-count{right:16px;top:50px;}
-      .aw-cap{bottom:calc(96px + var(--safe-area-bottom,0px));padding:0 20px;}
-      .aw-root.aw-fs .aw-title{top:calc(18px + var(--safe-area-top, 0px));}
-      .aw-root.aw-fs .aw-fs-btn{top:calc(14px + var(--safe-area-top, 0px));}
-      .aw-root.aw-fs .aw-count{top:calc(50px + var(--safe-area-top, 0px));}
-      .aw-root.aw-fs .aw-cap{bottom:calc(28px + var(--safe-area-bottom, 0px));}
-      .aw-root.aw-fs .aw-page-back{top:calc(10px + var(--safe-area-top, 0px));}
-      .aw-root.aw-fs .aw-page-inner{padding-top:calc(44px + var(--safe-area-top, 0px));padding-bottom:calc(20px + var(--safe-area-bottom, 0px));}
+      .aw-cap{bottom:calc(96px + var(--safe-area-bottom,0px));}
       .aw-page-back{left:12px;top:10px;opacity:.82;}
       .aw-page-inner{flex-direction:column;padding:44px 16px calc(92px + var(--safe-area-bottom,0px));gap:12px;}
       .aw-page-list{width:100%;max-height:40%;padding-right:0;padding-bottom:10px;
@@ -937,7 +927,7 @@ async function mountWall(folium, container, session) {
     <div class="aw-wall">
       <div class="aw-title">3D 专辑墙</div>
       <div class="aw-count" id="aw-count"></div>
-      <div class="aw-cap" id="aw-cap"><div class="t" id="aw-t"></div><div class="a" id="aw-a"></div><div class="hint" id="aw-hint"></div></div>
+      <div class="aw-cap" id="aw-cap"><div class="t" id="aw-t"></div><div class="a" id="aw-a"></div></div>
       <div class="aw-load" id="aw-load">载入 3D 引擎…</div>
       <button class="aw-fs-btn" id="aw-fs-btn" title="全屏 (F3)">⛶ 全屏</button>
     </div>
@@ -951,7 +941,6 @@ async function mountWall(folium, container, session) {
   const capEl = root.querySelector('#aw-cap');
   const tEl = root.querySelector('#aw-t');
   const aEl = root.querySelector('#aw-a');
-  const hintEl = root.querySelector('#aw-hint');
   const loadEl = root.querySelector('#aw-load');
 
   let disposed = false;
@@ -1036,8 +1025,8 @@ async function mountWall(folium, container, session) {
     const w = root.clientWidth || 1, h = root.clientHeight || 1;
     camera.aspect = w / h;
     if (camera.aspect < 1) {
-      const z = THREE.MathUtils.clamp(7.4 / Math.max(camera.aspect, 0.52), 9.6, 13.6);
-      camera.position.set(0, -0.25, z);
+      const z = THREE.MathUtils.clamp(9.0 / Math.max(camera.aspect, 0.52), 11.2, 16.0);
+      camera.position.set(0, -0.35, z);
       camera.lookAt(0, -0.15, 0);
     } else {
       camera.position.set(0, 0.05, THREE.MathUtils.clamp(7.0 * (2.0 / camera.aspect), 6.5, 14));
@@ -1891,8 +1880,8 @@ async function mountWall(folium, container, session) {
     restoreSingleTrackLoop();   // 退出单曲专辑：换回进入前的循环模式
     pageAlbumIdx = -1;
     albumScanGen++;   // 作废尚未返回的专辑曲目搜索，避免返回后又往旧列表里塞行
-    // 关键：清掉「已翻到正面」状态（单张专辑时保持正面朝上，避免变成竖条）。否则返回后单击同一张专辑会被当成第二次点击。
-    faceUp = (typeof N === 'number' && N === 1) ? 0 : -1;
+    // 关键：清掉「已翻到正面」状态。否则返回后单击同一张专辑会被当成第二次点击，立刻又进详情页。
+    faceUp = -1;
     tracksForHighlight = [];
     chain = null; chainLastKey = ''; chainLastState = ''; chainCooldown = 0; preEnqueuedFor = '';
     // 详情页所有东西淡出、墙的所有东西淡入；动画结束才真正隐藏详情页。
@@ -2472,9 +2461,8 @@ async function mountWall(folium, container, session) {
   }
   current = target;
   wallState.position = target;
-  let faceUp = (N > 0 && N <= 2) ? modIdx(Math.round(target), N) : -1;
+  let faceUp = -1;
   const opens = new Array(N).fill(0);
-  if (faceUp >= 0 && faceUp < N) opens[faceUp] = 1;
   let hovered = -1;
   let dragging = false, moved = false, startX = 0, startTarget = 0, lastX = 0, lastTime = 0, velocity = 0;
   let flingVel = 0;
@@ -2488,7 +2476,7 @@ async function mountWall(folium, container, session) {
     const d = modIdx(i - target + N / 2, N) - N / 2;
     return target + d;
   }
-  function closeFace() { faceUp = N === 1 ? 0 : -1; }
+  function closeFace() { faceUp = -1; }
   function goBack() {   // 侧滑返回：详情页→专辑墙 / 全屏→普通 / 拿起→放下
     if (page.style.display === 'flex') closeAlbumPage();
     else if (fsOn) toggleFs(false);
@@ -2524,7 +2512,6 @@ async function mountWall(folium, container, session) {
     }
     const dx = e.clientX - startX;
     if (edgeBack) return;   // 边缘返回手势：不滚动专辑
-    if (N <= 1) return;
     if (Math.abs(dx) > 4) moved = true;
     if (moved) closeFace();
     setTarget(startTarget - pxToUnits(dx) / .30);
@@ -2555,7 +2542,7 @@ async function mountWall(folium, container, session) {
           setTarget(nearestTarget(idx));   // 环形最短路径，不会反向绕一整圈
           faceUp = idx;
         }
-      } else if (faceUp >= 0) closeFace();   // 点空白 → 放下封面
+      } else if (faceUp >= 0) faceUp = -1;   // 点空白 → 放下封面
     } else {
       const idle = performance.now() - lastTime;
       const v = idle > 90 ? 0 : velocity;
@@ -2735,7 +2722,6 @@ async function mountWall(folium, container, session) {
         tEl.textContent = albums[shown] ? albums[shown].title : '';
         aEl.textContent = albums[shown] ? albums[shown].artist : '';
         countEl.textContent = `${String(shown + 1).padStart(2, '0')} / ${N}`;
-        if (hintEl) hintEl.textContent = N === 1 ? '当前队列仅 1 张专辑 · 播放多专辑歌单可展开 3D 专辑墙' : '';
       }
       const dom = items[shown] && items[shown].dom;
       if (dom) {
