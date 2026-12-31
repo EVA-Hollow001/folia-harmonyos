@@ -262,6 +262,17 @@ export function animateSourcePageReveal(el: HTMLElement | null, origin: FoliumTr
 /** 对浮层插件面板执行与 Bravais 缝翻牌一致的 3D 翻牌飞入动画（fill: 'none'，不锁死 transform）。 */
 export function animateSourcePanelFromOrigin(el: HTMLElement | null, origin: FoliumTriggerOrigin): void {
     if (!el || isReducedMotion() || typeof el.animate !== 'function') return;
+    const computedTransform = window.getComputedStyle(el).transform;
+    if (computedTransform && computedTransform !== 'none') {
+        // 已有固有定位 transform（如 translate(-50%, -50%)），降级为纯淡入以免瞬移
+        el.setAttribute('data-folia-source-panel', 'in');
+        el.animate([{ opacity: 0 }, { opacity: 1 }], {
+            duration: 220,
+            easing: 'ease-out',
+            fill: 'none',
+        });
+        return;
+    }
     const rect = el.getBoundingClientRect();
     const { dx, dy } = computeOriginOffset(origin, rect, 0.22, 120);
     el.setAttribute('data-folia-source-panel', 'in');
@@ -279,7 +290,7 @@ const SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'LINK', 'AUDIO', 'VIDEO', 'TEMPLAT
 
 const shouldSkipBodyNode = (el: HTMLElement): boolean => {
     if (SKIP_TAGS.has(el.tagName)) return true;
-    if (el.id === 'root' || el.id.startsWith('ohos-')) return true;
+    if (el.id === 'root' || el.id === 'app-splash' || el.id === 'app-splash-preview' || el.id.startsWith('ohos-')) return true;
     if (
         el.dataset.foliaSourcePanel
         || el.dataset.foliaSourceRevealRing
@@ -287,9 +298,13 @@ const shouldSkipBodyNode = (el: HTMLElement): boolean => {
         || el.dataset.foliaSheet
         || el.dataset.foliaKeyboardWindow
         || el.dataset.foliaOverlay
+        || el.dataset.ohosBlurBackdrop
+        || el.hasAttribute('data-radix-popper-content-wrapper')
+        || el.hasAttribute('data-floating-ui-portal')
     ) return true;
-    if (el.getAttribute('role') === 'tooltip') return true;
-    if (el.querySelector('[data-folia-sheet], [data-folia-host-portal]')) return true;
+    const role = el.getAttribute('role');
+    if (role === 'tooltip' || role === 'menu' || role === 'listbox' || role === 'alertdialog') return true;
+    if (el.querySelector('[data-folia-sheet], [data-folia-host-portal], [data-radix-popper-content-wrapper], [data-floating-ui-portal]')) return true;
     if (isSceneElement(el)) return true;
     return false;
 };

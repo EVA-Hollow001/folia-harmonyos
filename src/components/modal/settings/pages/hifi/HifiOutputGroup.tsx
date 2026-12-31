@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useShallow } from 'zustand/react/shallow';
@@ -119,6 +119,15 @@ export const HifiOutputGroup: React.FC = () => {
         msg: '',
     });
     const noMpv = runtime !== null && !runtime.available;
+    const mountedRef = useRef(true);
+    const usbRefreshInFlightRef = useRef(false);
+
+    useEffect(() => {
+        mountedRef.current = true;
+        return () => {
+            mountedRef.current = false;
+        };
+    }, []);
 
     const invokeHarmony = async <T,>(action: string, payload?: Record<string, unknown>): Promise<T | null> => {
         const fn = (window as unknown as { electron?: { ohosHarmony?: { invoke?: (a: string, p?: Record<string, unknown>) => Promise<T> } } }).electron?.ohosHarmony?.invoke;
@@ -131,8 +140,9 @@ export const HifiOutputGroup: React.FC = () => {
     };
 
     const refreshUsbDac = async () => {
-        if (!IS_OHOS) return;
-        const res = await invokeHarmony<{
+        if (!IS_OHOS || usbRefreshInFlightRef.current) return;
+        usbRefreshInFlightRef.current = true;
+        let res: {
             ok?: boolean;
             list?: { devices?: typeof usbDacState.devices };
             status?: {
@@ -164,8 +174,13 @@ export const HifiOutputGroup: React.FC = () => {
                 lastHidEvent?: { action?: string; rawHex?: string; source?: string; at?: number } | null;
                 error?: string;
             };
-        }>('usbDacList');
-        if (!res) return;
+        } | null = null;
+        try {
+            res = await invokeHarmony('usbDacList');
+        } finally {
+            usbRefreshInFlightRef.current = false;
+        }
+        if (!res || !mountedRef.current) return;
         const dir = res.status?.direct;
         setUsbDacState(prev => ({
             ...prev,

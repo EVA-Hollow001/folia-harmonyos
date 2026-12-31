@@ -242,6 +242,9 @@ export class MobileHifiService {
           this.pushState();
           this.pushClock(data ? 'pause' : 'resume');
         } else if (name === 'eof-reached' && data === true) {
+          if (this.state.durationSec !== null && this.state.durationSec > 0) {
+            this.state.positionSec = this.state.durationSec;
+          }
           this.state.status = 'ended';
           this.state.paused = true;
           this.pushState();
@@ -260,18 +263,23 @@ export class MobileHifiService {
         this.pushState();
         this.pushClock('load');
       } else if (type === 'end-file') {
+        const reason = Number(ev['reason'] ?? -1);
         const errCode = Number(ev['error'] ?? 0);
         if (this.onDebugLog) {
-          this.onDebugLog(`[FoliaHifi] end-file err=${errCode} track=${this.state.trackKey ?? ''}`);
+          this.onDebugLog(`[FoliaHifi] end-file reason=${reason} err=${errCode} track=${this.state.trackKey ?? ''}`);
         }
-        if (errCode < 0) {
+        // mpv end-file reason: 0=EOF, 2=STOP(含 loadfile replace 卸载旧曲), 3=QUIT, 4=ERROR, 5=REDIRECT
+        if (reason === 2 || reason === 3) {
+          return;
+        }
+        if (reason === 4 || errCode < 0) {
           this.state.status = 'error';
           this.state.errorCode = 'LOAD_FAILED';
           this.pushState();
           this.emit('hifi:error', JSON.stringify({
             code: 'LOAD_FAILED',
             trackKey: this.state.trackKey,
-            detail: `mpv end-file error ${errCode}`,
+            detail: `mpv end-file reason=${reason} error=${errCode}`,
             fatal: true,
           }));
         }
@@ -320,6 +328,7 @@ export class MobileHifiService {
       foliaNative.mpvSetPropAsync(this.handle, 'mute', this.config.muted ? 'yes' : 'no');
       foliaNative.mpvSetPropAsync(this.handle, 'replaygain', mapReplayGainToMpv(this.config.replayGainMode));
     }
+    this.pushState();
   }
 
   load(req: MobileHifiLoadReq): boolean {
@@ -346,12 +355,13 @@ export class MobileHifiService {
     foliaNative.mpvSetPropAsync(this.handle, 'http-header-fields', pairs.join(','));
 
     foliaNative.mpvSetPropAsync(this.handle, 'loop-file', req.loopFile ? 'inf' : 'no');
+    // 在 loadfile 前先下发 pause，避免暂停载入时先瞬时出声再静音
+    foliaNative.mpvSetPropAsync(this.handle, 'pause', req.paused ? 'yes' : 'no');
     if (req.startSec && req.startSec > 0) {
       foliaNative.mpvCommand(this.handle, ['loadfile', req.url, 'replace', '-1', `start=${req.startSec}`]);
     } else {
       foliaNative.mpvCommand(this.handle, ['loadfile', req.url, 'replace']);
     }
-    foliaNative.mpvSetPropAsync(this.handle, 'pause', req.paused ? 'yes' : 'no');
     return true;
   }
 
@@ -359,6 +369,7 @@ export class MobileHifiService {
     if (this.handle) {
       this.state.paused = false;
       foliaNative.mpvSetPropAsync(this.handle, 'pause', 'no');
+      this.pushState();
     }
   }
 
@@ -366,6 +377,7 @@ export class MobileHifiService {
     if (this.handle) {
       this.state.paused = true;
       foliaNative.mpvSetPropAsync(this.handle, 'pause', 'yes');
+      this.pushState();
     }
   }
 

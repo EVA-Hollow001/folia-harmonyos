@@ -442,17 +442,17 @@ export const useElectronPlaybackBridge = ({
             }, autoHideDelayMs);
         };
 
-        const handlePointerMove = (event: MouseEvent | PointerEvent) => {
+        const handlePointerMove = (event: PointerEvent) => {
             if (event.clientY <= revealThreshold) {
                 revealTitlebarTemporarily();
-            } else {
+            } else if (event.clientY > revealThreshold + 24) {
                 hideTitlebar();
             }
         };
         const handlePointerDown = (event: PointerEvent) => {
             if (event.clientY <= revealThreshold) {
                 revealTitlebarTemporarily();
-            } else {
+            } else if (event.clientY > revealThreshold + 24) {
                 hideTitlebar();
             }
         };
@@ -461,7 +461,7 @@ export const useElectronPlaybackBridge = ({
             if (!touch) return;
             if (touch.clientY <= revealThreshold) {
                 revealTitlebarTemporarily();
-            } else {
+            } else if (touch.clientY > revealThreshold + 24) {
                 hideTitlebar();
             }
         };
@@ -469,7 +469,6 @@ export const useElectronPlaybackBridge = ({
         const handleWindowBlur = () => hideTitlebar();
 
         window.addEventListener('pointermove', handlePointerMove, { passive: true });
-        window.addEventListener('mousemove', handlePointerMove, { passive: true });
         window.addEventListener('pointerdown', handlePointerDown, { passive: true });
         window.addEventListener('touchstart', handleTouchStart, { passive: true });
         window.addEventListener('mouseleave', handleMouseLeave);
@@ -478,7 +477,6 @@ export const useElectronPlaybackBridge = ({
         return () => {
             clearAutoHideTimer();
             window.removeEventListener('pointermove', handlePointerMove);
-            window.removeEventListener('mousemove', handlePointerMove);
             window.removeEventListener('pointerdown', handlePointerDown);
             window.removeEventListener('touchstart', handleTouchStart);
             window.removeEventListener('mouseleave', handleMouseLeave);

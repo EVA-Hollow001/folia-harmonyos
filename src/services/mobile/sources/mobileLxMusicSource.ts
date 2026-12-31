@@ -138,7 +138,10 @@ function saveRecords(records: MobileLxScriptRecord[]): void {
     void getBridge()?.vaultSet?.(LX_SCRIPTS_V2_KEY, raw)?.catch(() => undefined);
 }
 
-function compileLxScript(code: string): { ok: boolean; handler: LxRequestHandler | null; platforms: string[]; error?: string } {
+function compileLxScript(
+    code: string,
+    scriptMeta?: { name?: string; version?: string; author?: string; description?: string },
+): { ok: boolean; handler: LxRequestHandler | null; platforms: string[]; error?: string } {
     const clean = normalizeLxCode(code);
     if (clean.length < 30 || /^\s*<(!doctype|html)/i.test(clean)) {
         return { ok: false, handler: null, platforms: [], error: '内容不是有效的洛雪 JS 脚本' };
@@ -148,6 +151,14 @@ function compileLxScript(code: string): { ok: boolean; handler: LxRequestHandler
         let declaredPlatforms: string[] = [];
         const lxApi = {
             version: '2.0.0',
+            env: 'mobile',
+            currentScriptInfo: {
+                name: scriptMeta?.name ?? '自定义音源',
+                version: scriptMeta?.version ?? '',
+                author: scriptMeta?.author ?? '',
+                description: scriptMeta?.description ?? '',
+                rawScript: clean,
+            },
             EVENT_NAMES: {
                 request: 'request',
                 inited: 'inited',
@@ -200,6 +211,10 @@ function compileLxScript(code: string): { ok: boolean; handler: LxRequestHandler
                     allowSelfSigned: true,
                 }).then(
                     (res) => {
+                        if (!res || res.status === 0) {
+                            callback(new Error((res && res.error) || 'network error'));
+                            return;
+                        }
                         let parsed: unknown = res.body;
                         try {
                             parsed = JSON.parse(res.body);
@@ -268,8 +283,26 @@ function compileLxScript(code: string): { ok: boolean; handler: LxRequestHandler
             },
         };
 
+        const sandboxOverlay: Record<PropertyKey, unknown> = { lx: lxApi };
+        const sandboxGlobal = new Proxy(sandboxOverlay, {
+            has(target, prop) {
+                return prop in target || prop in globalThis;
+            },
+            get(target, prop) {
+                if (prop in target) return target[prop];
+                const val = Reflect.get(globalThis, prop);
+                if (typeof val === 'function' && !/^[A-Z]/.test(String(prop))) {
+                    return val.bind(globalThis);
+                }
+                return val;
+            },
+            set(target, prop, value) {
+                target[prop] = value;
+                return true;
+            },
+        });
         const run = new Function('lx', 'globalThis', clean);
-        run(lxApi, { lx: lxApi });
+        run(lxApi, sandboxGlobal);
         const handler = listeners.get('request') ?? null;
         return {
             ok: true,
@@ -285,7 +318,12 @@ function reloadRuntime(records?: MobileLxScriptRecord[]): void {
     const list = records ?? readRecords();
     runtimeEntries = list.map((record) => {
         if (!record.enabled) return { record, handler: null };
-        const compiled = compileLxScript(record.code);
+        const compiled = compileLxScript(record.code, {
+            name: record.name,
+            version: record.version,
+            author: record.author,
+            description: record.description,
+        });
         return { record, handler: compiled.handler };
     });
 }
@@ -307,9 +345,9 @@ export function getLxScriptInfo(): { loaded: boolean; name: string; length: numb
 
 export function importLxScriptCode(rawText: string, fileName = '粘贴脚本.js'): { ok: boolean; record?: MobileLxScriptRecord; error?: string } {
     const code = normalizeLxCode(rawText);
-    const compiled = compileLxScript(code);
-    if (!compiled.ok) return { ok: false, error: compiled.error };
     const hdr = parseLxHeader(code, fileName);
+    const compiled = compileLxScript(code, hdr);
+    if (!compiled.ok) return { ok: false, error: compiled.error };
     const list = readRecords();
     const hasPrimary = list.some(x => x.primary);
     const rec: MobileLxScriptRecord = {
@@ -349,7 +387,7 @@ export async function importLxScriptsFromUrls(multilineUrls: string): Promise<{ 
     const bridge = getBridge();
     if (!bridge?.httpFetch) return { imported: 0, failed: ['网络桥不可用'] };
     const urls = multilineUrls
-        .split(/[\r\n,;]+/)
+        .split(/[\r\n\s]+/)
         .map(s => s.trim())
         .filter(s => /^https?:\/\//i.test(s));
     let imported = 0;
@@ -362,7 +400,13 @@ export async function importLxScriptsFromUrls(multilineUrls: string): Promise<{ 
                 continue;
             }
             const nameGuess = url.split('?')[0].split('/').pop() || '远程音源.js';
-            const res = importLxScriptCode(resp.body, decodeURIComponent(nameGuess));
+            let decodedName = nameGuess;
+            try {
+                decodedName = decodeURIComponent(nameGuess);
+            } catch {
+                decodedName = nameGuess;
+            }
+            const res = importLxScriptCode(resp.body, decodedName);
             if (res.ok) imported += 1;
             else failed.push(`${url}: ${res.error || '解析失败'}`);
         } catch (err) {
@@ -402,15 +446,24 @@ export async function resolveLxMusicUrl(source: string, songInfo: Record<string,
         .filter(e => e.record.enabled && e.handler)
         .sort((a, b) => (b.record.primary ? 1 : 0) - (a.record.primary ? 1 : 0));
     for (const entry of ordered) {
+        let timeoutId: ReturnType<typeof setTimeout> | undefined;
         try {
-            const res = await entry.handler!({
-                source,
-                action: 'musicUrl',
-                info: { musicInfo: songInfo, type: quality },
+            const timeoutPromise = new Promise<never>((_, reject) => {
+                timeoutId = setTimeout(() => reject(new Error('lx script timeout')), 12000);
             });
+            const res = await Promise.race([
+                Promise.resolve(entry.handler!({
+                    source,
+                    action: 'musicUrl',
+                    info: { musicInfo: songInfo, type: quality },
+                })),
+                timeoutPromise,
+            ]);
             if (typeof res === 'string' && /^https?:\/\//i.test(res)) return res;
         } catch {
             // try next script
+        } finally {
+            if (timeoutId !== undefined) clearTimeout(timeoutId);
         }
     }
     return null;

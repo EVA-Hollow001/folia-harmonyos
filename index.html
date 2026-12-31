@@ -368,6 +368,7 @@
           }
           if (!splash) return;
 
+          var blocksHidden = false;
           // 读取自定义开屏配置（folia_splash_custom_v1）
           try {
             var customRaw = window.localStorage && window.localStorage.getItem('folia_splash_custom_v1');
@@ -381,20 +382,24 @@
               }
               if (custom && custom.mode === 'custom') {
                 if (typeof custom.bgImage === 'string' && custom.bgImage.trim()) {
-                  var bgEl = document.createElement('div');
-                  bgEl.className = 'app-splash-bg';
-                  bgEl.style.backgroundImage = 'url("' + custom.bgImage.replace(/"/g, '\\"') + '")';
-                  var op = typeof custom.bgOpacity === 'number' && isFinite(custom.bgOpacity) ? Math.max(0, Math.min(1, custom.bgOpacity)) : 0.45;
-                  bgEl.style.opacity = String(op);
-                  splash.insertBefore(bgEl, splash.firstChild);
-                  var scrimEl = document.createElement('div');
-                  scrimEl.className = 'app-splash-scrim';
-                  splash.insertBefore(scrimEl, bgEl.nextSibling);
+                  var cleanedBg = custom.bgImage.replace(/[\r\n\0-\x1f\x7f]/g, '').trim();
+                  if (/^(?:data:image\/|https?:\/\/|blob:)/i.test(cleanedBg)) {
+                    var bgEl = document.createElement('div');
+                    bgEl.className = 'app-splash-bg';
+                    bgEl.style.backgroundImage = 'url("' + cleanedBg.replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '")';
+                    var op = typeof custom.bgOpacity === 'number' && isFinite(custom.bgOpacity) ? Math.max(0, Math.min(1, custom.bgOpacity)) : 0.45;
+                    bgEl.style.opacity = String(op);
+                    splash.insertBefore(bgEl, splash.firstChild);
+                    var scrimEl = document.createElement('div');
+                    scrimEl.className = 'app-splash-scrim';
+                    splash.insertBefore(scrimEl, bgEl.nextSibling);
+                  }
                 }
                 var innerEl = splash.querySelector('.app-splash-inner');
                 var blocksEl = splash.querySelector('.app-splash-blocks');
                 if (custom.showLogoBlocks === false && blocksEl) {
                   blocksEl.style.display = 'none';
+                  blocksHidden = true;
                 }
                 if (innerEl && typeof custom.title === 'string' && custom.title.trim()) {
                   var tEl = document.createElement('div');
@@ -458,6 +463,7 @@
             blocks.addEventListener('animationiteration', onIter);
           }
 
+          var noBlocksCloseTimer = null;
           window.__foliaSplashRequestClose = function () {
             if (closed) return;
             if (reduced) {
@@ -465,9 +471,19 @@
               return;
             }
             dismissRequested = true;
-            // 若未满 1 轮则等第 1 轮精确结束帧；若已满 >=1 轮则等当前轮精确结束帧
-            if (!blocks) {
-              doClose('no-blocks');
+            // 若隐藏了 F 拼块（animationiteration 永不触发）或缺失拼块节点，确保至少展示 900ms 后关闭
+            if (blocksHidden || !blocks) {
+              var elapsedNow = Math.round((performance.now ? performance.now() : Date.now()) - startMs);
+              var waitMs = Math.max(0, 900 - elapsedNow);
+              if (noBlocksCloseTimer) return;
+              if (waitMs === 0) {
+                doClose('custom-no-blocks');
+              } else {
+                noBlocksCloseTimer = window.setTimeout(function () {
+                  noBlocksCloseTimer = null;
+                  doClose('custom-no-blocks');
+                }, waitMs);
+              }
             }
           };
 

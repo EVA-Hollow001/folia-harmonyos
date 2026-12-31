@@ -374,21 +374,29 @@ struct MpvCtx {
 void ShutdownMpvCtx(MpvCtx* ctx) {
     if (!ctx) return;
     std::thread toJoin;
+    mpv_handle* wakeHandle = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(ctx->mu);
+        ctx->stop.store(true);
+        wakeHandle = ctx->handle;
+        if (ctx->worker.joinable()) {
+            toJoin = std::move(ctx->worker);
+        }
+    }
+    if (wakeHandle && g_mpv.wakeup) {
+        g_mpv.wakeup(wakeHandle);
+    }
+    if (toJoin.joinable()) toJoin.join();
+
     mpv_handle* handleToDestroy = nullptr;
     napi_threadsafe_function tsfnToRelease = nullptr;
     {
         std::lock_guard<std::mutex> lk(ctx->mu);
-        ctx->stop.store(true);
-        if (ctx->handle && g_mpv.wakeup) g_mpv.wakeup(ctx->handle);
-        if (ctx->worker.joinable()) {
-            toJoin = std::move(ctx->worker);
-        }
         tsfnToRelease = ctx->tsfn;
         ctx->tsfn = nullptr;
         handleToDestroy = ctx->handle;
         ctx->handle = nullptr;
     }
-    if (toJoin.joinable()) toJoin.join();
     if (tsfnToRelease) {
         napi_release_threadsafe_function(tsfnToRelease, napi_tsfn_abort);
     }
@@ -552,14 +560,19 @@ napi_value MpvInit(napi_env env, napi_callback_info info) {
         MpvCtx* ctx = nullptr;
         napi_get_value_external(env, argv[0], reinterpret_cast<void**>(&ctx));
         if (ctx && ctx->handle) {
-            if (g_mpv.request_log_messages) g_mpv.request_log_messages(ctx->handle, "warn");
-            rc = g_mpv.initialize(ctx->handle);
-            if (rc >= 0) {
-                napi_value resName = nullptr;
-                napi_create_string_utf8(env, "FoliaMpvEvent", NAPI_AUTO_LENGTH, &resName);
-                napi_create_threadsafe_function(env, argv[1], nullptr, resName, 0, 1, nullptr, nullptr, nullptr, CallJsEvent, &ctx->tsfn);
-                ctx->stop.store(false);
-                ctx->worker = std::thread(EventLoop, ctx);
+            std::lock_guard<std::mutex> lk(ctx->mu);
+            if (ctx->worker.joinable() || ctx->tsfn != nullptr || !ctx->handle) {
+                rc = -1;
+            } else {
+                if (g_mpv.request_log_messages) g_mpv.request_log_messages(ctx->handle, "warn");
+                rc = g_mpv.initialize(ctx->handle);
+                if (rc >= 0) {
+                    napi_value resName = nullptr;
+                    napi_create_string_utf8(env, "FoliaMpvEvent", NAPI_AUTO_LENGTH, &resName);
+                    napi_create_threadsafe_function(env, argv[1], nullptr, resName, 0, 1, nullptr, nullptr, nullptr, CallJsEvent, &ctx->tsfn);
+                    ctx->stop.store(false);
+                    ctx->worker = std::thread(EventLoop, ctx);
+                }
             }
         }
     }

@@ -275,19 +275,36 @@ const createExportService = ({ app, BrowserWindow, resolveFfmpeg, getModClients 
                 if (!hostWin) {
                     throw new Error('export-window-missing');
                 }
+                const startWallMs = Date.now();
+                const frameIntervalMs = 1000 / Math.max(1, renderSpec.fps);
                 for (let frame = 0; frame < totalFrames; frame += 1) {
                     if (cancelled) {
                         ohosSession.abort();
                         return finish({ ok: false, cancelled: true, error: 'export-cancelled' });
                     }
+                    if (frame > 0) {
+                        const targetWallMs = startWallMs + frame * frameIntervalMs;
+                        while (Date.now() < targetWallMs) {
+                            if (cancelled) {
+                                ohosSession.abort();
+                                return finish({ ok: false, cancelled: true, error: 'export-cancelled' });
+                            }
+                            const waitMs = Math.min(30, targetWallMs - Date.now());
+                            if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
+                        }
+                    }
                     let image = await hostWin.webContents.capturePage();
                     if (!image || image.isEmpty()) throw new Error('export-capture-empty');
                     image = image.resize({ width: renderSpec.width, height: renderSpec.height });
                     const bitmap = Buffer.from(image.getBitmap());
-                    ohosSession.writeFrame(bitmap);
+                    if (!ohosSession.writeFrame(bitmap)) {
+                        throw new Error('export-write-frame-failed');
+                    }
                     onProgress({ phase: 'rendering', frame: frame + 1, totalFrames, percent: Math.round(((frame + 1) / totalFrames) * 100) });
                 }
-                ohosSession.close();
+                if (!ohosSession.close()) {
+                    throw new Error('export-close-failed');
+                }
                 keepOutput = true;
                 const stat = fs.statSync(outputPath);
                 onProgress({ phase: 'done', frame: totalFrames, totalFrames, percent: 100 });

@@ -36,10 +36,47 @@ const getBridge = (): MobileBridge | undefined => (
         : undefined
 );
 
+let biliBuvidPromise: Promise<void> | null = null;
+
+async function ensureBiliBuvid(): Promise<void> {
+    if (getCookieValue(BILI_COOKIE_DOMAIN, 'buvid3')) return;
+    if (biliBuvidPromise) return biliBuvidPromise;
+    const bridge = getBridge();
+    if (!bridge?.httpFetch) return;
+    biliBuvidPromise = (async () => {
+        try {
+            const resp = await bridge.httpFetch!({
+                url: 'https://api.bilibili.com/x/frontend/finger/spi',
+                method: 'GET',
+                headers: {
+                    'User-Agent': BILI_UA,
+                    Referer: 'https://www.bilibili.com/',
+                },
+                responseType: 'text',
+                timeoutMs: 12000,
+            });
+            if (resp.setCookies?.length) ingestSetCookies(BILI_COOKIE_DOMAIN, resp.setCookies);
+            const parsed = JSON.parse(resp.body || '{}') as { data?: { b_3?: string; b_4?: string } };
+            const cookies: string[] = [];
+            if (parsed?.data?.b_3) cookies.push(`buvid3=${parsed.data.b_3}; Domain=.bilibili.com; Path=/`);
+            if (parsed?.data?.b_4) cookies.push(`buvid4=${parsed.data.b_4}; Domain=.bilibili.com; Path=/`);
+            if (cookies.length > 0) ingestSetCookies(BILI_COOKIE_DOMAIN, cookies);
+        } catch {
+            // 忽略风控指纹获取失败，继续尝试主请求
+        } finally {
+            biliBuvidPromise = null;
+        }
+    })();
+    return biliBuvidPromise;
+}
+
 async function biliFetchJson(url: string): Promise<Record<string, unknown>> {
     await ensureMobileCookieJarHydrated();
     const bridge = getBridge();
     if (!bridge?.httpFetch) throw new Error('foliaMobile.httpFetch unavailable');
+    if (!url.includes('/finger/spi') && !getCookieValue(BILI_COOKIE_DOMAIN, 'buvid3')) {
+        await ensureBiliBuvid();
+    }
     const cookie = getCookieHeader(BILI_COOKIE_DOMAIN);
     const resp = await bridge.httpFetch({
         url,
@@ -114,7 +151,12 @@ function normalizeCover(pic: string | undefined): string {
 export async function biliGenerateQr(): Promise<{ qrcodeKey: string; url: string }> {
     const res = await biliFetchJson('https://passport.bilibili.com/x/passport-login/web/qrcode/generate');
     const data = (res.data as Record<string, unknown> | undefined) ?? {};
-    return { qrcodeKey: String(data.qrcode_key || ''), url: String(data.url || '') };
+    const qrcodeKey = String(data.qrcode_key || '');
+    const url = String(data.url || '');
+    if (Number(res.code ?? -1) !== 0 || !qrcodeKey || !url) {
+        throw new Error(String(res.message || `获取 B 站登录二维码失败（code=${String(res.code ?? -1)}）`));
+    }
+    return { qrcodeKey, url };
 }
 
 export async function biliPollQr(qrcodeKey: string): Promise<{ code: number; message: string }> {
@@ -225,6 +267,7 @@ export function registerMobileBilibiliSource(): void {
         } as unknown as OnlineMusicProvider['search'],
         library: {
             getPlaylists: async (): Promise<ProviderCollection[]> => {
+                await ensureMobileCookieJarHydrated();
                 const mid = getCookieValue(BILI_COOKIE_DOMAIN, 'DedeUserID');
                 if (!mid) return [];
                 const res = await biliFetchJson(`https://api.bilibili.com/x/v3/fav/folder/created/list-all?up_mid=${encodeURIComponent(mid)}`);

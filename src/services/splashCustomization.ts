@@ -50,12 +50,20 @@ export function readSplashCustomization(): SplashCustomization {
     }
 }
 
-export function writeSplashCustomization(next: SplashCustomization): void {
-    if (typeof window === 'undefined') return;
+export function sanitizeSplashImageUrl(raw: string): string {
+    const cleaned = String(raw || '').replace(/[\r\n\0-\x1f\x7f]/g, '').trim();
+    if (!cleaned) return '';
+    return /^(?:data:image\/|https?:\/\/|blob:)/i.test(cleaned) ? cleaned : '';
+}
+
+export function writeSplashCustomization(next: SplashCustomization): boolean {
+    if (typeof window === 'undefined') return false;
     try {
         localStorage.setItem(SPLASH_CUSTOM_STORAGE_KEY, JSON.stringify(next));
+        return true;
     } catch {
-        // 存储空间不足（例如超大 base64 图片）时忽略并由调用方提示。
+        // 存储空间不足（例如超大 base64 图片）时返回 false 由调用方降级或提示。
+        return false;
     }
 }
 
@@ -82,6 +90,8 @@ export async function compressImageFileToDataUrl(file: File, maxEdge = 1280, qua
     canvas.height = th;
     const ctx = canvas.getContext('2d');
     if (!ctx) return dataUrl;
+    ctx.fillStyle = '#09090b';
+    ctx.fillRect(0, 0, tw, th);
     ctx.drawImage(img, 0, 0, tw, th);
     return canvas.toDataURL('image/jpeg', quality);
 }
@@ -110,16 +120,15 @@ export function previewSplashOverlay(cfg: SplashCustomization): void {
         "font-family:'Inter',system-ui,-apple-system,'Segoe UI',sans-serif",
     ].join(';');
 
-    if (cfg.mode === 'custom' && cfg.bgImage.trim()) {
+    const safeBgUrl = cfg.mode === 'custom' ? sanitizeSplashImageUrl(cfg.bgImage) : '';
+    if (safeBgUrl) {
         const bg = document.createElement('div');
-        bg.style.cssText = [
-            'position:absolute',
-            'inset:0',
-            `background-image:url("${cfg.bgImage.replace(/"/g, '\\"')}")`,
-            'background-size:cover',
-            'background-position:center',
-            `opacity:${Math.max(0, Math.min(1, cfg.bgOpacity))}`,
-        ].join(';');
+        bg.style.position = 'absolute';
+        bg.style.inset = '0';
+        bg.style.backgroundImage = `url("${safeBgUrl.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}")`;
+        bg.style.backgroundSize = 'cover';
+        bg.style.backgroundPosition = 'center';
+        bg.style.opacity = String(Math.max(0, Math.min(1, cfg.bgOpacity)));
         wrap.appendChild(bg);
 
         const scrim = document.createElement('div');

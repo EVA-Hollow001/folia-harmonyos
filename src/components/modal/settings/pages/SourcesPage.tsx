@@ -113,6 +113,26 @@ const MobileSourcesPage: React.FC = () => {
     const [lxInfo, setLxInfo] = React.useState(() => getLxScriptInfo());
     const [localBusy, setLocalBusy] = React.useState(false);
     const [savedTip, setSavedTip] = React.useState('');
+    const biliTimerRef = React.useRef<number | null>(null);
+    const savedTipTimerRef = React.useRef<number | null>(null);
+
+    React.useEffect(() => () => {
+        if (biliTimerRef.current !== null) {
+            window.clearInterval(biliTimerRef.current);
+            biliTimerRef.current = null;
+        }
+        if (savedTipTimerRef.current !== null) {
+            window.clearTimeout(savedTipTimerRef.current);
+            savedTipTimerRef.current = null;
+        }
+    }, []);
+
+    const clearBiliTimer = () => {
+        if (biliTimerRef.current !== null) {
+            window.clearInterval(biliTimerRef.current);
+            biliTimerRef.current = null;
+        }
+    };
 
     const refreshLx = () => {
         setLxList(listLxScripts());
@@ -127,7 +147,11 @@ const MobileSourcesPage: React.FC = () => {
         registerWebSources();
         setSavedTip(qq ? '已切换至外部 QQ API 并重载音源' : '已启用手机内置免后端 QQ 音乐协议');
         setStatusMessage({ type: 'success', text: '音源设置已保存并生效' });
-        window.setTimeout(() => setSavedTip(''), 3000);
+        if (savedTipTimerRef.current !== null) window.clearTimeout(savedTipTimerRef.current);
+        savedTipTimerRef.current = window.setTimeout(() => {
+            savedTipTimerRef.current = null;
+            setSavedTip('');
+        }, 3000);
     };
 
     const handleSaveQqCookie = () => {
@@ -155,26 +179,32 @@ const MobileSourcesPage: React.FC = () => {
     };
 
     const handleBiliQr = async () => {
+        clearBiliTimer();
         try {
             const qr = await biliGenerateQr();
+            if (!qr.qrcodeKey || !qr.url) {
+                setBiliQrUrl('');
+                setBiliStatus('未获取到有效二维码，请稍后重试');
+                return;
+            }
             setBiliQrUrl(qr.url);
             setBiliStatus('请使用 B 站 App 扫码确认');
-            const timer = window.setInterval(async () => {
+            biliTimerRef.current = window.setInterval(async () => {
                 try {
                     const p = await biliPollQr(qr.qrcodeKey);
                     if (p.code === 0) {
-                        window.clearInterval(timer);
+                        clearBiliTimer();
                         setBiliStatus('B 站扫码登录成功');
                         setBiliQrUrl('');
                         setStatusMessage({ type: 'success', text: 'B 站登录成功' });
                     } else if (p.code === 86038) {
-                        window.clearInterval(timer);
+                        clearBiliTimer();
                         setBiliStatus('二维码已过期，请重试');
                     } else if (p.code === 86090) {
                         setBiliStatus('已扫码，请在手机确认');
                     }
                 } catch {
-                    window.clearInterval(timer);
+                    clearBiliTimer();
                 }
             }, 2500);
         } catch (err) {
@@ -294,7 +324,7 @@ const MobileSourcesPage: React.FC = () => {
                 />
                 <Row label="哔哩哔哩音源" hint={biliStatus || '支持 WBI 签名搜歌、收藏夹与 DASH 高码率音频'}>
                     <Button onClick={() => void handleBiliQr()}>生成登录二维码</Button>
-                    <Button variant="quiet" onClick={() => { void biliLogout(); setBiliStatus('已退出 B 站登录'); }}>退出</Button>
+                    <Button variant="quiet" onClick={() => { clearBiliTimer(); setBiliQrUrl(''); void biliLogout(); setBiliStatus('已退出 B 站登录'); }}>退出</Button>
                 </Row>
                 {biliQrUrl && (
                     <Row label="扫码链接" hint="点击在系统浏览器或 B 站 App 中打开确认授权">

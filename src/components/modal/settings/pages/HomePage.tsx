@@ -16,6 +16,7 @@ import { useGridViewSettingsStore } from '../../../../stores/useGridViewSettings
 import { useHomeLayoutSettingsStore, type StartupHomeTab } from '../../../../stores/useHomeLayoutSettingsStore';
 import { useLibraryStore } from '../../../../stores/useLibraryStore';
 import { useOnlineProviderAccountStore } from '../../../../stores/useOnlineProviderAccountStore';
+import { setStatusMessage } from '../../../../stores/useStatusMessageStore';
 import { SCRATCHPAD_HANDLE_STYLE_LABEL_KEYS, SCRATCHPAD_HANDLE_STYLES, useScratchpadSettingsStore } from '../../../../stores/useScratchpadSettingsStore';
 import { useFoliumRegistryEntries } from '../../../../mods/runtime/registry';
 import { homeTabsRegistry } from '../../../../mods/folium/registries/homeTabs';
@@ -85,12 +86,16 @@ const HomePage: React.FC = () => {
     const modHomeEntries = useFoliumRegistryEntries(homeTabsRegistry);
     const [splashCfg, setSplashCfg] = React.useState<SplashCustomization>(() => readSplashCustomization());
     const fileInputRef = React.useRef<HTMLInputElement | null>(null);
-    const updateSplash = React.useCallback((patch: Partial<SplashCustomization>) => {
-        setSplashCfg(prev => {
-            const next = { ...prev, ...patch };
-            writeSplashCustomization(next);
-            return next;
-        });
+    const splashCfgRef = React.useRef<SplashCustomization>(splashCfg);
+    splashCfgRef.current = splashCfg;
+    const updateSplash = React.useCallback((patch: Partial<SplashCustomization>): boolean => {
+        const next = { ...splashCfgRef.current, ...patch };
+        const saved = writeSplashCustomization(next);
+        if (saved) {
+            splashCfgRef.current = next;
+            setSplashCfg(next);
+        }
+        return saved;
     }, []);
     const handlePickSplashBg = React.useCallback(async (e: React.ChangeEvent<HTMLInputElement>) => {
         const file = e.target.files?.[0];
@@ -98,9 +103,14 @@ const HomePage: React.FC = () => {
         if (!file) return;
         try {
             const compressed = await compressImageFileToDataUrl(file, 1280, 0.82);
-            updateSplash({ bgImage: compressed, mode: 'custom' });
+            if (updateSplash({ bgImage: compressed, mode: 'custom' })) return;
+            // 首次写入失败时自动降级二次压缩重试
+            const smaller = await compressImageFileToDataUrl(file, 960, 0.65);
+            if (!updateSplash({ bgImage: smaller, mode: 'custom' })) {
+                setStatusMessage({ type: 'error', text: '图片体积过大或本地存储空间不足，请换一张较小的图片' });
+            }
         } catch {
-            // ignore bad image
+            setStatusMessage({ type: 'error', text: '读取或处理背景图片失败，请换一张图片重试' });
         }
     }, [updateSplash]);
     const home = useHomeLayoutSettingsStore(useShallow(state => ({

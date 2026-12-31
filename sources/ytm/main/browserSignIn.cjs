@@ -337,20 +337,32 @@ function extractYoutubeCookiesFromText(rawText) {
       return toCookie(name, value, ACCOUNT_DOMAIN, '/');
     }).filter(Boolean);
   };
+  const AUTH_COOKIE_NAMES = new Set(['SAPISID', '__Secure-3PAPISID', 'HSID', 'SSID', 'APISID', 'SID']);
+  const normalizeAuthDomains = (list) => {
+    const out = list.slice();
+    const hasRoot = new Set(list.filter(c => c.domain === ACCOUNT_DOMAIN).map(c => c.name));
+    for (const c of list) {
+      if (AUTH_COOKIE_NAMES.has(c.name) && c.domain !== ACCOUNT_DOMAIN && isYoutubeHost(c.domain.replace(/^\./, '').toLowerCase()) && !hasRoot.has(c.name)) {
+        out.push({ name: c.name, value: c.value, domain: ACCOUNT_DOMAIN, path: '/' });
+        hasRoot.add(c.name);
+      }
+    }
+    return out;
+  };
 
   // 1) JSON array (Cookie-Editor export)
   if (text.startsWith('[')) {
     try {
       const parsed = JSON.parse(text);
       if (Array.isArray(parsed)) {
-        const list = youtubeCookies(parsed.map(c => toCookie(c?.name, c?.value, c?.domain || ACCOUNT_DOMAIN, c?.path || '/')));
+        const list = normalizeAuthDomains(youtubeCookies(parsed.map(c => toCookie(c?.name, c?.value, c?.domain || ACCOUNT_DOMAIN, c?.path || '/'))));
         if (isSignedIn(list)) return list;
       }
     } catch {}
   }
 
-  // 2) DevTools Copy as cURL (-H 'cookie: ...' or -b '...')
-  const curlHeader = text.match(/-H\s+['"]cookie:\s*([^'"]+)['"]/i) || text.match(/(?:^|\s)(?:-b|--cookie)\s+['"]([^'"]+)['"]/i);
+  // 2) DevTools Copy as cURL (-H 'cookie: ...', --header 'cookie: ...', or -b '...')
+  const curlHeader = text.match(/(?:^|\s)(?:-H|--header)\s+['"]cookie:\s*([^'"]+)['"]/i) || text.match(/(?:^|\s)(?:-b|--cookie)\s+['"]([^'"]+)['"]/i);
   if (curlHeader && curlHeader[1]) {
     const list = fromHeader(curlHeader[1]);
     if (isSignedIn(list)) return list;
@@ -365,12 +377,12 @@ function extractYoutubeCookiesFromText(rawText) {
 
   // 4) Netscape cookies.txt (tab separated 7 columns)
   if (text.includes('\t')) {
-    const list = youtubeCookies(text.split(/\r?\n/).map(line => {
+    const list = normalizeAuthDomains(youtubeCookies(text.split(/\r?\n/).map(line => {
       if (!line || line.startsWith('#')) return null;
       const cols = line.split('\t');
       if (cols.length < 7) return null;
       return toCookie(cols[5], cols[6], cols[0], cols[2]);
-    }).filter(Boolean));
+    }).filter(Boolean)));
     if (isSignedIn(list)) return list;
   }
 
@@ -380,6 +392,20 @@ function extractYoutubeCookiesFromText(rawText) {
 }
 
 let lastExternalCapturedCookies = [];
+
+function getElectron() {
+  const modName = 'elec' + 'tron';
+  try {
+    if (process.mainModule && typeof process.mainModule.require === 'function') {
+      return process.mainModule.require(modName);
+    }
+  } catch {}
+  try {
+    return typeof require === 'function' ? require(modName) : null;
+  } catch {
+    return null;
+  }
+}
 
 function createBrowserSignIn({
   spawn = childProcess.spawn, exists = fs.existsSync, platform = process.platform, env = process.env, now = Date.now,
@@ -452,26 +478,31 @@ function createBrowserSignIn({
       let stopped = false;
       let ended = false;
       let timer = null;
+      let timeoutTimer = null;
+      let onWindowFocus = null;
+      let electronRef = null;
       let finish;
       lastExternalCapturedCookies = [];
       const closed = new Promise(resolve => {
         finish = outcome => {
           if (ended) return;
           ended = true;
-          try { clearInterval(timer); } catch {}
+          try { if (timer) clearInterval(timer); } catch {}
+          try { if (timeoutTimer) clearTimeout(timeoutTimer); } catch {}
+          try {
+            if (electronRef && electronRef.app && onWindowFocus) {
+              electronRef.app.removeListener('browser-window-focus', onWindowFocus);
+            }
+          } catch {}
           log(`[Ytm] External browser sign-in ended after ${now() - startedAt}ms: ${outcome}`);
           resolve(outcome);
         };
       });
       try {
-        const electron = process.mainModule ? process.mainModule.require('electron') : null;
+        const electron = getElectron();
         if (!electron) throw new Error('electron unavailable');
-        const readCandidate = () => {
-          try {
-            const clip = electron.clipboard ? electron.clipboard.readText() : '';
-            const fromClip = extractYoutubeCookiesFromText(clip);
-            if (isSignedIn(fromClip)) return fromClip;
-          } catch {}
+        electronRef = electron;
+        const readCookieFile = () => {
           try {
             const cf = path.join(electron.app.getPath('userData'), 'ytm-cookie.txt');
             if (fs.existsSync(cf)) {
@@ -481,11 +512,19 @@ function createBrowserSignIn({
           } catch {}
           return [];
         };
+        const readCandidate = () => {
+          try {
+            const clip = electron.clipboard ? electron.clipboard.readText() : '';
+            const fromClip = extractYoutubeCookiesFromText(clip);
+            if (isSignedIn(fromClip)) return fromClip;
+          } catch {}
+          return readCookieFile();
+        };
         const immediate = readCandidate();
         if (isSignedIn(immediate)) {
           lastExternalCapturedCookies = immediate;
           setTimeout(() => finish('closed'), 50);
-          return { closed, stop() { stopped = true; finish('stopped'); } };
+          return { closed, stop() { stopped = true; lastExternalCapturedCookies = []; finish('stopped'); } };
         }
         const initialClip = (() => {
           try { return electron.clipboard ? electron.clipboard.readText() : ''; } catch { return ''; }
@@ -494,7 +533,8 @@ function createBrowserSignIn({
           electron.shell.openExternal(SIGN_IN_URL).catch(() => {});
           log('[Ytm] Opened system default browser (Haitai) for YouTube Music sign-in');
         }
-        timer = setInterval(() => {
+        // 仅在窗口重新获得焦点时读取一次剪贴板，避免后台高频轮询剪贴板
+        onWindowFocus = () => {
           if (ended || stopped) return;
           try {
             const clip = electron.clipboard ? electron.clipboard.readText() : '';
@@ -502,23 +542,39 @@ function createBrowserSignIn({
               const parsed = extractYoutubeCookiesFromText(clip);
               if (isSignedIn(parsed)) {
                 lastExternalCapturedCookies = parsed;
-                log('[Ytm] Captured valid YouTube cookies from clipboard');
+                log('[Ytm] Captured valid YouTube cookies from clipboard on focus');
                 finish('closed');
                 return;
               }
             }
-            const cf = path.join(electron.app.getPath('userData'), 'ytm-cookie.txt');
-            if (fs.existsSync(cf)) {
-              const fromFile = extractYoutubeCookiesFromText(fs.readFileSync(cf, 'utf8'));
-              if (isSignedIn(fromFile)) {
-                lastExternalCapturedCookies = fromFile;
-                log('[Ytm] Captured valid YouTube cookies from ytm-cookie.txt');
-                finish('closed');
-              }
+            const fromFile = readCookieFile();
+            if (isSignedIn(fromFile)) {
+              lastExternalCapturedCookies = fromFile;
+              log('[Ytm] Captured valid YouTube cookies from ytm-cookie.txt on focus');
+              finish('closed');
             }
           } catch {}
-        }, 1500);
+        };
+        if (electron.app && typeof electron.app.on === 'function') {
+          electron.app.on('browser-window-focus', onWindowFocus);
+        }
+        // 低频仅检查 ytm-cookie.txt 文件（绝不后台轮询剪贴板）
+        timer = setInterval(() => {
+          if (ended || stopped) return;
+          const fromFile = readCookieFile();
+          if (isSignedIn(fromFile)) {
+            lastExternalCapturedCookies = fromFile;
+            log('[Ytm] Captured valid YouTube cookies from ytm-cookie.txt');
+            finish('closed');
+          }
+        }, 3000);
         if (timer.unref) timer.unref();
+        timeoutTimer = setTimeout(() => {
+          if (ended || stopped) return;
+          log('[Ytm] External browser sign-in timed out after 5 minutes');
+          finish('stopped');
+        }, 5 * 60 * 1000);
+        if (timeoutTimer.unref) timeoutTimer.unref();
       } catch (error) {
         warn(`[Ytm] External browser sign-in failed to start (${error?.code ?? 'unknown'})`);
         finish('at-once');
@@ -528,6 +584,7 @@ function createBrowserSignIn({
         stop() {
           if (ended || stopped) return;
           stopped = true;
+          lastExternalCapturedCookies = [];
           finish('stopped');
         },
       };
@@ -550,7 +607,7 @@ function createBrowserSignIn({
       });
       const partition = 'persist:ytm-signin';
       try {
-        const electron = process.mainModule ? process.mainModule.require('electron') : null;
+        const electron = getElectron();
         if (!electron) throw new Error('electron unavailable');
         const ses = electron.session.fromPartition(partition);
         if (ses && typeof ses.setProxy === 'function') {
@@ -656,12 +713,14 @@ function createBrowserSignIn({
   //   'protocol'    - what came over the pipe was not an answer to the question.
   const readCookies = (browserPath, profileDir, { timeoutMs = READ_LIMIT_MS } = {}) => new Promise((resolve, reject) => {
     if (browserPath === 'external-browser') {
-      resolve(lastExternalCapturedCookies || []);
+      const captured = (lastExternalCapturedCookies || []).slice();
+      lastExternalCapturedCookies = [];
+      resolve(captured);
       return;
     }
     if (browserPath === 'electron') {
       try {
-        const electron = process.mainModule ? process.mainModule.require('electron') : null;
+        const electron = getElectron();
         if (!electron) throw new Error('electron unavailable');
         const ses = electron.session.fromPartition('persist:ytm-signin');
         ses.cookies.get({}).then(list => {

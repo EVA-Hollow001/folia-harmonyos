@@ -33,7 +33,6 @@ export class MobileHifiHttpProxy {
   private seq: number = 0;
   private entries: Map<string, ProxyStreamEntry> = new Map<string, ProxyStreamEntry>();
   private activeCleanups: Array<() => void> = [];
-  private textDecoder: util.TextDecoder = util.TextDecoder.create('utf-8', { ignoreBOM: true });
   private textEncoder: util.TextEncoder = new util.TextEncoder();
   private onDebugLog: ((line: string) => void) | null = null;
 
@@ -89,12 +88,11 @@ export class MobileHifiHttpProxy {
         copiedHeaders[k] = headers[k];
       }
     }
-    // 清理过旧条目，保持内存精简
-    if (this.entries.size > 32) {
+    // 清理过旧条目，保持内存精简（64 条上限配合命中刷新 LRU，避免长曲目 seek 时 404）
+    while (this.entries.size >= 64) {
       const firstKey = this.entries.keys().next().value as string | undefined;
-      if (firstKey) {
-        this.entries.delete(firstKey);
-      }
+      if (!firstKey) break;
+      this.entries.delete(firstKey);
     }
     this.entries.set(token, {
       url,
@@ -161,12 +159,22 @@ export class MobileHifiHttpProxy {
   private handleConnection(conn: socket.TCPSocketConnection): void {
     let headerBuf = '';
     let handled = false;
+    const reqDecoder = util.TextDecoder.create('utf-8', { ignoreBOM: true });
     const state: ProxyConnState = { closed: false };
     let client: http.HttpRequest | null = null;
+    let headerTimer: number = -1;
+
+    const clearHeaderTimer = (): void => {
+      if (headerTimer >= 0) {
+        clearTimeout(headerTimer);
+        headerTimer = -1;
+      }
+    };
 
     const cleanup = (): void => {
       if (state.closed) return;
       state.closed = true;
+      clearHeaderTimer();
       this.removeConnCleanup(cleanup);
       if (client) {
         try {
@@ -184,6 +192,11 @@ export class MobileHifiHttpProxy {
     };
 
     this.registerConnCleanup(cleanup);
+    headerTimer = setTimeout(() => {
+      if (!handled && !state.closed) {
+        cleanup();
+      }
+    }, 10000);
 
     conn.on('close', () => {
       cleanup();
@@ -196,7 +209,7 @@ export class MobileHifiHttpProxy {
     conn.on('message', (msg: socket.SocketMessageInfo) => {
       if (handled || state.closed) return;
       const chunk = new Uint8Array(msg.message);
-      headerBuf += this.textDecoder.decodeToString(chunk);
+      headerBuf += reqDecoder.decodeToString(chunk, { stream: true });
       const endIdx = headerBuf.indexOf('\r\n\r\n');
       if (endIdx < 0) {
         if (headerBuf.length > 16384) {
@@ -205,6 +218,7 @@ export class MobileHifiHttpProxy {
         return;
       }
       handled = true;
+      clearHeaderTimer();
       const parsed = this.parseRequest(headerBuf.substring(0, endIdx));
       if (parsed.method === 'OPTIONS') {
         const preflight = 'HTTP/1.1 204 No Content\r\n'
@@ -226,6 +240,9 @@ export class MobileHifiHttpProxy {
         void this.sendText(conn, 'HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n').finally(cleanup);
         return;
       }
+      // 刷新 LRU 热度，保护当前正在播放或频繁 seek 的流 token
+      this.entries.delete(token);
+      this.entries.set(token, entry);
       client = http.createHttp();
       this.pumpUpstream(conn, client, entry, parsed, state, cleanup);
     });
@@ -461,7 +478,7 @@ export class MobileHifiHttpProxy {
         sendErrorStatus(code);
         return;
       }
-      if (headersDeferred && !state.closed) {
+      if ((headersDeferred || (!headersSent && code >= 200 && code < 400)) && !state.closed) {
         flushDeferredAsOk(true);
       }
     }).catch((err: BusinessError) => {

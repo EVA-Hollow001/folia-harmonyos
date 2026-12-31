@@ -167,6 +167,35 @@ export async function mobileInvokeModNetFetch(
     }
 }
 
+const memSecretsCache = new Map<string, Record<string, string>>();
+const secretsHydratePromises = new Map<string, Promise<Record<string, string>>>();
+
+function ensureSecretsLoaded(storeKey: string): Promise<Record<string, string>> {
+    const cached = memSecretsCache.get(storeKey);
+    if (cached) return Promise.resolve(cached);
+    const pending = secretsHydratePromises.get(storeKey);
+    if (pending) return pending;
+    const promise = (async () => {
+        let data: Record<string, string> = {};
+        try {
+            const raw = localStorage.getItem(storeKey) || (await getBridge()?.vaultGet?.(storeKey)) || '';
+            if (raw) {
+                const parsed = JSON.parse(raw) as unknown;
+                if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                    data = parsed as Record<string, string>;
+                }
+            }
+        } catch {
+            data = {};
+        }
+        memSecretsCache.set(storeKey, data);
+        secretsHydratePromises.delete(storeKey);
+        return data;
+    })();
+    secretsHydratePromises.set(storeKey, promise);
+    return promise;
+}
+
 export async function mobileInvokeModSecrets(
     modId: string,
     operation: 'get' | 'has' | 'set' | 'declare' | 'state',
@@ -175,13 +204,7 @@ export async function mobileInvokeModSecrets(
 ): Promise<{ ok: boolean; result?: unknown; error?: string }> {
     if (operation === 'declare') return { ok: true, result: true };
     const storeKey = `folia_mod_secrets_${modId}`;
-    let data: Record<string, string> = {};
-    try {
-        const raw = localStorage.getItem(storeKey) || (await getBridge()?.vaultGet?.(storeKey)) || '';
-        if (raw) data = JSON.parse(raw) as Record<string, string>;
-    } catch {
-        data = {};
-    }
+    const data = await ensureSecretsLoaded(storeKey);
     if (operation === 'state') {
         return { ok: true, result: { persistent: true, stored: Object.keys(data) } };
     }
@@ -210,19 +233,15 @@ export async function mobileInvokeModSecrets(
 }
 
 const memStorageFallback = new Map<string, Record<string, unknown>>();
+const storageHydratePromises = new Map<string, Promise<Record<string, unknown>>>();
 
-export async function mobileInvokeModStorage(
-    modId: string,
-    operation: 'get' | 'set' | 'has' | 'delete' | 'keys',
-    key?: string,
-    value?: unknown,
-): Promise<{ ok: boolean; result?: unknown }> {
-    const storeKey = `folia_mod_storage_${modId}`;
-    let data: Record<string, unknown> = {};
-    const mem = memStorageFallback.get(storeKey);
-    if (mem) {
-        data = mem;
-    } else {
+function ensureStorageLoaded(storeKey: string): Promise<Record<string, unknown>> {
+    const cached = memStorageFallback.get(storeKey);
+    if (cached) return Promise.resolve(cached);
+    const pending = storageHydratePromises.get(storeKey);
+    if (pending) return pending;
+    const promise = (async () => {
+        let data: Record<string, unknown> = {};
         try {
             const raw = localStorage.getItem(storeKey) || (await getBridge()?.vaultGet?.(storeKey)) || '';
             if (raw) {
@@ -235,7 +254,21 @@ export async function mobileInvokeModStorage(
             data = {};
         }
         memStorageFallback.set(storeKey, data);
-    }
+        storageHydratePromises.delete(storeKey);
+        return data;
+    })();
+    storageHydratePromises.set(storeKey, promise);
+    return promise;
+}
+
+export async function mobileInvokeModStorage(
+    modId: string,
+    operation: 'get' | 'set' | 'has' | 'delete' | 'keys',
+    key?: string,
+    value?: unknown,
+): Promise<{ ok: boolean; result?: unknown }> {
+    const storeKey = `folia_mod_storage_${modId}`;
+    const data = await ensureStorageLoaded(storeKey);
     if (operation === 'get') return { ok: true, result: key ? data[key] : undefined };
     if (operation === 'has') return { ok: true, result: key ? key in data : false };
     if (operation === 'keys') return { ok: true, result: Object.keys(data) };

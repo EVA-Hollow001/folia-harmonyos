@@ -51,7 +51,7 @@ const blurImageOnce = (url: string): Promise<string | null> => new Promise((reso
             c.width = 160;
             c.height = 160;
             const ctx = c.getContext('2d');
-            if (!ctx) { resolve(null); return; }
+            if (!ctx) { resolve(url); return; }
             ctx.filter = 'blur(18px) saturate(1.45)';
             ctx.drawImage(img, -20, -20, 200, 200);
             resolve(c.toDataURL('image/jpeg', 0.82));
@@ -62,7 +62,18 @@ const blurImageOnce = (url: string): Promise<string | null> => new Promise((reso
     };
     img.onerror = () => {
         window.clearTimeout(timer);
-        resolve(null);
+        // 无 CORS 头封面（如部分 QQ 音乐图床）不带 crossOrigin 验证可加载后走 CSS 模糊层
+        const fallbackImg = new Image();
+        const fbTimer = window.setTimeout(() => resolve(null), 5000);
+        fallbackImg.onload = () => {
+            window.clearTimeout(fbTimer);
+            resolve(url);
+        };
+        fallbackImg.onerror = () => {
+            window.clearTimeout(fbTimer);
+            resolve(null);
+        };
+        fallbackImg.src = url;
     };
     img.src = url;
 });
@@ -76,6 +87,8 @@ export const OhosBlurBackdrop: React.FC<OhosBlurBackdropProps> = ({ isDaylight }
     const [bgDataUrl, setBgDataUrl] = useState<string | null>(null);
     const [isRawImg, setIsRawImg] = useState(false);
     const lastCoverRef = useRef<string>('');
+    const inFlightUrlRef = useRef<string>('');
+    const localCoverFailCountRef = useRef<number>(0);
 
     useEffect(() => {
         if (!isOpenHarmonyRuntime()) return;
@@ -93,20 +106,32 @@ export const OhosBlurBackdrop: React.FC<OhosBlurBackdropProps> = ({ isDaylight }
     useEffect(() => {
         if (!enabled || !isOpenHarmonyRuntime()) return;
         let cancelled = false;
+        const hasDesktopElectron = typeof window !== 'undefined' && Boolean((window as { electron?: unknown }).electron);
 
         const refreshCover = async () => {
             let url = pickCoverUrlFromDom();
-            if (!url) {
+            if (!url && hasDesktopElectron && localCoverFailCountRef.current < 2) {
                 try {
                     const resp = await fetch('http://127.0.0.1:19761/cover-url');
-                    const data = await resp.json() as { url?: string };
-                    if (data?.url) url = data.url;
-                } catch { /* ignore */ }
+                    if (resp.ok) {
+                        const data = await resp.json() as { url?: string };
+                        if (data?.url) {
+                            url = data.url;
+                            localCoverFailCountRef.current = 0;
+                        }
+                    } else {
+                        localCoverFailCountRef.current += 1;
+                    }
+                } catch {
+                    localCoverFailCountRef.current += 1;
+                }
             }
-            if (!url || url === lastCoverRef.current || cancelled) return;
-            lastCoverRef.current = url;
+            if (!url || url === lastCoverRef.current || url === inFlightUrlRef.current || cancelled) return;
+            inFlightUrlRef.current = url;
             const out = await blurImageOnce(url);
+            if (inFlightUrlRef.current === url) inFlightUrlRef.current = '';
             if (!cancelled && out) {
+                lastCoverRef.current = url;
                 setIsRawImg(!out.startsWith('data:'));
                 setBgDataUrl(out);
             }

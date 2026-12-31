@@ -1,6 +1,7 @@
 import { common } from '@kit.AbilityKit';
 import { webview } from '@kit.ArkWeb';
 import { fileIo as fs } from '@kit.CoreFileKit';
+import { util } from '@kit.ArkTS';
 import { AVCastPicker, AVCastPickerColorMode, AVCastPickerState, AVCastPickerStyle } from '@kit.AVSessionKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { CastAnchorRect, FoliaMobileBridge } from '../bridge/FoliaMobileBridge';
@@ -176,7 +177,18 @@ struct Index {
         this.appendDebugLog(`[FoliaLanSync] pull failed status=${res.status} err=${res.error ?? ''}`);
         return;
       }
-      const parsed = JSON.parse(res.body) as LanSyncPullPayload;
+      let bodyText = res.body;
+      if (res.isBase64) {
+        try {
+          const b64Helper = new util.Base64Helper();
+          const rawBytes = b64Helper.decodeSync(res.body);
+          bodyText = util.TextDecoder.create('utf-8', { ignoreBOM: true }).decodeToString(rawBytes);
+        } catch (decodeErr) {
+          this.appendDebugLog(`[FoliaLanSync] base64 decode failed: ${String(decodeErr)}`);
+          return;
+        }
+      }
+      const parsed = JSON.parse(bodyText) as LanSyncPullPayload;
       const mods: MobileModBundleItem[] = parsed?.snapshot?.pureMods ?? [];
       const importRes = this.bridge.mods.importModsBundle(mods);
       const hasThree = this.bridge.mods.readModFile('album-wall-folia', 'vendor/three.module.js') !== null;
@@ -209,24 +221,64 @@ struct Index {
     let start = 0;
     let end = entry.size > 0 ? entry.size - 1 : 0;
     let hasRange = false;
+    let invalidRange = false;
     for (let i = 0; i < headers.length; i++) {
       const h: Header = headers[i];
       if (h.headerKey.toLowerCase() === 'range' && h.headerValue.startsWith('bytes=')) {
         const rangePart = h.headerValue.substring(6).split(',')[0].trim();
         const segs = rangePart.split('-');
-        const parsedStart = parseInt(segs[0], 10);
-        const parsedEnd = segs.length > 1 && segs[1].length > 0 ? parseInt(segs[1], 10) : -1;
-        if (!isNaN(parsedStart) && parsedStart >= 0) {
-          start = parsedStart;
-          hasRange = true;
+        const startStr = (segs[0] ?? '').trim();
+        const endStr = segs.length > 1 ? segs[1].trim() : '';
+        hasRange = true;
+        if (entry.size <= 0) {
+          invalidRange = true;
+          break;
         }
-        if (parsedEnd >= start) {
-          end = Math.min(parsedEnd, Math.max(0, entry.size - 1));
+        if (startStr.length === 0 && endStr.length > 0) {
+          // 后缀范围 bytes=-suffix
+          const suffix = parseInt(endStr, 10);
+          if (isNaN(suffix) || suffix <= 0) {
+            invalidRange = true;
+            break;
+          }
+          start = Math.max(0, entry.size - suffix);
+          end = entry.size - 1;
         } else {
-          end = Math.min(start + 2 * 1024 * 1024 - 1, Math.max(0, entry.size - 1));
+          const parsedStart = parseInt(startStr, 10);
+          if (isNaN(parsedStart) || parsedStart < 0 || parsedStart >= entry.size) {
+            invalidRange = true;
+            break;
+          }
+          start = parsedStart;
+          if (endStr.length > 0) {
+            const parsedEnd = parseInt(endStr, 10);
+            if (isNaN(parsedEnd) || parsedEnd < start) {
+              invalidRange = true;
+              break;
+            }
+            end = Math.min(parsedEnd, entry.size - 1);
+          } else {
+            end = Math.min(start + 2 * 1024 * 1024 - 1, entry.size - 1);
+          }
         }
         break;
       }
+    }
+
+    if (invalidRange) {
+      const errResp = new WebResourceResponse();
+      errResp.setResponseData('');
+      errResp.setResponseMimeType('text/plain');
+      errResp.setResponseEncoding('utf-8');
+      errResp.setResponseCode(416);
+      errResp.setReasonMessage('Range Not Satisfiable');
+      errResp.setResponseHeader([
+        { headerKey: 'Accept-Ranges', headerValue: 'bytes' },
+        { headerKey: 'Content-Range', headerValue: `bytes */${entry.size}` },
+        { headerKey: 'Content-Length', headerValue: '0' },
+        { headerKey: 'Access-Control-Allow-Origin', headerValue: '*' },
+      ]);
+      return errResp;
     }
 
     const buf = this.bridge.localAudio.readRange(rawId, start, end);
@@ -234,7 +286,6 @@ struct Index {
     const resp = new WebResourceResponse();
     resp.setResponseData(buf);
     resp.setResponseMimeType(entry.mimeType);
-    resp.setResponseEncoding('utf-8');
     resp.setResponseCode(hasRange ? 206 : 200);
     resp.setReasonMessage(hasRange ? 'Partial Content' : 'OK');
     const respHeaders: Array<Header> = [
@@ -371,6 +422,7 @@ struct Index {
                   var entry = pending.get(callId);
                   if (!entry) return;
                   pending.delete(callId);
+                  if (entry.timer) clearTimeout(entry.timer);
                   if (res && res.ok) entry.resolve(res.data);
                   else entry.reject(new Error((res && res.error) || 'native bridge error'));
                 };
@@ -404,13 +456,29 @@ struct Index {
                   }
                 };
 
+                var LONG_TIMEOUT_ACTIONS = {
+                  pickLocalAudio: 1,
+                  pickLocalAudioFolder: 1,
+                  pickTextFiles: 1,
+                  installMobileModZip: 1,
+                  saveCloudSyncFile: 1
+                };
+
                 function call(action, payload) {
                   return new Promise(function(resolve, reject) {
                     var id = 'm_' + (++seq);
-                    pending.set(id, { resolve: resolve, reject: reject });
+                    var timeoutMs = LONG_TIMEOUT_ACTIONS[action] ? 600000 : 65000;
+                    var timer = setTimeout(function() {
+                      var entry = pending.get(id);
+                      if (!entry) return;
+                      pending.delete(id);
+                      entry.reject(new Error('bridge timeout: ' + action));
+                    }, timeoutMs);
+                    pending.set(id, { resolve: resolve, reject: reject, timer: timer });
                     try {
                       window.__foliaMobileProxy.callAsync(id, action, JSON.stringify(payload || {}));
                     } catch (err) {
+                      clearTimeout(timer);
                       pending.delete(id);
                       reject(err);
                     }
