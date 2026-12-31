@@ -119,6 +119,7 @@ export type PlayerChromeSettingsState = {
     transparentPlayerBackground: boolean;
     enablePlayerPageNativeBlur: boolean;
     autoHidePlayerChrome: boolean;
+    autoHideHomeProgressBar: boolean;
     autoHideCursorWithPlayerChrome: boolean;
     hideCursorWhenIdle: boolean;
     showOpenPanelCloseButton: boolean;
@@ -143,6 +144,7 @@ export type PlayerChromeSettingsState = {
     handleToggleTransparentPlayerBackground: (enable: boolean) => void;
     handleWallpaperTransparentRefused: () => void;
     handleToggleAutoHidePlayerChrome: (enable: boolean) => void;
+    handleToggleAutoHideHomeProgressBar: (enable: boolean) => void;
     handleToggleAutoHideCursorWithPlayerChrome: (enable: boolean) => void;
     handleToggleHideCursorWhenIdle: (enable: boolean) => void;
     handleToggleOpenPanelCloseButton: (enable: boolean) => void;
@@ -172,6 +174,7 @@ export const usePlayerChromeSettingsStore = create<PlayerChromeSettingsState>((s
     // A stored "on" from a system that cannot draw it (e.g. a profile carried over to Windows 10) reads as off.
     enablePlayerPageNativeBlur: NATIVE_BLUR_SUPPORTED && getStoredBoolean('enable_player_page_native_blur', false),
     autoHidePlayerChrome: getStoredBoolean('auto_hide_player_chrome', false),
+    autoHideHomeProgressBar: getStoredBoolean('auto_hide_home_progress_bar', false),
     // Rides the chrome auto-hide clock rather than owning one: the cursor goes away with the
     // controls it would have clicked. Opt-out, so auto-hide can keep the pointer if wanted.
     autoHideCursorWithPlayerChrome: getStoredBoolean('auto_hide_cursor_with_player_chrome', true),
@@ -192,6 +195,10 @@ export const usePlayerChromeSettingsStore = create<PlayerChromeSettingsState>((s
     handleToggleAutoHidePlayerChrome: (enabled: boolean) => {
         localStorage.setItem('auto_hide_player_chrome', enabled ? 'true' : 'false');
         set({ autoHidePlayerChrome: enabled });
+    },
+    handleToggleAutoHideHomeProgressBar: (enabled: boolean) => {
+        setStoredBoolean('auto_hide_home_progress_bar', enabled);
+        set({ autoHideHomeProgressBar: enabled });
     },
     handleToggleAutoHideCursorWithPlayerChrome: (enable) => {
         setStoredBoolean('auto_hide_cursor_with_player_chrome', enable);

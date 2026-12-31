@@ -46,6 +46,7 @@ const O = {
     tintIntensity: option(VIEW, 'latticePosterTintIntensity', 'options.latticePosterTintIntensity'),
     badgeCurrentOnly: option(VIEW, 'latticeBadgeCurrentOnly', 'options.latticeBadgeCurrentOnly'),
     autoHide: option(BAR, 'autoHidePlayerChrome', 'options.autoHidePlayerChrome'),
+    autoHideHomeBar: option(BAR, 'autoHideHomeProgressBar', 'options.autoHideHomeProgressBar'),
     autoHideCursor: option(BAR, 'autoHideCursorWithPlayerChrome', 'options.autoHideCursorWithPlayerChrome'),
     idleCursorHide: option(BAR, 'hideCursorWhenIdle', 'options.hideCursorWhenIdle'),
     barOffset: option(BAR, 'playerBottomBarOffset', 'options.playerBottomBarOffset'),
@@ -105,6 +106,7 @@ const PlayerPage: React.FC = () => {
     })));
     const chrome = usePlayerChromeSettingsStore(useShallow(state => ({
         autoHide: state.autoHidePlayerChrome,
+        autoHideHomeBar: state.autoHideHomeProgressBar,
         autoHideCursor: state.autoHideCursorWithPlayerChrome,
         hideCursorWhenIdle: state.hideCursorWhenIdle,
         barOffset: state.playerBottomBarOffset,
@@ -116,6 +118,7 @@ const PlayerPage: React.FC = () => {
         headerBlur: state.playerHeaderBlur,
         cardCloseButton: state.showOpenPanelCloseButton,
         setAutoHide: state.handleToggleAutoHidePlayerChrome,
+        setAutoHideHomeBar: state.handleToggleAutoHideHomeProgressBar,
         setAutoHideCursor: state.handleToggleAutoHideCursorWithPlayerChrome,
         setHideCursorWhenIdle: state.handleToggleHideCursorWhenIdle,
         setBarOffset: state.handleSetPlayerBottomBarOffset,
@@ -266,6 +269,13 @@ const PlayerPage: React.FC = () => {
             <Group def={BAR}>
                 <Row option={O.autoHide} note={t('options.autoHidePlayerChromeDesc')}>
                     <Toggle checked={chrome.autoHide} onChange={chrome.setAutoHide} />
+                </Row>
+                <Row
+                    option={O.autoHideHomeBar}
+                    label="首页与模组页自动隐藏底部进度条"
+                    hint="在首页及 Cover Flow 3D 专辑墙等模组页空闲时自动收起底部悬浮播放条；移至屏幕底部或轻触底部微条即可唤出。"
+                >
+                    <Toggle checked={chrome.autoHideHomeBar} onChange={chrome.setAutoHideHomeBar} />
                 </Row>
                 <Reveal when={chrome.autoHide}>
                     <Row sub option={O.autoHideCursor} note={t('options.autoHideCursorWithPlayerChromeDesc')}>

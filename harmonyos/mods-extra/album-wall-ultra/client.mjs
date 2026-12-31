@@ -510,9 +510,9 @@ const CSS = `
 
 /* Cover Flow 3D Stage (ported from ashishgogula/coverflow MIT) */
 .awu-stage-cf{
-  position:absolute;inset:0;z-index:2;
+  position:absolute;left:0;right:0;top:54px;bottom:140px;z-index:2;
   display:flex;align-items:center;justify-content:center;
-  perspective:1000px;perspective-origin:50% 44%;
+  perspective:1000px;perspective-origin:50% 48%;
   touch-action:pan-y;cursor:grab;overflow:hidden;
 }
 .awu-stage-cf.is-dragging{cursor:grabbing;}
@@ -520,7 +520,6 @@ const CSS = `
   position:relative;width:100%;height:100%;
   display:flex;align-items:center;justify-content:center;
   transform-style:preserve-3d;pointer-events:none;
-  margin-top:-36px;
 }
 .awu-card{
   position:absolute;top:50%;left:50%;
@@ -628,14 +627,15 @@ const CSS = `
 .awu-switch.on{background:var(--text-accent,#72d6ab);}
 .awu-switch.on::after{transform:translateX(16px);}
 
-/* Bottom Caption & Scrubber (clears Folia floating capsule) */
+/* Bottom Caption & Scrubber (dynamically clears Folia floating capsule) */
 .awu-dock{
   position:absolute;left:50%;transform:translateX(-50%);z-index:10;
-  bottom:calc(92px + var(--safe-area-bottom,0px));
+  bottom:calc(12px + var(--folia-home-bar-clearance,0px) + var(--safe-area-bottom,0px));
   width:min(540px,calc(100vw - 32px));
-  display:flex;flex-direction:column;align-items:center;gap:10px;pointer-events:none;
+  display:flex;flex-direction:column;align-items:center;gap:6px;pointer-events:none;
+  transition:bottom .26s cubic-bezier(.32,.72,0,1);
 }
-.awu-root.awu-fs .awu-dock{bottom:calc(28px + var(--safe-area-bottom,0px));}
+.awu-root.awu-fs .awu-dock{bottom:calc(18px + var(--safe-area-bottom,0px));}
 .awu-cap{text-align:center;max-width:100%;padding:0 8px;pointer-events:auto;cursor:pointer;transition:opacity .2s,transform .2s;}
 .awu-cap.swap{opacity:0;transform:translateY(5px);}
 .awu-cap-title{
@@ -697,7 +697,7 @@ const CSS = `
 .awu-page.awu-open{display:flex;}
 .awu-page-inner{
   display:flex;width:100%;height:100%;min-height:0;box-sizing:border-box;gap:28px;
-  padding:calc(22px + var(--safe-area-top,0px)) 28px calc(86px + var(--safe-area-bottom,0px));
+  padding:calc(22px + var(--safe-area-top,0px)) 28px calc(20px + var(--folia-home-bar-clearance,0px) + var(--safe-area-bottom,0px));
 }
 .awu-root.awu-fs .awu-page-inner{padding-bottom:calc(24px + var(--safe-area-bottom,0px));}
 .awu-page-stage{
@@ -785,9 +785,8 @@ const CSS = `
   .awu-arrow{display:none;}
   .awu-topbar{padding:calc(10px + var(--safe-area-top,0px)) 12px 6px;gap:6px;}
   .awu-ico{height:30px;min-width:30px;padding:0 7px;}
-  .awu-track-3d{margin-top:-48px;}
-  .awu-dock{bottom:calc(106px + var(--safe-area-bottom,0px));width:calc(100vw - 24px);}
-  .awu-page-inner{flex-direction:column;padding:calc(12px + var(--safe-area-top,0px)) 16px calc(108px + var(--safe-area-bottom,0px));gap:12px;}
+  .awu-dock{width:calc(100vw - 24px);}
+  .awu-page-inner{flex-direction:column;padding:calc(12px + var(--safe-area-top,0px)) 16px calc(20px + var(--folia-home-bar-clearance,0px) + var(--safe-area-bottom,0px));gap:12px;}
   .awu-page-stage{width:100%;flex:none;gap:10px;}
   .awu-vinyl-wrap{width:168px;align-self:center;}
   .awu-p-name{font-size:18px;}
@@ -917,6 +916,7 @@ function mountCoverFlow(folium, container) {
         <div class="awu-trow" data-toggle="enableReflection"><span>镜面倒影</span><div class="awu-switch" id="awu-sw-refl"></div></div>
         <div class="awu-trow" data-toggle="haptics"><span>鸿蒙翻页微震动</span><div class="awu-switch" id="awu-sw-haptic"></div></div>
         <div class="awu-trow" data-toggle="enableAudio"><span>立体声机械刻度音</span><div class="awu-switch" id="awu-sw-audio"></div></div>
+        <div class="awu-trow" id="awu-row-autohide-bar"><span>自动隐藏底部播放条</span><div class="awu-switch" id="awu-sw-autohide-bar"></div></div>
       </div>
       <div style="font-size:10.5px;opacity:.42;line-height:1.5;border-top:1px solid color-mix(in srgb,var(--text-primary,#fff) 10%,transparent);padding-top:10px;">
         引擎移植自 ashishgogula/coverflow (MIT) · 零 WebGL 纯 GPU 弹簧合成
@@ -974,6 +974,7 @@ function mountCoverFlow(folium, container) {
   const $ = (s) => root.querySelector(s);
   const stageEl = $('#awu-stage');
   const trackEl = $('#awu-track');
+  const dockEl = $('.awu-dock');
   const loadEl = $('#awu-load');
   const toastEl = $('#awu-toast');
   const capEl = $('#awu-cap');
@@ -1008,16 +1009,36 @@ function mountCoverFlow(folium, container) {
   let detailIdx = -1;
   let detailTracks = [];
 
-  // Responsive Cover Flow geometry (mirrors upstream scale logic, adding height clamp for phones/tablets)
-  let cardW = 340, cardH = 340, centerGap = 220, stackSpacing = 88;
+  // Responsive Cover Flow geometry bounded strictly between top bar and dock + live Folia bottom bar clearance
+  let cardW = 300, cardH = 300, centerGap = 190, stackSpacing = 75;
+  function readCssPx(name) {
+    try {
+      const raw = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+      const n = parseFloat(raw);
+      return Number.isFinite(n) && n > 0 ? n : 0;
+    } catch { return 0; }
+  }
   function measure() {
     const cw = Math.max(260, root.clientWidth || 360);
     const ch = Math.max(280, root.clientHeight || 520);
-    const scale = Math.min(1, (cw * 0.78) / 380, (ch * 0.45) / 380);
-    cardW = Math.round(380 * scale);
-    cardH = Math.round(380 * scale);
-    centerGap = Math.round(240 * scale);
-    stackSpacing = Math.round(96 * scale);
+    const isFs = root.classList.contains('awu-fs');
+    const safeTop = readCssPx('--safe-area-top');
+    const safeBottom = readCssPx('--safe-area-bottom');
+    const clearancePx = isFs ? 0 : readCssPx('--folia-home-bar-clearance');
+    const topReserve = (cw <= 720 ? 48 : 54) + safeTop;
+    const dockH = Math.max(58, (dockEl && dockEl.offsetHeight) || 68);
+    const bottomReserve = clearancePx + safeBottom + dockH + (isFs ? 22 : 18);
+
+    stageEl.style.top = `${topReserve}px`;
+    stageEl.style.bottom = `${bottomReserve}px`;
+
+    const availH = Math.max(150, ch - topReserve - bottomReserve);
+    const nextSize = Math.round(Math.max(140, Math.min(340, cw * 0.70, availH * (prefs.enableReflection ? 0.62 : 0.78))));
+    cardW = nextSize;
+    cardH = nextSize;
+    centerGap = Math.round(cardW * 0.63);
+    stackSpacing = Math.round(cardW * 0.25);
+    trackEl.style.transform = prefs.enableReflection ? `translateY(${-Math.round(cardH * 0.12)}px)` : 'translateY(0px)';
     layoutCards();
   }
 
@@ -1042,6 +1063,15 @@ function mountCoverFlow(folium, container) {
     toastTimer = setTimeout(() => toastEl.classList.remove('show'), 1800);
   }
 
+  function syncAutoHideBarUi() {
+    const api = window.__foliaHomeBarAutoHide;
+    const row = $('#awu-row-autohide-bar');
+    const sw = $('#awu-sw-autohide-bar');
+    if (!row || !sw) return;
+    row.style.display = api ? 'flex' : 'none';
+    sw.classList.toggle('on', Boolean(api && typeof api.get === 'function' && api.get()));
+  }
+
   function syncUiControls() {
     root.querySelectorAll('[data-src]').forEach(el => el.classList.toggle('active', el.dataset.src === prefs.source));
     root.querySelectorAll('[data-sort]').forEach(el => el.classList.toggle('active', el.dataset.sort === prefs.sort));
@@ -1049,6 +1079,7 @@ function mountCoverFlow(folium, container) {
     $('#awu-sw-refl').classList.toggle('on', prefs.enableReflection);
     $('#awu-sw-haptic').classList.toggle('on', prefs.haptics);
     $('#awu-sw-audio').classList.toggle('on', prefs.enableAudio);
+    syncAutoHideBarUi();
   }
   syncUiControls();
 
@@ -1567,9 +1598,26 @@ function mountCoverFlow(folium, container) {
       prefs[k] = !prefs[k];
       savePrefs(prefs);
       syncUiControls();
-      layoutCards();
+      measure();
     });
   });
+  const autoHideRow = $('#awu-row-autohide-bar');
+  if (autoHideRow) {
+    autoHideRow.addEventListener('click', () => {
+      const api = window.__foliaHomeBarAutoHide;
+      if (!api || typeof api.get !== 'function' || typeof api.set !== 'function') return;
+      api.set(!api.get());
+      syncAutoHideBarUi();
+      measure();
+    });
+  }
+  const onHomeBarState = () => {
+    if (disposed) return;
+    syncAutoHideBarUi();
+    measure();
+  };
+  window.addEventListener('folia:home-bar-state', onHomeBarState);
+  cleanups.push(() => window.removeEventListener('folia:home-bar-state', onHomeBarState));
   $('#awu-prev').addEventListener('click', () => jumpToIndex(activeIndex - 1, 120, 'left'));
   $('#awu-next').addEventListener('click', () => jumpToIndex(activeIndex + 1, 120, 'right'));
   capEl.addEventListener('click', () => { if (albums.length) openDetail(activeIndex); });

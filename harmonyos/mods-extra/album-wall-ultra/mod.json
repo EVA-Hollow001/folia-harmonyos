@@ -2,7 +2,7 @@
   "folium": 2,
   "id": "album-wall-ultra",
   "name": "Cover Flow 3D 专辑墙",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "author": "Jay Chan · Folia HarmonyOS (port of ashishgogula/coverflow, MIT)",
   "description": "基于 GitHub 高星开源项目 ashishgogula/coverflow (MIT) 移植的经典 iOS Cover Flow 3D 专辑墙：纯 GPU 弹簧物理 120Hz 零 WebGL 崩溃、镜面倒影、多数据源（队列/本地/Navidrome/歌单）、实时队列同步、搜索排序与黑胶详情页。",
   "client": "client.mjs",
