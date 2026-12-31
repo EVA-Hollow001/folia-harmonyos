@@ -1,0 +1,14 @@
+{
+  "name": "folia-together-listen-server",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Standalone multi-room authoritative server compatible with jiafee-together-listen 1.5.1 (TCP + WebSocket + LAN discovery + private admin UI).",
+  "main": "server.cjs",
+  "scripts": {
+    "start": "node server.cjs",
+    "test": "node --test test/e2e.test.cjs"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

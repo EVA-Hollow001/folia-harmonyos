@@ -1,0 +1,15 @@
+services:
+  together-listen:
+    container_name: folia-together-listen
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: folia-together-listen:local
+    network_mode: host
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - ./data:/app/data
+    security_opt:
+      - no-new-privileges:true
