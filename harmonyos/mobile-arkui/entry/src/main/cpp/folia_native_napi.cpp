@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cerrno>
 #include <charconv>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -331,6 +332,7 @@ std::string NodeToJson(const mpv_node* n) {
         case MPV_FORMAT_INT64:
             return std::to_string(n->u.int64);
         case MPV_FORMAT_DOUBLE: {
+            if (!std::isfinite(n->u.double_)) return "null";
             char buf[64];
             snprintf(buf, sizeof(buf), "%.6f", n->u.double_);
             return buf;
@@ -362,11 +364,45 @@ std::string NodeToJson(const mpv_node* n) {
 }
 
 struct MpvCtx {
+    std::mutex mu;
     mpv_handle* handle = nullptr;
     napi_threadsafe_function tsfn = nullptr;
     std::thread worker;
     std::atomic<bool> stop{false};
 };
+
+void ShutdownMpvCtx(MpvCtx* ctx) {
+    if (!ctx) return;
+    std::thread toJoin;
+    mpv_handle* handleToDestroy = nullptr;
+    napi_threadsafe_function tsfnToRelease = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(ctx->mu);
+        ctx->stop.store(true);
+        if (ctx->handle && g_mpv.wakeup) g_mpv.wakeup(ctx->handle);
+        if (ctx->worker.joinable()) {
+            toJoin = std::move(ctx->worker);
+        }
+        tsfnToRelease = ctx->tsfn;
+        ctx->tsfn = nullptr;
+        handleToDestroy = ctx->handle;
+        ctx->handle = nullptr;
+    }
+    if (toJoin.joinable()) toJoin.join();
+    if (tsfnToRelease) {
+        napi_release_threadsafe_function(tsfnToRelease, napi_tsfn_abort);
+    }
+    if (handleToDestroy && g_mpv.terminate_destroy) {
+        g_mpv.terminate_destroy(handleToDestroy);
+    }
+}
+
+void MpvFinalize(napi_env /*env*/, void* finalize_data, void* /*finalize_hint*/) {
+    auto* ctx = static_cast<MpvCtx*>(finalize_data);
+    if (!ctx) return;
+    ShutdownMpvCtx(ctx);
+    delete ctx;
+}
 
 void CallJsEvent(napi_env env, napi_value js_cb, void* /*context*/, void* data) {
     auto* json = static_cast<std::string*>(data);
@@ -400,7 +436,9 @@ void EventLoop(MpvCtx* ctx) {
                 } else if (p->format == MPV_FORMAT_INT64) {
                     o << ",\"data\":" << *static_cast<int64_t*>(p->data);
                 } else if (p->format == MPV_FORMAT_DOUBLE) {
-                    o << ",\"data\":" << *static_cast<double*>(p->data);
+                    const double dv = *static_cast<double*>(p->data);
+                    if (std::isfinite(dv)) o << ",\"data\":" << dv;
+                    else o << ",\"data\":null";
                 } else if (p->format == MPV_FORMAT_NODE) {
                     o << ",\"data\":" << NodeToJson(static_cast<mpv_node*>(p->data));
                 }
@@ -482,7 +520,7 @@ napi_value MpvCreate(napi_env env, napi_callback_info) {
         return nullVal;
     }
     napi_value ext = nullptr;
-    napi_create_external(env, ctx, nullptr, nullptr, &ext);
+    napi_create_external(env, ctx, MpvFinalize, nullptr, &ext);
     return ext;
 }
 
@@ -607,20 +645,8 @@ napi_value MpvDestroy(napi_env env, napi_callback_info info) {
     if (argc >= 1) {
         MpvCtx* ctx = nullptr;
         napi_get_value_external(env, argv[0], reinterpret_cast<void**>(&ctx));
-        if (ctx) {
-            ctx->stop.store(true);
-            if (ctx->handle && g_mpv.wakeup) g_mpv.wakeup(ctx->handle);
-            if (ctx->worker.joinable()) ctx->worker.join();
-            if (ctx->tsfn) {
-                napi_release_threadsafe_function(ctx->tsfn, napi_tsfn_abort);
-                ctx->tsfn = nullptr;
-            }
-            if (ctx->handle && g_mpv.terminate_destroy) {
-                g_mpv.terminate_destroy(ctx->handle);
-                ctx->handle = nullptr;
-            }
-            delete ctx;
-        }
+        // 幂等关闭底层线程与句柄；内存由 MpvFinalize 在 GC 阶段唯一释放，杜绝 UAF
+        ShutdownMpvCtx(ctx);
     }
     napi_value undef = nullptr;
     napi_get_undefined(env, &undef);

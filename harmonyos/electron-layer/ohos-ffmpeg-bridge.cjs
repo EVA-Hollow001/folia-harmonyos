@@ -84,6 +84,7 @@ function encodeQtrleArgbFrame(bgra, w, h) {
     line.push(0xff); // end of line
     chunks.push(Buffer.from(line));
   }
+  chunks.push(Buffer.from([0x00])); // end-of-frame marker required by QuickTime RLE decoder
   const payload = Buffer.concat(chunks);
   const total = 4 + payload.length;
   return Buffer.concat([u32be(total), payload]);
@@ -126,8 +127,10 @@ function createJsSession({ outputPath, width, height, fps }) {
   let pos = mdatStart + 8;
   const sampleSizes = [];
   const chunkOffsets = [];
+  let closed = false;
   return {
     writeFrame(bgraBuf) {
+      if (closed) return false;
       const sample = encodeQtrleArgbFrame(bgraBuf, width, height);
       fs.writeSync(fd, sample);
       sampleSizes.push(sample.length);
@@ -136,6 +139,8 @@ function createJsSession({ outputPath, width, height, fps }) {
       return true;
     },
     close() {
+      if (closed) return true;
+      closed = true;
       const mdatSize = pos - mdatStart;
       const sizeBuf = u32be(mdatSize);
       fs.writeSync(fd, sizeBuf, 0, 4, mdatStart);
@@ -145,7 +150,10 @@ function createJsSession({ outputPath, width, height, fps }) {
       return true;
     },
     abort() {
-      try { fs.closeSync(fd); } catch (_) {}
+      if (!closed) {
+        closed = true;
+        try { fs.closeSync(fd); } catch (_) {}
+      }
       try { fs.unlinkSync(outputPath); } catch (_) {}
     },
   };

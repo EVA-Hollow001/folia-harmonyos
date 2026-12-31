@@ -688,10 +688,12 @@ async function handleAction(action, payload) {
                 const st = fs.statSync(full);
                 if (st.isDirectory()) {
                   if (f !== 'node_modules' && !f.startsWith('.')) walk(rel);
-                } else if (st.size <= 12 * 1024 * 1024) {
+                } else if (st.size <= 4 * 1024 * 1024) {
                   const ext = path.extname(f).toLowerCase();
                   if (['.json', '.mjs', '.js', '.css', '.md', '.txt', '.svg'].includes(ext)) {
                     files[rel] = fs.readFileSync(full, 'utf8');
+                  } else if (['.png', '.jpg', '.jpeg', '.webp', '.gif', '.ico', '.woff', '.woff2', '.ttf', '.otf', '.wasm', '.mp3', '.ogg', '.wav'].includes(ext)) {
+                    files[rel] = 'b64:' + fs.readFileSync(full).toString('base64');
                   }
                 }
               }
@@ -723,10 +725,15 @@ async function handleAction(action, payload) {
         const target = path.join(modsDir, mod.id);
         fs.mkdirSync(target, { recursive: true });
         for (const [rel, content] of Object.entries(mod.files)) {
-          const safeRel = String(rel).replace(/\.\./g, '').replace(/^\/+/, '');
+          const safeRel = String(rel).replace(/\\/g, '/').replace(/\.\./g, '').replace(/^\/+/, '');
+          if (!safeRel) continue;
           const full = path.join(target, safeRel);
           fs.mkdirSync(path.dirname(full), { recursive: true });
-          fs.writeFileSync(full, String(content), 'utf8');
+          if (typeof content === 'string' && content.startsWith('b64:')) {
+            fs.writeFileSync(full, Buffer.from(content.slice(4), 'base64'));
+          } else {
+            fs.writeFileSync(full, String(content), 'utf8');
+          }
         }
         let digest = '';
         if (typeof computeDigest === 'function') {
@@ -773,9 +780,20 @@ function install() {
       callJson('reportNetworkQoe', 2, 0);
     } catch (_) {}
   }, 3000);
-  app.on('browser-window-blur', () => setPowerMode('eco'));
-  app.on('browser-window-focus', () => setPowerMode('normal'));
-  app.whenReady().then(() => installIpc());
+  const attachEcoListeners = (win) => {
+    if (!win || win.isDestroyed() || win.__ohosEcoAttached) return;
+    win.__ohosEcoAttached = true;
+    win.on('minimize', () => setPowerMode('eco'));
+    win.on('hide', () => setPowerMode('eco'));
+    win.on('restore', () => setPowerMode('normal'));
+    win.on('show', () => setPowerMode('normal'));
+    win.on('focus', () => setPowerMode('normal'));
+  };
+  app.on('browser-window-created', (_ev, win) => attachEcoListeners(win));
+  app.whenReady().then(() => {
+    for (const w of BrowserWindow.getAllWindows()) attachEcoListeners(w);
+    installIpc();
+  });
   global.__ohosSystemFeatures = { getHarmonyFeatures, getOverview, setPowerMode, handleAction, callJson, loadNativeKit };
   console.info('[ohos-sys-features] HarmonyOS 7 full native features hub installed');
 }

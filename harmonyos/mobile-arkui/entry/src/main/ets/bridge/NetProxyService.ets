@@ -159,9 +159,11 @@ export class NetProxyService {
       const options: http.HttpRequestOptions = {
         method: toHttpMethod(req.method ?? 'GET'),
         header: reqHeaders,
-        expectDataType: wantBinary ? http.HttpDataType.ARRAY_BUFFER : http.HttpDataType.STRING,
+        // 统一按 ARRAY_BUFFER 读取，避免外部图片/二进制被 UTF-8 强行解码损坏
+        expectDataType: http.HttpDataType.ARRAY_BUFFER,
         connectTimeout: 20000,
         readTimeout: req.timeoutMs ?? 60000,
+        maxLimit: 100 * 1024 * 1024,
       };
       if (req.followRedirects === false) {
         options.maxRedirects = 0;
@@ -188,18 +190,25 @@ export class NetProxyService {
         || ct.startsWith('image/')
         || ct.startsWith('audio/')
         || ct.startsWith('video/')
-        || ct.startsWith('application/octet-stream');
+        || ct.startsWith('font/')
+        || ct.startsWith('application/octet-stream')
+        || ct.startsWith('application/gzip')
+        || ct.startsWith('application/x-gzip')
+        || ct.startsWith('application/zip');
 
       let bodyStr = '';
       let isBase64 = false;
-      if (respIsBinary && res.result instanceof ArrayBuffer) {
+      if (res.result instanceof ArrayBuffer) {
         const bytes = new Uint8Array(res.result);
-        bodyStr = this.base64Helper.encodeToStringSync(bytes);
-        isBase64 = true;
+        if (respIsBinary) {
+          bodyStr = this.base64Helper.encodeToStringSync(bytes);
+          isBase64 = true;
+        } else {
+          bodyStr = this.textDecoder.decodeToString(bytes);
+          isBase64 = false;
+        }
       } else if (typeof res.result === 'string') {
         bodyStr = res.result;
-      } else if (res.result instanceof ArrayBuffer) {
-        bodyStr = this.textDecoder.decodeToString(new Uint8Array(res.result));
       } else if (res.result !== undefined && res.result !== null) {
         bodyStr = JSON.stringify(res.result);
       }

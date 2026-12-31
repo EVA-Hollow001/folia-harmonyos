@@ -314,25 +314,56 @@ export class MobileModStore {
       await zlib.decompressFile(tmpZip, tmpOut);
       try { fs.unlinkSync(tmpZip); } catch { /* ignore */ }
 
-      const manifestPath = `${tmpOut}/mod.json`;
-      if (!fs.accessSync(manifestPath)) {
-        try { fs.rmdirSync(tmpOut); } catch { /* ignore */ }
+      let modRoot = tmpOut;
+      let manifestPath = `${modRoot}/mod.json`;
+      let hasManifest = false;
+      try { hasManifest = fs.accessSync(manifestPath); } catch { hasManifest = false; }
+      if (!hasManifest) {
+        // 兼容常见嵌套单层目录 ZIP（如 GitHub Release 压缩包）
+        try {
+          const topItems = fs.listFileSync(tmpOut);
+          const subDirs: string[] = [];
+          for (let i = 0; i < topItems.length; i++) {
+            const name = topItems[i];
+            if (name === '__MACOSX' || name.startsWith('.')) continue;
+            const child = `${tmpOut}/${name}`;
+            try {
+              if (fs.statSync(child).isDirectory()) subDirs.push(child);
+            } catch { /* ignore */ }
+          }
+          if (subDirs.length === 1) {
+            const nestedManifest = `${subDirs[0]}/mod.json`;
+            if (fs.accessSync(nestedManifest)) {
+              modRoot = subDirs[0];
+              manifestPath = nestedManifest;
+              hasManifest = true;
+            }
+          }
+        } catch { /* ignore */ }
+      }
+      if (!hasManifest) {
+        this.removeDirRecursive(tmpOut);
         const miss: MobileModInstallResult = { ok: false, error: '压缩包根目录缺少 mod.json' };
         return miss;
       }
       const manifest = JSON.parse(fs.readTextSync(manifestPath)) as MobileModManifest;
       if (!manifest.id || !/^[a-z0-9][a-z0-9-]*$/.test(manifest.id)) {
+        this.removeDirRecursive(tmpOut);
         const badId: MobileModInstallResult = { ok: false, error: 'mod.json 中的 id 不合法' };
         return badId;
       }
       if (!manifest.client && manifest.main) {
+        this.removeDirRecursive(tmpOut);
         const nodeOnly: MobileModInstallResult = { ok: false, error: '该模组依赖桌面 Node 后端，手机端仅支持纯前端模组' };
         return nodeOnly;
       }
 
       const targetDir = `${this.modsDir}/${manifest.id}`;
-      try { fs.rmdirSync(targetDir); } catch { /* ignore */ }
-      fs.moveDirSync(tmpOut, targetDir);
+      this.removeDirRecursive(targetDir);
+      fs.moveDirSync(modRoot, targetDir);
+      if (modRoot !== tmpOut) {
+        this.removeDirRecursive(tmpOut);
+      }
 
       const reg = this.readRegistry();
       reg.enabled[manifest.id] = true;

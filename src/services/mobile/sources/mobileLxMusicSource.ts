@@ -167,7 +167,7 @@ function compileLxScript(code: string): { ok: boolean; handler: LxRequestHandler
             },
             request: (
                 url: string,
-                options: { method?: string; headers?: Record<string, string>; body?: unknown; timeout?: number } | undefined,
+                options: { method?: string; headers?: Record<string, string>; body?: unknown; form?: Record<string, unknown>; json?: unknown; timeout?: number } | undefined,
                 callback: (err: Error | null, resp?: { statusCode: number; headers: Record<string, string>; body: unknown }, body?: unknown) => void,
             ) => {
                 const bridge = getBridge();
@@ -175,13 +175,26 @@ function compileLxScript(code: string): { ok: boolean; handler: LxRequestHandler
                     callback(new Error('httpFetch unavailable'));
                     return () => undefined;
                 }
-                const bodyStr = options?.body
-                    ? (typeof options.body === 'string' ? options.body : JSON.stringify(options.body))
-                    : undefined;
+                const headers: Record<string, string> = { ...(options?.headers ?? {}) };
+                const hasCt = Object.keys(headers).some(k => k.toLowerCase() === 'content-type');
+                let bodyStr: string | undefined;
+                if (options?.form && typeof options.form === 'object') {
+                    const params = new URLSearchParams();
+                    for (const [k, v] of Object.entries(options.form)) {
+                        params.append(k, v === undefined || v === null ? '' : String(v));
+                    }
+                    bodyStr = params.toString();
+                    if (!hasCt) headers['Content-Type'] = 'application/x-www-form-urlencoded';
+                } else if (options?.json !== undefined) {
+                    bodyStr = JSON.stringify(options.json);
+                    if (!hasCt) headers['Content-Type'] = 'application/json';
+                } else if (options?.body !== undefined && options?.body !== null) {
+                    bodyStr = typeof options.body === 'string' ? options.body : JSON.stringify(options.body);
+                }
                 void bridge.httpFetch({
                     url,
                     method: options?.method ?? 'GET',
-                    headers: options?.headers ?? {},
+                    headers,
                     body: bodyStr,
                     timeoutMs: options?.timeout ?? 15000,
                     allowSelfSigned: true,
@@ -201,11 +214,56 @@ function compileLxScript(code: string): { ok: boolean; handler: LxRequestHandler
             },
             utils: {
                 buffer: {
-                    from: (str: string) => new TextEncoder().encode(str),
-                    bufToString: (buf: Uint8Array) => new TextDecoder().decode(buf),
+                    from: (input: string | Uint8Array | ArrayLike<number>, encoding = 'utf8') => {
+                        if (input instanceof Uint8Array) return new Uint8Array(input);
+                        if (typeof input !== 'string') return Uint8Array.from(input);
+                        const enc = String(encoding || 'utf8').toLowerCase();
+                        if (enc === 'base64') {
+                            const bin = atob(input.replace(/\s+/g, ''));
+                            const out = new Uint8Array(bin.length);
+                            for (let i = 0; i < bin.length; i += 1) out[i] = bin.charCodeAt(i);
+                            return out;
+                        }
+                        if (enc === 'hex') {
+                            const clean = input.replace(/[^0-9a-f]/gi, '');
+                            const len = Math.floor(clean.length / 2);
+                            const out = new Uint8Array(len);
+                            for (let i = 0; i < len; i += 1) out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+                            return out;
+                        }
+                        return new TextEncoder().encode(input);
+                    },
+                    bufToString: (buf: Uint8Array, format = 'utf8') => {
+                        const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+                        const fmt = String(format || 'utf8').toLowerCase();
+                        if (fmt === 'hex') {
+                            let hex = '';
+                            for (let i = 0; i < bytes.length; i += 1) hex += bytes[i].toString(16).padStart(2, '0');
+                            return hex;
+                        }
+                        if (fmt === 'base64') {
+                            let bin = '';
+                            const chunk = 0x8000;
+                            for (let i = 0; i < bytes.length; i += chunk) {
+                                bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+                            }
+                            return btoa(bin);
+                        }
+                        return new TextDecoder().decode(bytes);
+                    },
                 },
                 crypto: {
                     md5: (str: string) => md5Hex(String(str)),
+                    randomBytes: (size: number) => {
+                        const n = Math.max(0, Math.floor(Number(size) || 0));
+                        const arr = new Uint8Array(n);
+                        if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+                            crypto.getRandomValues(arr);
+                        } else {
+                            for (let i = 0; i < n; i += 1) arr[i] = Math.floor(Math.random() * 256);
+                        }
+                        return arr;
+                    },
                 },
             },
         };

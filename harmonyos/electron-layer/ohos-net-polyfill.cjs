@@ -108,6 +108,10 @@ function nodeHttpFetch(urlStr, opts, redirectsLeft) {
       return;
     }
 
+    let settled = false;
+    const settleResolve = (v) => { if (!settled) { settled = true; resolve(v); } };
+    const settleReject = (e) => { if (!settled) { settled = true; reject(e); } };
+
     const req = mod.request(parsed, { method, headers: reqHeaders }, (res) => {
       const status = res.statusCode || 0;
       const loc = res.headers && res.headers.location;
@@ -120,7 +124,7 @@ function nodeHttpFetch(urlStr, opts, redirectsLeft) {
           nextOpts.method = 'GET';
           delete nextOpts.body;
         }
-        nodeHttpFetch(nextUrl, nextOpts, redirectsLeft - 1).then(resolve, reject);
+        nodeHttpFetch(nextUrl, nextOpts, redirectsLeft - 1).then(settleResolve, settleReject);
         return;
       }
 
@@ -139,7 +143,7 @@ function nodeHttpFetch(urlStr, opts, redirectsLeft) {
       });
 
       const webBody = typeof Readable.toWeb === 'function' ? Readable.toWeb(res) : null;
-      resolve({
+      settleResolve({
         ok: status >= 200 && status < 300,
         status,
         statusText: res.statusMessage || '',
@@ -160,11 +164,18 @@ function nodeHttpFetch(urlStr, opts, redirectsLeft) {
       });
     });
 
+    req.setTimeout(30000, () => {
+      const err = new Error('nodeHttpFetch timeout (30s)');
+      err.code = 'ETIMEDOUT';
+      req.destroy(err);
+      settleReject(err);
+    });
+
     const onAbort = () => {
       const err = new Error('The operation was aborted.');
       err.name = 'AbortError';
       req.destroy(err);
-      reject(err);
+      settleReject(err);
     };
     if (signal && typeof signal.addEventListener === 'function') {
       signal.addEventListener('abort', onAbort, { once: true });
@@ -173,11 +184,17 @@ function nodeHttpFetch(urlStr, opts, redirectsLeft) {
       });
     }
 
-    req.on('error', (err) => reject(err));
+    req.on('error', (err) => settleReject(err));
 
     const body = opts && opts.body;
     if (body !== undefined && body !== null && method !== 'GET' && method !== 'HEAD') {
-      if (typeof body === 'string' || Buffer.isBuffer(body)) {
+      if (typeof URLSearchParams !== 'undefined' && body instanceof URLSearchParams) {
+        const hasCt = Object.keys(reqHeaders).some((k) => k.toLowerCase() === 'content-type');
+        if (!hasCt) {
+          req.setHeader('Content-Type', 'application/x-www-form-urlencoded;charset=UTF-8');
+        }
+        req.write(body.toString());
+      } else if (typeof body === 'string' || Buffer.isBuffer(body)) {
         req.write(body);
       } else if (body instanceof ArrayBuffer) {
         req.write(Buffer.from(body));

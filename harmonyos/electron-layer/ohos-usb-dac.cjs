@@ -196,9 +196,7 @@ function autoAttachAuthorizedHid() {
       const stillPresent = devices.some((d) => d && d.deviceName === st.deviceName);
       if (st.hidDisconnected || !stillPresent) {
         console.info('[ohos-usb-hid] stale/disconnected device released: ' + st.deviceName + ' disconnected=' + Boolean(st.hidDisconnected) + ' present=' + stillPresent);
-        const keepDirect = directModeEnabled;
-        release();
-        directModeEnabled = keepDirect;
+        release({ keepDirectPref: true });
       }
     }
 
@@ -336,9 +334,12 @@ function stopDirectStream() {
   return parseJson(m.stopPcmIsoStream(), { ok: false });
 }
 
-function release() {
-  directModeEnabled = false;
-  savePrefs();
+function release(opts) {
+  const keepDirectPref = Boolean(opts && opts.keepDirectPref);
+  if (!keepDirectPref) {
+    directModeEnabled = false;
+    savePrefs();
+  }
   lastOpenInfo = null;
   const m = loadNative();
   if (!m) return { ok: false };

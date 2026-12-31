@@ -5,7 +5,7 @@
 import { registerOnlineMusicProvider } from '../../onlineMusic/providerRegistry';
 import type { OnlineMusicProvider, OnlineProviderId, ProviderCollection } from '../../../types/onlineMusic';
 import type { SongResult, UnifiedSong } from '../../../types';
-import { clearDomainCookies, getCookieHeader, getCookieValue, ingestSetCookies } from './mobileCookieJar';
+import { clearDomainCookies, ensureMobileCookieJarHydrated, getCookieHeader, getCookieValue, ingestSetCookies } from './mobileCookieJar';
 import { md5Hex } from './mobileMd5';
 
 const BILI_PROVIDER_ID = 'bilibili' as OnlineProviderId;
@@ -37,6 +37,7 @@ const getBridge = (): MobileBridge | undefined => (
 );
 
 async function biliFetchJson(url: string): Promise<Record<string, unknown>> {
+    await ensureMobileCookieJarHydrated();
     const bridge = getBridge();
     if (!bridge?.httpFetch) throw new Error('foliaMobile.httpFetch unavailable');
     const cookie = getCookieHeader(BILI_COOKIE_DOMAIN);
@@ -52,7 +53,11 @@ async function biliFetchJson(url: string): Promise<Record<string, unknown>> {
         timeoutMs: 18000,
     });
     if (resp.setCookies?.length) ingestSetCookies(BILI_COOKIE_DOMAIN, resp.setCookies);
-    return JSON.parse(resp.body || '{}') as Record<string, unknown>;
+    try {
+        return JSON.parse(resp.body || '{}') as Record<string, unknown>;
+    } catch {
+        return { code: resp.status || -1, message: 'non-json response' };
+    }
 }
 
 let cachedWbiKey = '';
@@ -126,13 +131,22 @@ export async function biliGetAudioUrl(bvid: string): Promise<string | null> {
     const view = await biliFetchJson(`https://api.bilibili.com/x/web-interface/view?bvid=${encodeURIComponent(bvid)}`);
     const cid = Number((view.data as Record<string, unknown> | undefined)?.cid ?? 0);
     if (!cid) return null;
-    const q = await signWbi({ bvid, cid, fnval: 16, fnver: 0, fourk: 1 });
+    // fnval=4048 开启 Hi-Res FLAC / 杜比 / 全量 DASH 音频流
+    const q = await signWbi({ bvid, cid, fnval: 4048, fnver: 0, fourk: 1 });
     const play = await biliFetchJson(`https://api.bilibili.com/x/player/wbi/playurl?${q}`);
-    const dash = ((play.data as Record<string, unknown> | undefined)?.dash as Record<string, unknown> | undefined) ?? {};
+    const playData = (play.data as Record<string, unknown> | undefined) ?? {};
+    const dash = (playData.dash as Record<string, unknown> | undefined) ?? {};
+    const flacAudio = ((dash.flac as Record<string, unknown> | undefined)?.audio as { baseUrl?: string; base_url?: string } | undefined);
+    const flacUrl = flacAudio?.baseUrl || flacAudio?.base_url || '';
+    if (flacUrl) return flacUrl;
     const audios = Array.isArray(dash.audio) ? dash.audio as Array<{ baseUrl?: string; base_url?: string; bandwidth?: number }> : [];
-    if (audios.length === 0) return null;
-    audios.sort((a, b) => Number(b.bandwidth ?? 0) - Number(a.bandwidth ?? 0));
-    return audios[0].baseUrl || audios[0].base_url || null;
+    if (audios.length > 0) {
+        audios.sort((a, b) => Number(b.bandwidth ?? 0) - Number(a.bandwidth ?? 0));
+        const dashUrl = audios[0].baseUrl || audios[0].base_url || '';
+        if (dashUrl) return dashUrl;
+    }
+    const durl = Array.isArray(playData.durl) ? playData.durl as Array<{ url?: string }> : [];
+    return durl[0]?.url || null;
 }
 
 export function registerMobileBilibiliSource(): void {
@@ -156,6 +170,7 @@ export function registerMobileBilibiliSource(): void {
         normalizeSong: (raw: unknown) => raw as UnifiedSong,
         auth: {
             getLoginStatus: async () => {
+                await ensureMobileCookieJarHydrated();
                 const sess = getCookieValue(BILI_COOKIE_DOMAIN, 'SESSDATA');
                 if (!sess) return { status: 'anonymous', user: null };
                 const nav = await biliFetchJson('https://api.bilibili.com/x/web-interface/nav');
@@ -222,16 +237,20 @@ export function registerMobileBilibiliSource(): void {
                     kind: 'playlist',
                     name: String(f.title || '收藏夹'),
                     trackCount: Number(f.media_count ?? 0),
-                    coverUrl: '',
+                    coverUrl: normalizeCover(String(f.cover || '')),
                     owned: true,
                 } as unknown as ProviderCollection));
             },
             getPlaylistTracks: async (playlistId: string) => {
-                const res = await biliFetchJson(`https://api.bilibili.com/x/v3/fav/resource/list?media_id=${encodeURIComponent(playlistId)}&ps=40&pn=1`);
-                const medias = Array.isArray((res.data as Record<string, unknown> | undefined)?.medias)
-                    ? (res.data as Record<string, unknown>).medias as Array<Record<string, unknown>>
-                    : [];
-                return medias
+                const allMedias: Array<Record<string, unknown>> = [];
+                for (let pn = 1; pn <= 5; pn += 1) {
+                    const res = await biliFetchJson(`https://api.bilibili.com/x/v3/fav/resource/list?media_id=${encodeURIComponent(playlistId)}&ps=40&pn=${pn}`);
+                    const data = (res.data as Record<string, unknown> | undefined) ?? {};
+                    const medias = Array.isArray(data.medias) ? data.medias as Array<Record<string, unknown>> : [];
+                    allMedias.push(...medias);
+                    if (!data.has_more || medias.length === 0) break;
+                }
+                return allMedias
                     .filter(m => Boolean(m.bvid))
                     .map(m => {
                         const bvid = String(m.bvid);

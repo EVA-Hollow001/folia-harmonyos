@@ -259,7 +259,9 @@ struct Index {
       const slash = rest.indexOf('/');
       if (slash > 0) {
         const modId = rest.substring(0, slash);
-        const relPath = rest.substring(slash + 1);
+        let relPath = rest.substring(slash + 1);
+        try { relPath = decodeURIComponent(relPath); } catch { /* keep raw */ }
+        if (relPath.indexOf('..') >= 0 || relPath.indexOf('\\') >= 0) return null;
         const buf = this.bridge.mods.readModFile(modId, relPath);
         if (buf) {
           const mime = guessMime(relPath);
@@ -280,6 +282,10 @@ struct Index {
     }
 
     let relPath = url.substring(APP_ORIGIN.length).split('?')[0].split('#')[0];
+    try { relPath = decodeURIComponent(relPath); } catch { /* keep raw */ }
+    if (relPath.indexOf('..') >= 0 || relPath.indexOf('\\') >= 0) {
+      return null;
+    }
     if (relPath === '' || relPath === '/') {
       relPath = '/index.html';
     }

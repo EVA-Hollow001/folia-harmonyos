@@ -145,11 +145,13 @@ export async function mobileInvokeModNetFetch(
     const opts = (init && typeof init === 'object') ? init as Record<string, unknown> : {};
     const method = typeof opts.method === 'string' ? opts.method : 'GET';
     const headers = (opts.headers && typeof opts.headers === 'object') ? opts.headers as Record<string, string> : {};
-    const body = typeof opts.body === 'string' ? opts.body : undefined;
+    const body = typeof opts.body === 'string'
+        ? opts.body
+        : (opts.body && typeof opts.body === 'object' ? JSON.stringify(opts.body) : undefined);
     const responseType: 'text' | 'base64' = opts.responseType === 'base64' ? 'base64' : 'text';
     try {
         const res = await api.httpFetch({ url, method, headers, body, responseType });
-        if (!res) return { ok: false, error: 'empty httpFetch response' };
+        if (!res || res.status === 0) return { ok: false, error: (res && res.error) || 'network error' };
         return {
             ok: true,
             result: {

@@ -88,10 +88,28 @@ export class LocalAudioBridge {
     }
   }
 
+  private registryFilePath(): string {
+    return this.context ? `${this.context.filesDir}/local_audio_registry_v1.json` : '';
+  }
+
   private async restoreRegistry(): Promise<void> {
-    if (!this.vault) return;
     try {
-      const raw = await this.vault.get(REGISTRY_KEY);
+      let raw: string | null = null;
+      let migratedFromVault = false;
+      const fp = this.registryFilePath();
+      if (fp) {
+        try {
+          if (fs.accessSync(fp)) {
+            raw = fs.readTextSync(fp);
+          }
+        } catch {
+          raw = null;
+        }
+      }
+      if (!raw && this.vault) {
+        raw = await this.vault.get(REGISTRY_KEY);
+        if (raw) migratedFromVault = true;
+      }
       if (!raw) return;
       const list = JSON.parse(raw) as PickedAudioItem[];
       if (!Array.isArray(list)) return;
@@ -105,7 +123,10 @@ export class LocalAudioBridge {
           if (!isNaN(n) && n > this.counter) this.counter = n;
         }
       }
-      console.info(`[FoliaLocalAudio] restored ${this.entries.size} entries`);
+      if (migratedFromVault) {
+        await this.saveRegistry();
+      }
+      console.info(`[FoliaLocalAudio] restored ${this.entries.size} entries (migrated=${migratedFromVault})`);
     } catch (err) {
       const e = err as BusinessError;
       console.warn(`[FoliaLocalAudio] restoreRegistry failed: ${e?.message ?? ''}`);
@@ -113,16 +134,24 @@ export class LocalAudioBridge {
   }
 
   private async saveRegistry(): Promise<void> {
-    if (!this.vault) return;
+    const fp = this.registryFilePath();
+    if (!fp) return;
+    let f: fs.File | null = null;
     try {
       const list: PickedAudioItem[] = [];
       this.entries.forEach((v: PickedAudioItem) => {
         list.push(v);
       });
-      await this.vault.set(REGISTRY_KEY, JSON.stringify(list));
+      const json = JSON.stringify(list);
+      f = fs.openSync(fp, fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.WRITE_ONLY);
+      fs.writeSync(f.fd, json);
     } catch (err) {
       const e = err as BusinessError;
       console.warn(`[FoliaLocalAudio] saveRegistry failed: ${e?.message ?? ''}`);
+    } finally {
+      if (f) {
+        try { fs.closeSync(f); } catch { /* ignore */ }
+      }
     }
   }
 
@@ -228,9 +257,13 @@ export class LocalAudioBridge {
       if (st.isDirectory()) {
         this.collectAudioFromDir(fullPath, depth + 1, out, existingUris, limit);
       } else if (isAudioFileName(name)) {
-        const uri = fileUri.getUriFromPath(fullPath);
-        const added = this.registerUriIfNew(uri, name, st.size, existingUris);
-        if (added) out.push(added);
+        try {
+          const uri = fileUri.getUriFromPath(fullPath);
+          const added = this.registerUriIfNew(uri, name, st.size, existingUris);
+          if (added) out.push(added);
+        } catch {
+          // skip path that cannot convert to URI
+        }
       }
     }
   }

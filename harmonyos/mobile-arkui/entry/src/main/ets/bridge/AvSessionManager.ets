@@ -22,6 +22,7 @@ export class AvSessionManager {
   private context: common.UIAbilityContext | null = null;
   private onEvent: AvSessionEventHandler | null = null;
   private currentAssetId: string = 'folia_track';
+  private lastMetaKey: string = '';
 
   init(context: common.UIAbilityContext, onEvent: AvSessionEventHandler): void {
     this.context = context;
@@ -78,21 +79,34 @@ export class AvSessionManager {
     try {
       if (payload.title) {
         this.currentAssetId = payload.assetId ?? payload.title;
-        const meta: avSession.AVMetadata = {
-          assetId: this.currentAssetId,
-          title: payload.title,
-          artist: payload.artist ?? '',
-          album: payload.album ?? '',
-          duration: Math.max(0, Math.floor(payload.durationMs ?? 0)),
-        };
-        if (payload.coverUrl && (payload.coverUrl.startsWith('http://') || payload.coverUrl.startsWith('https://'))) {
-          meta.mediaImage = payload.coverUrl;
+        const durMs = Math.max(0, Math.floor(payload.durationMs ?? 0));
+        const rawCover = payload.coverUrl ?? '';
+        const lowerCover = rawCover.toLowerCase();
+        const isPublicHttpCover = (lowerCover.startsWith('http://') || lowerCover.startsWith('https://'))
+          && lowerCover.indexOf('folia.local') < 0
+          && lowerCover.indexOf('127.0.0.1') < 0
+          && lowerCover.indexOf('localhost') < 0;
+        const safeCover = isPublicHttpCover ? rawCover : '';
+        const metaKey = `${payload.title}|${payload.artist ?? ''}|${payload.album ?? ''}|${safeCover}|${durMs}`;
+        if (metaKey !== this.lastMetaKey) {
+          const meta: avSession.AVMetadata = {
+            assetId: this.currentAssetId,
+            title: payload.title,
+            artist: payload.artist ?? '',
+            album: payload.album ?? '',
+            duration: durMs,
+          };
+          if (safeCover) {
+            meta.mediaImage = safeCover;
+          }
+          await s.setAVMetadata(meta);
+          this.lastMetaKey = metaKey;
         }
-        await s.setAVMetadata(meta);
       }
 
       const state: avSession.AVPlaybackState = {
         state: payload.playing ? avSession.PlaybackState.PLAYBACK_STATE_PLAY : avSession.PlaybackState.PLAYBACK_STATE_PAUSE,
+        speed: payload.playing ? 1.0 : 0.0,
         position: {
           elapsedTime: Math.max(0, Math.floor(payload.positionMs ?? 0)),
           updateTime: Date.now(),
@@ -118,6 +132,7 @@ export class AvSessionManager {
       // ignore
     } finally {
       this.session = null;
+      this.lastMetaKey = '';
     }
   }
 }

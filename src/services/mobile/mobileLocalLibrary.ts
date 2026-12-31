@@ -22,6 +22,16 @@ interface MobileBridge {
     pickLocalAudio?: (maxSelect?: number) => Promise<MobilePickedAudioItem[]>;
     pickLocalAudioFolder?: (maxSelect?: number) => Promise<MobilePickedAudioItem[]>;
     listLocalAudio?: () => Promise<MobilePickedAudioItem[]>;
+    readLocalAudioSlice?: (id: string, offset?: number, length?: number) => Promise<string | null>;
+}
+
+function base64ToUint8Array(b64: string): Uint8Array {
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) {
+        out[i] = bin.charCodeAt(i);
+    }
+    return out;
 }
 
 const getBridge = (): MobileBridge | undefined => (
@@ -55,30 +65,47 @@ interface ParsedMobileMeta {
 
 async function readMetadataForPickedItem(item: MobilePickedAudioItem): Promise<ParsedMobileMeta> {
     const fallback = parseTitleArtist(item.name);
-    if (item.size > 40 * 1024 * 1024) {
-        return {
-            title: fallback.title,
-            artist: fallback.artist,
-            album: '手机本地音乐',
-            duration: 0,
-            bitrate: 0,
-        };
-    }
+    const defaultMeta: ParsedMobileMeta = {
+        title: fallback.title,
+        artist: fallback.artist,
+        album: '手机本地音乐',
+        duration: 0,
+        bitrate: 0,
+    };
+
+    const parseSliceBytes = async (sliceBytes: Uint8Array) => {
+        const ab = sliceBytes.buffer.slice(sliceBytes.byteOffset, sliceBytes.byteOffset + sliceBytes.byteLength) as ArrayBuffer;
+        const file = new File([ab], item.name, { type: item.mimeType || 'audio/mpeg' });
+        return await parseEmbeddedMetadataAsync(file, true);
+    };
+
     try {
-        const resp = await fetch(item.url);
-        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-        const blob = await resp.blob();
-        const file = new File([blob], item.name, { type: item.mimeType || blob.type || 'audio/mpeg' });
-        const meta = await parseEmbeddedMetadataAsync(file, true);
-        if (!meta) {
-            return {
-                title: fallback.title,
-                artist: fallback.artist,
-                album: '手机本地音乐',
-                duration: 0,
-                bitrate: 0,
-            };
+        const bridge = getBridge();
+        let meta: Awaited<ReturnType<typeof parseEmbeddedMetadataAsync>> = null;
+        if (bridge?.readLocalAudioSlice) {
+            // 优先通过原生头部切片（512KB → 必要时扩至 2MB）解析，超大无损 FLAC 也能毫秒解出标签与封面且不 OOM
+            const firstLen = Math.min(item.size > 0 ? item.size : 524288, 524288);
+            const firstB64 = await bridge.readLocalAudioSlice(item.id, 0, firstLen);
+            if (firstB64) {
+                meta = await parseSliceBytes(base64ToUint8Array(firstB64));
+            }
+            if ((!meta || !meta.cover) && item.size > 524288) {
+                const retryLen = Math.min(item.size, 2 * 1024 * 1024);
+                const retryB64 = await bridge.readLocalAudioSlice(item.id, 0, retryLen);
+                if (retryB64) {
+                    const retryMeta = await parseSliceBytes(base64ToUint8Array(retryB64));
+                    if (retryMeta) meta = retryMeta;
+                }
+            }
+        } else if (item.size <= 8 * 1024 * 1024) {
+            const resp = await fetch(item.url);
+            if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+            const blob = await resp.blob();
+            const file = new File([blob], item.name, { type: item.mimeType || blob.type || 'audio/mpeg' });
+            meta = await parseEmbeddedMetadataAsync(file, true);
         }
+
+        if (!meta) return defaultMeta;
         let localCoverAssetId: string | undefined;
         let localCoverSource: 'embedded' | undefined;
         if (meta.cover && meta.coverAssetId) {
@@ -104,13 +131,7 @@ async function readMetadataForPickedItem(item: MobilePickedAudioItem): Promise<P
             }),
         };
     } catch {
-        return {
-            title: fallback.title,
-            artist: fallback.artist,
-            album: '手机本地音乐',
-            duration: 0,
-            bitrate: 0,
-        };
+        return defaultMeta;
     }
 }
 

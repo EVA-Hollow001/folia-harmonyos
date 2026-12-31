@@ -16,7 +16,7 @@ const COLLECT_JS = `(async function(){
     if (window.electron && window.electron.hifi && typeof window.electron.hifi.getSnapshot === 'function') {
       try {
         const s = await window.electron.hifi.getSnapshot();
-        if (s && s.status === 'playing') {
+        if (s && (s.status === 'playing' || s.status === 'paused')) {
           info.engine = 'mpv';
           info.positionSec = Number(s.positionSec || 0);
           info.paused = !!s.paused;
@@ -29,7 +29,7 @@ const COLLECT_JS = `(async function(){
     }
     // 2) Web Audio route (audio elements)
     if (info.engine !== 'mpv') {
-      const auds = Array.from(document.querySelectorAll('audio')).filter(a => a.src && !a.src.startsWith('blob:') || (a.src && a.src.startsWith('blob:')));
+      const auds = Array.from(document.querySelectorAll('audio')).filter(a => !a.dataset?.ohosSpectrumTap && a.style.display !== 'none' && ((a.src && !a.src.startsWith('blob:')) || (a.src && a.src.startsWith('blob:'))));
       const active = auds.find(a => !a.paused) || auds[0];
       if (active) {
         info.positionSec = Number(active.currentTime || 0);
