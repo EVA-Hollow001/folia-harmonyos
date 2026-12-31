@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Tags, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { LocalSong } from '../../types';
@@ -23,6 +23,17 @@ interface LocalFolderSongInfoPanelProps {
 export const LocalFolderSongInfoPanel = ({ folderName, songs, assignments, isDaylight, onClose, onChanged }: LocalFolderSongInfoPanelProps) => {
     const { t } = useTranslation();
     const [manualMatchSong, setManualMatchSong] = useState<LocalSong | null>(null);
+    useEffect(() => {
+        if (manualMatchSong) return undefined;
+        const onKeyDown = (event: KeyboardEvent) => {
+            if (event.key !== 'Escape' || event.defaultPrevented) return;
+            event.preventDefault();
+            event.stopPropagation();
+            onClose();
+        };
+        window.addEventListener('keydown', onKeyDown);
+        return () => window.removeEventListener('keydown', onKeyDown);
+    }, [manualMatchSong, onClose]);
     const assignmentBySongId = useMemo(() => new Map(assignments.map(item => [item.songId, item])), [assignments]);
     // After a change the player, if it plays one of these songs, picks its cover again: `onChanged` reloads the library
     // views, which do not touch the cover the player shows.

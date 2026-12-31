@@ -9,6 +9,7 @@ export interface MobileHifiConfig {
   softwareVolume?: boolean;
   volume?: number;
   muted?: boolean;
+  forceLiveVolume?: boolean;
   replayGainMode?: string;
   replayGainDb?: number;
 }
@@ -395,11 +396,14 @@ export class MobileHifiService {
       this.state.replayGainBackend = 'mpv-volume';
     }
     if (this.handle) {
-      foliaNative.mpvSetPropAsync(this.handle, 'volume', String(this.computeEffectiveVolume()));
+      const effVol = cfg.forceLiveVolume
+        ? Math.max(0, Math.min(100, Math.round(Math.cbrt(Math.max(0, Math.min(100, this.config.volume ?? 100)) / 100) * 100)))
+        : this.computeEffectiveVolume();
+      foliaNative.mpvSetPropAsync(this.handle, 'volume', String(effVol));
       foliaNative.mpvSetPropAsync(this.handle, 'mute', this.config.muted ? 'yes' : 'no');
       foliaNative.mpvSetPropAsync(this.handle, 'replaygain', mapReplayGainToMpv(this.config.replayGainMode));
     }
-    if (this.usbDac && this.usbDac.isOpen()) {
+    if (!cfg.forceLiveVolume && this.usbDac && this.usbDac.isOpen()) {
       const vol = this.config.volume ?? 100;
       this.usbDac.setHardwareVolume(vol, this.config.muted === true);
     }

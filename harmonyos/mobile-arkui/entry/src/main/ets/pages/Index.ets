@@ -871,10 +871,22 @@ struct Index {
                     try {
                       var res = window.__foliaNativeHidBridge.dispatch(ev.action, ev);
                       if (res && res.ok && typeof res.volume === 'number' && (ev.action === 'volume-up' || ev.action === 'volume-down' || ev.action === 'toggle-mute')) {
+                        var volPct = Math.round(res.volume * 100);
+                        var isMuted = !!res.muted;
                         window.foliaMobile.usbDacInvoke('usbDacSetHardwareVolume', {
-                          percent: Math.round(res.volume * 100),
-                          muted: !!res.muted
-                        }).catch(function() {});
+                          percent: volPct,
+                          muted: isMuted
+                        }).then(function(hwRes) {
+                          if (!hwRes || !hwRes.ok) {
+                            if (window.foliaMobile && typeof window.foliaMobile.hifiConfigure === 'function') {
+                              window.foliaMobile.hifiConfigure({ volume: volPct, muted: isMuted, forceLiveVolume: true }).catch(function() {});
+                            }
+                          }
+                        }).catch(function() {
+                          if (window.foliaMobile && typeof window.foliaMobile.hifiConfigure === 'function') {
+                            window.foliaMobile.hifiConfigure({ volume: volPct, muted: isMuted, forceLiveVolume: true }).catch(function() {});
+                          }
+                        });
                       }
                     } catch (e) {}
                   });
@@ -1265,11 +1277,11 @@ struct Index {
         this.bridge.usbDac.emitExternalKey('toggle-mute', 'arkui-key', code);
         return false;
       }
-      if (code === 16 && this.bridge.usbDac.isDirectModeEnabled() && this.bridge.usbDac.isAcClaimed()) {
+      if (code === 16 && this.bridge.usbDac.isOpen() && (this.bridge.usbDac.isDirectModeEnabled() || this.bridge.usbDac.isAcClaimed())) {
         this.bridge.usbDac.emitExternalKey('volume-up', 'arkui-key', code);
         return true;
       }
-      if (code === 17 && this.bridge.usbDac.isDirectModeEnabled() && this.bridge.usbDac.isAcClaimed()) {
+      if (code === 17 && this.bridge.usbDac.isOpen() && (this.bridge.usbDac.isDirectModeEnabled() || this.bridge.usbDac.isAcClaimed())) {
         this.bridge.usbDac.emitExternalKey('volume-down', 'arkui-key', code);
         return true;
       }

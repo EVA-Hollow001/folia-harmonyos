@@ -1,34 +1,13 @@
 import { useAppViewStore } from '@/stores/useAppViewStore';
-import { useBottomDockStore } from '@/stores/useBottomDockStore';
 import { useCollectionNavigationStore } from '@/stores/useCollectionNavigationStore';
 import { useSearchNavigationStore } from '@/stores/useSearchNavigationStore';
 import { closeFoliumHomeTab, useFoliumHomeTabStore } from '../folium/registries/homeTabs';
 
 // src/mods/runtime/hostBack.ts
 // `folium.ui.back()` (Folium 1.9): one level back, for a mod that binds a mouse button or a gesture to it.
-//
-// The host already has one rule for "one level back": the Escape key. Every dialog, the command palette, the
-// settings window and each suite's own ladder (a focused card, a list panel, a filter) answer it themselves,
-// the topmost first, and keep the key from what lies under them: they mark it as taken (preventDefault) or
-// stop it on its way up. A second list of "what is open, and how does it close" kept beside that would drift
-// from it with every new window. So a step back is that key, sent as the user would press it, and what it
-// reports is whether a layer took it: the key came back marked, or never reached the window.
-//
-// What a key press does not cover, which the step adds:
-// - The key goes where the focus is, and a pointer leaves the focus where it was. A window or the wall whose
-//   handler sits on its own element hears the key only with the focus inside. So when no layer took the key
-//   from where the focus is, it is sent once more to what the pointer is over: the top window, or the wall.
-// - A window that has the keyboard (data-folia-keyboard-window) takes the step whatever it did with the key:
-//   a dialog busy with work that refuses to close, and a window that does not answer Escape at all, stay
-//   open, and nothing under them steps back.
-// - A page answers Escape only while the key reaches it, not from a text field. With no layer taking the key
-//   the page itself steps back through the App's navigation, the same actions its back button calls.
-//
-// The first key goes to the focus and not straight to the top window: a pick list of that window is drawn
-// outside it (a portal) and answers from where the focus is. What lies under a window leaves its keys alone
-// while the window is open (utils/keyboardTargets.ts hasBlockingWindow), so the focus being there is no harm.
-// - A mod's home page keeps every key pressed inside it for the mod. Those are not the host's to send: with
-//   the focus in such a page the step goes straight to the page, which closes.
+// Harmonised for HarmonyOS side-swipe back: penetrates ShadowRoot mod pages without getting trapped by
+// FoliumHomePage's key stopPropagation, blurs stuck text inputs to retry Escape, falls back to visible
+// close/cancel buttons on blocking keyboard windows, and uses a single clean page-back stack.
 
 /** The App's in-app back actions (hooks/useAppNavigation.ts). */
 export interface FoliumBackNavigation {
@@ -52,10 +31,23 @@ const topKeyboardWindow = (): Element | null => {
 // card focus, then back) is a handler on this element. The library wall shares the class and listens on the window.
 const WALL_FIELD_SELECTOR = '.lattice-field:not(.bravais-field)';
 
-/* One Escape on `target`; whether a layer took it: it came back marked, or was stopped before the window. */
-const sendEscape = (target: Element): boolean => {
+const isTextEntryEl = (el: Element | null): el is HTMLElement => {
+    if (!el || !(el instanceof HTMLElement)) return false;
+    const tag = el.tagName;
+    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable;
+};
+
+const isVisibleElement = (el: Element): boolean => {
+    if (!(el instanceof HTMLElement)) return false;
+    const style = getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || style.pointerEvents === 'none') return false;
+    if (parseFloat(style.opacity || '1') <= 0.02) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+};
+
+const dispatchEscapeEvent = (target: Element): { defaultPrevented: boolean; reachedWindow: boolean } => {
     const event = new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true, cancelable: true, composed: true });
-    // The last listener on the window: it hears the key only when no layer stopped it on the way.
     let reachedWindow = false;
     const hear = () => { reachedWindow = true; };
     window.addEventListener('keydown', hear);
@@ -64,7 +56,33 @@ const sendEscape = (target: Element): boolean => {
     } finally {
         window.removeEventListener('keydown', hear);
     }
-    return event.defaultPrevented || !reachedWindow;
+    return { defaultPrevented: event.defaultPrevented, reachedWindow };
+};
+
+/* One Escape on `target`; whether a layer took it: it came back marked, or was stopped before the window. */
+const sendEscape = (target: Element): boolean => {
+    const res = dispatchEscapeEvent(target);
+    return res.defaultPrevented || !res.reachedWindow;
+};
+
+const hasOpenShadowDialog = (shadow: ShadowRoot | null | undefined): boolean => {
+    if (!shadow) return false;
+    return Array.from(shadow.querySelectorAll<HTMLElement>('[role="dialog"], [aria-modal="true"], dialog[open]'))
+        .some(el => getComputedStyle(el).display !== 'none');
+};
+
+const tryClickWindowCloseButton = (win: Element): boolean => {
+    const candidates = win.querySelectorAll<HTMLButtonElement>(
+        'button[data-testid*="close"], button[aria-label*="关闭"], button[aria-label*="Close"], button[aria-label*="取消"], button[aria-label*="Cancel"]'
+    );
+    for (let i = candidates.length - 1; i >= 0; i -= 1) {
+        const btn = candidates[i];
+        if (!btn.disabled && isVisibleElement(btn)) {
+            btn.click();
+            return true;
+        }
+    }
+    return false;
 };
 
 /*
@@ -83,40 +101,54 @@ const pressEscape = (): boolean => {
                 void document.exitFullscreen?.().catch(() => {});
                 return true;
             }
-            if (document.documentElement.classList.contains('ohos-rhinelab-fs')) {
-                sendEscape(document.body);
-                return true;
-            }
-            // 穿透插件页内部 ShadowRoot 派发 Escape，让插件自身多层返回（如详情页/全屏）优先响应；
-            // 若插件未消费，则返回 false 交给 stepPageBack() 关闭插件页退回主页。
             const entryHost = modPage.querySelector<HTMLElement>('[data-folium-entry]');
             const shadow = entryHost?.shadowRoot;
-            if (shadow) {
-                const shadowTarget = (shadow.activeElement as Element | null) ?? shadow.firstElementChild;
-                if (shadowTarget && sendEscape(shadowTarget)) return true;
-            } else if (entryHost && sendEscape(entryHost)) {
+            const shadowTarget = shadow
+                ? ((shadow.activeElement as Element | null) ?? shadow.firstElementChild)
+                : entryHost;
+            if (document.documentElement.classList.contains('ohos-rhinelab-fs')) {
+                dispatchEscapeEvent(shadowTarget ?? document.body);
                 return true;
+            }
+            const hadAwFs = Boolean(shadow?.querySelector('.aw-root.aw-fs'));
+            const hadAwDetail = Boolean(shadow && Array.from(shadow.querySelectorAll<HTMLElement>('.aw-page')).some(el => getComputedStyle(el).display === 'flex'));
+            const hadShadowDialog = hasOpenShadowDialog(shadow);
+            if (shadowTarget) {
+                const res = dispatchEscapeEvent(shadowTarget);
+                const stillHasAwFs = Boolean(shadow?.querySelector('.aw-root.aw-fs'));
+                const stillHasShadowDialog = hasOpenShadowDialog(shadow);
+                // 仅当模组实际消费（preventDefault）或关闭了自身子层时视为已处理，绝不让外层 stopPropagation 锁死返回
+                if (res.defaultPrevented || hadAwDetail || (hadAwFs && !stillHasAwFs) || (hadShadowDialog && !stillHasShadowDialog)) {
+                    return true;
+                }
             }
             return false;
         }
     }
     if (sendEscape(focused)) return true;
+    // 输入框持焦时先收起软键盘/失焦，再补发一次 Escape 到上层窗口或 document.body，防止焦点卡死侧滑返回
+    if (isTextEntryEl(focused)) {
+        focused.blur();
+        if (sendEscape(top ?? document.body)) return true;
+    }
     const surface = top ?? (useAppViewStore.getState().view === 'lattice' ? document.querySelector(WALL_FIELD_SELECTOR) : null);
     if (surface && !surface.contains(focused) && sendEscape(surface)) return true;
-    return top !== null;
+    if (top !== null) {
+        if (tryClickWindowCloseButton(top)) return true;
+        return true;
+    }
+    return false;
 };
 
 /* The page on screen steps back, as its own back button does; false on the home page with nothing open. */
 const stepPageBack = (navigation: FoliumBackNavigation): boolean => {
-    const dock = useBottomDockStore.getState();
-    if (dock.capsule === 'expanded' || dock.capsule === 'quick') {
-        dock.setCapsule('rest');
+    const view = useAppViewStore.getState();
+    if (view.isPanelOpen) {
+        view.setIsPanelOpen(false);
         return true;
     }
-    const view = useAppViewStore.getState();
     if (view.view === 'player') {
-        if (view.isPanelOpen) view.setIsPanelOpen(false);
-        else navigation.backFromPlayer();
+        navigation.backFromPlayer();
         return true;
     }
     if (view.view === 'lattice') {

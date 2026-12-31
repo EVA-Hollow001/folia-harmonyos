@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { AlertCircle, CheckCircle2, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
@@ -39,6 +39,17 @@ export const LocalLibraryEntityPanel = ({
   onChanged,
 }: LocalLibraryEntityPanelProps) => {
   const { t } = useTranslation();
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      event.preventDefault();
+      event.stopPropagation();
+      onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
   const entityKindLabel = entity.kind === 'artist'
     ? t('localMusic.artistLabel')
     : t('localMusic.albumLabel');

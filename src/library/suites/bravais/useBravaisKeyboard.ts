@@ -24,7 +24,7 @@ export const useBravaisKeyboard = (
             if (event.defaultPrevented || event.isComposing || hasBlockingWindow()) return;
             const action = resolveBravaisKey(event) ?? resolveBravaisHomeKey(event);
             if (!action) return;
-            if (isTextEntryTarget(event.target) && action.type !== 'tab') return;
+            if (isTextEntryTarget(event.target) && action.type !== 'tab' && action.type !== 'escape') return;
             if (latest.current(action, event.target)) event.preventDefault();
         };
         window.addEventListener('keydown', handleKeyDown);

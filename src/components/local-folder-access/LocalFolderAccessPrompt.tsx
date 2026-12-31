@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { useTranslation } from 'react-i18next';
 import { Check, FolderOpen, Loader2, TriangleAlert } from 'lucide-react';
@@ -40,6 +40,18 @@ const PromptPanel: React.FC<{ theme?: Theme | null }> = ({ theme }) => {
     const isDaylight = useThemeSettingsStore(state => state.isDaylight);
     const busy = rows.some(row => row.result === 'scanning');
     const allRestored = rows.every(row => row.result === 'restored');
+
+    useEffect(() => {
+        if (busy) return undefined;
+        const onKeyDown = (event: KeyboardEvent) => {
+            if (event.key !== 'Escape' || event.defaultPrevented) return;
+            event.preventDefault();
+            event.stopPropagation();
+            closeLocalFolderAccessPrompt();
+        };
+        window.addEventListener('keydown', onKeyDown);
+        return () => window.removeEventListener('keydown', onKeyDown);
+    }, [busy]);
 
     const accentColor = theme?.accentColor || (isDaylight ? '#3b82f6' : '#60a5fa');
     const bgClass = isDaylight ? 'bg-white border-zinc-200' : 'bg-[#18181b] border-zinc-800';

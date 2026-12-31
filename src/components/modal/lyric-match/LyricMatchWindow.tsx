@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Check, FileAudio, Music, Search, X } from 'lucide-react';
 import type { SongResult } from '../../../types';
@@ -115,6 +115,17 @@ export const LyricMatchWindow: React.FC<LyricMatchWindowProps> = ({
 
     const resultKeyOf = (result: SongResult) => `${source}-${result.amllDbPlatform ?? 'base'}-${result.id}`;
     const selectedKey = selectedResult ? resultKeyOf(selectedResult) : null;
+
+    useEffect(() => {
+        const onKeyDown = (event: KeyboardEvent) => {
+            if (event.key !== 'Escape' || event.defaultPrevented) return;
+            event.preventDefault();
+            event.stopPropagation();
+            onClose();
+        };
+        window.addEventListener('keydown', onKeyDown);
+        return () => window.removeEventListener('keydown', onKeyDown);
+    }, [onClose]);
 
     return (
         <div

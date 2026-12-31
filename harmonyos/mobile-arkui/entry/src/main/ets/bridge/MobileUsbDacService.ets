@@ -1,5 +1,6 @@
 import { usbManager } from '@kit.BasicServicesKit';
 import { BusinessError } from '@kit.BasicServicesKit';
+import { fileIo as fs } from '@kit.CoreFileKit';
 import foliaNative from 'libfolia_native.so';
 
 export interface UsbHidInterfaceInfo {
@@ -167,6 +168,8 @@ export class MobileUsbDacService {
   private emit: (event: string, dataJson: string) => void;
   private onDebugLog: ((line: string) => void) | null = null;
   private directModeEnabled: boolean = false;
+  private preferredDeviceName: string = '';
+  private prefsPath: string = '';
   private openDeviceName: string = '';
   private arkPipe: usbManager.USBDevicePipe | null = null;
   private lastHidEvent: UsbLastHidEvent | null = null;
@@ -177,6 +180,48 @@ export class MobileUsbDacService {
   constructor(emit: (event: string, dataJson: string) => void, onDebugLog?: (line: string) => void) {
     this.emit = emit;
     this.onDebugLog = onDebugLog ?? null;
+  }
+
+  initPrefs(filesDir: string): void {
+    if (!filesDir) return;
+    this.prefsPath = `${filesDir}/ohos-usb-dac-prefs.json`;
+    try {
+      const f = fs.openSync(this.prefsPath, fs.OpenMode.READ_ONLY);
+      const buf = new ArrayBuffer(4096);
+      const n = fs.readSync(f.fd, buf);
+      fs.closeSync(f);
+      if (n > 0) {
+        const bytes = new Uint8Array(buf, 0, n);
+        let text = '';
+        for (let i = 0; i < bytes.length; i++) {
+          text += String.fromCharCode(bytes[i]);
+        }
+        const obj = JSON.parse(text) as Record<string, Object>;
+        if (typeof obj['directModeEnabled'] === 'boolean') {
+          this.directModeEnabled = obj['directModeEnabled'] as boolean;
+        }
+        if (typeof obj['preferredDeviceName'] === 'string') {
+          this.preferredDeviceName = obj['preferredDeviceName'] as string;
+        }
+      }
+    } catch {
+      // prefs file may not exist yet
+    }
+  }
+
+  private savePrefs(): void {
+    if (!this.prefsPath) return;
+    try {
+      const data = JSON.stringify({
+        directModeEnabled: this.directModeEnabled,
+        preferredDeviceName: this.preferredDeviceName,
+      });
+      const f = fs.openSync(this.prefsPath, fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.WRITE_ONLY);
+      fs.writeSync(f.fd, data);
+      fs.closeSync(f);
+    } catch (err) {
+      this.log(`savePrefs failed: ${String(err)}`);
+    }
   }
 
   private log(msg: string): void {
@@ -487,6 +532,7 @@ export class MobileUsbDacService {
   async setDirectMode(enabled: boolean, deviceName?: string): Promise<Record<string, Object | null>> {
     if (!enabled) {
       this.directModeEnabled = false;
+      this.savePrefs();
       try { foliaNative.usbDirectStop(); } catch { /* ignore */ }
       return {
         'ok': true,
@@ -496,6 +542,7 @@ export class MobileUsbDacService {
     const perm = await this.requestPermission(deviceName);
     if (!perm.granted) {
       this.directModeEnabled = false;
+      this.savePrefs();
       return {
         'ok': false,
         'directModeEnabled': false,
@@ -506,6 +553,7 @@ export class MobileUsbDacService {
       const opened = this.openExclusive(perm.deviceName);
       if (opened.ok !== true) {
         this.directModeEnabled = false;
+        this.savePrefs();
         return {
           'ok': false,
           'directModeEnabled': false,
@@ -513,15 +561,20 @@ export class MobileUsbDacService {
         };
       }
     }
+    this.preferredDeviceName = deviceName ?? perm.deviceName ?? this.preferredDeviceName;
     this.directModeEnabled = true;
+    this.savePrefs();
     return {
       'ok': true,
       'directModeEnabled': true,
     };
   }
 
-  release(): void {
-    this.directModeEnabled = false;
+  release(keepDirectPref?: boolean): void {
+    if (keepDirectPref !== true) {
+      this.directModeEnabled = false;
+      this.savePrefs();
+    }
     try { foliaNative.usbDirectStop(); } catch { /* ignore */ }
     try { foliaNative.usbCloseExclusive(); } catch { /* ignore */ }
     this.closeArkPipe();
@@ -651,17 +704,48 @@ export class MobileUsbDacService {
   }
 
   private tryAutoAttach(): void {
-    if (this.isOpen()) return;
     try {
+      const direct = this.getDirectStatus();
+      if (direct && (direct.state === 'starting' || direct.state === 'playing')) {
+        return;
+      }
       const list = this.listDevices();
-      if (!list.ok || list.devices.length === 0) return;
-      for (let i = 0; i < list.devices.length; i++) {
-        const dev = list.devices[i];
-        if (dev.hasPermission && dev.hasHid && !this.isOpen()) {
-          this.log(`auto-attach HID monitor: ${dev.deviceName} (${dev.productName || 'USB DAC'})`);
-          this.openExclusive(dev.deviceName);
+      const devices = list.ok ? list.devices : [];
+      let st: RawNativeStatus = {};
+      try { st = JSON.parse(foliaNative.usbGetStatus()) as RawNativeStatus; } catch { /* ignore */ }
+
+      // Hotplug self-healing: release stale handle if disconnected or removed from USB bus
+      if (st.open === true) {
+        let stillPresent = false;
+        for (let i = 0; i < devices.length; i++) {
+          if (devices[i].deviceName === st.deviceName) {
+            stillPresent = true;
+            break;
+          }
+        }
+        if (st.hidDisconnected === true || !stillPresent) {
+          this.log(`stale/disconnected device released: ${st.deviceName ?? ''} disconnected=${String(st.hidDisconnected === true)} present=${String(stillPresent)}`);
+          this.release(true);
+          try { st = JSON.parse(foliaNative.usbGetStatus()) as RawNativeStatus; } catch { st = {}; }
+        }
+      }
+
+      if (devices.length === 0) return;
+      let target: UsbAudioDeviceInfo | null = null;
+      for (let i = 0; i < devices.length; i++) {
+        const dev = devices[i];
+        if (dev.hasPermission && (dev.hasHid || this.directModeEnabled)) {
+          target = dev;
           break;
         }
+      }
+      if (!target) return;
+      const needOpen = st.open !== true
+        || st.deviceName !== target.deviceName
+        || (target.hasHid && st.hidClaimed !== true && st.hidKernelRebound !== true);
+      if (needOpen) {
+        this.log(`auto-attach HID monitor: ${target.deviceName} (${target.productName || 'USB DAC'})`);
+        this.openExclusive(target.deviceName);
       }
     } catch (err) {
       this.log(`auto-attach check failed: ${String(err)}`);

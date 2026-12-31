@@ -586,6 +586,22 @@ const FloatingPlayerControls: React.FC<FloatingPlayerControlsProps> = ({
         return () => window.removeEventListener('keydown', onKeyDown);
     }, [cancelPositioning, handleCommitPositioning, isPositioning]);
 
+    // 侧滑返回 / Escape 时收起展开中的触控紧凑胶囊，避免需要二次点击空白处才能退出。
+    useEffect(() => {
+        if (!isTouchRevealed && !isHovered) return;
+        if (isPositioning || slotPicker !== null || isTimelineOpen) return;
+        const onKeyDown = (event: KeyboardEvent) => {
+            if (event.key !== 'Escape' || event.defaultPrevented) return;
+            if (document.querySelector('[data-folia-keyboard-window="true"]:not([data-folium-home-page])')) return;
+            event.preventDefault();
+            event.stopPropagation();
+            endTouchReveal();
+            setIsHovered(false);
+        };
+        window.addEventListener('keydown', onKeyDown);
+        return () => window.removeEventListener('keydown', onKeyDown);
+    }, [endTouchReveal, isHovered, isPositioning, isTimelineOpen, isTouchRevealed, slotPicker]);
+
     // 命中区补丁按离底距离收敛。抬高后胶囊下面不再是屏幕边缘，多出来的 padding
     // 只会变成一块吃掉指针事件的死区。
     //

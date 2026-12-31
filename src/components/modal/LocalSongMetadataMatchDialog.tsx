@@ -45,6 +45,16 @@ interface LocalSongMetadataMatchDialogProps {
 
 export const LocalSongMetadataMatchDialog = ({ song, assignment, isDaylight, onClose, onChanged }: LocalSongMetadataMatchDialogProps) => {
     const { t } = useTranslation();
+    useEffect(() => {
+        const onKeyDown = (event: KeyboardEvent) => {
+            if (event.key !== 'Escape' || event.defaultPrevented) return;
+            event.preventDefault();
+            event.stopPropagation();
+            onClose();
+        };
+        window.addEventListener('keydown', onKeyDown);
+        return () => window.removeEventListener('keydown', onKeyDown);
+    }, [onClose]);
     // The sources that can match a local song now (crossSource.ts); one that is not there has no tab. The tab
     // chosen falls back to the first while its source is away, and is the chosen one again once it is back.
     // A source the anonymous fallback answers for is marked 「匿名」 (its details may differ from a signed-in search).

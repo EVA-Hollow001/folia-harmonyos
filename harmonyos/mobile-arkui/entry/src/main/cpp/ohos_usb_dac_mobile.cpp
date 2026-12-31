@@ -894,8 +894,11 @@ void QueryFeatureUnitVolumeRange(int fd, ExclusiveState& st) {
     uint16_t wIndex = static_cast<uint16_t>((st.featureUnitId << 8) | (st.acInterface & 0xFF));
     if (st.uacVersion == 2) {
         uint8_t rbuf[16] = {0};
-        // UAC2 RANGE = 0x02, FU_VOLUME_CONTROL = 0x02 -> wValue = 0x0200 (Master)
+        // UAC2 RANGE = 0x02, FU_VOLUME_CONTROL = 0x02 -> wValue = 0x0200 (Master), fallback 0x0201 (Ch1)
         int rrc = UsbControl(fd, 0xA1, 0x02, 0x0200, wIndex, rbuf, sizeof(rbuf), 300);
+        if (rrc < 8) {
+            rrc = UsbControl(fd, 0xA1, 0x02, 0x0201, wIndex, rbuf, sizeof(rbuf), 300);
+        }
         st.volRangeRc = rrc;
         if (rrc >= 8) {
             uint16_t numSub = static_cast<uint16_t>(rbuf[0] | (rbuf[1] << 8));
@@ -912,6 +915,9 @@ void QueryFeatureUnitVolumeRange(int fd, ExclusiveState& st) {
         }
         uint8_t cbuf[2] = {0};
         int crc = UsbControl(fd, 0xA1, 0x01, 0x0200, wIndex, cbuf, 2, 300);
+        if (crc < 2) {
+            crc = UsbControl(fd, 0xA1, 0x01, 0x0201, wIndex, cbuf, 2, 300);
+        }
         st.volCurRc = crc;
         if (crc >= 2) {
             st.volCurDb = static_cast<int16_t>(cbuf[0] | (cbuf[1] << 8));
@@ -1243,6 +1249,7 @@ void HidThreadLoop(int fd, int hidIface, uint8_t ep, uint16_t maxPkt, std::strin
     SetHidMode("int-urb");
     bool useBulkFallback = false;
     int urbConsecErr = 0;
+    int urbPipeRetries = 0;
     while (!g_st.hidStop.load()) {
         {
             std::lock_guard<std::mutex> lk(g_st.urbDispatchMu);
@@ -1356,8 +1363,16 @@ void HidThreadLoop(int fd, int hidIface, uint8_t ep, uint16_t maxPkt, std::strin
             g_st.hidPacketCount.fetch_add(1);
             g_st.hidLastErrno.store(0);
             urbConsecErr = 0;
+            urbPipeRetries = 0;
             ProcessHidReport(buf.data(), static_cast<size_t>(urb.actual_length), devName, mappings, prevBuf, hasPrev, heldVolUsage, heldVolRawHex, heldStart, lastRepeat);
             MaybeRepeatHeldVolume(heldVolUsage, heldVolRawHex, devName, heldStart, lastRepeat);
+            continue;
+        }
+        if (urb.status == -EPIPE && urbPipeRetries < 4) {
+            urbPipeRetries++;
+            unsigned int epArg = ep;
+            ioctl(fd, USBDEVFS_CLEAR_HALT, &epArg);
+            usleep(15000);
             continue;
         }
         if (urb.status == 0 || urb.status == -ENOENT || urb.status == -ECONNRESET || urb.status == -EAGAIN || urb.status == -ETIMEDOUT) {
@@ -1596,7 +1611,7 @@ const AltSettingInfo* SelectBestPcmAlt(const std::vector<AltSettingInfo>& alts, 
 
 bool ApplyHwVolumeLocked(int percent, bool hasMutedArg, bool muted, int& rcMasterOut, int& errnoMasterOut, int& rcMuteOut, int& errnoMuteOut, int16_t& dbOut) {
     rcMasterOut = -1; errnoMasterOut = 0; rcMuteOut = 0; errnoMuteOut = 0; dbOut = 0;
-    if (!g_st.open || g_st.fd < 0 || g_st.featureUnitId == 0 || g_st.acInterface < 0 || !g_st.acClaimed) {
+    if (!g_st.open || g_st.fd < 0 || g_st.featureUnitId == 0 || g_st.acInterface < 0) {
         return false;
     }
     percent = std::max(0, std::min(100, percent));
@@ -2238,7 +2253,10 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
                 uintptr_t tag = reinterpret_cast<uintptr_t>(rUrb->usercontext);
                 if (tag == kHidUrbTag) {
                     hidInFlight = false;
-                    if (rUrb->status == 0 && rUrb->actual_length > 0) {
+                    if (rUrb->status == -EPIPE) {
+                        unsigned int epArg = hidEp;
+                        ioctl(fd, USBDEVFS_CLEAR_HALT, &epArg);
+                    } else if (rUrb->status == 0 && rUrb->actual_length > 0) {
                         g_st.hidPacketCount.fetch_add(1);
                         ProcessHidReport(hidBuf.data(), static_cast<size_t>(rUrb->actual_length), devName, hidMappings, hidPrevBuf, hidHasPrev, hidHeldVol, hidHeldRaw, hidHeldStart, hidLastRepeat);
                     }
@@ -2882,6 +2900,10 @@ std::string FinishOpenExclusiveLocked(napi_env env, napi_value jsHidCb, const st
         SetHidMode("starting");
         int idleRc = UsbControl(fd, 0x21, 0x0A, 0x0000, static_cast<uint16_t>(g_st.hidInterface), nullptr, 0, 300);
         g_st.hidSetIdleRc.store(idleRc);
+        {
+            unsigned int epArg = g_st.hidEp;
+            ioctl(fd, USBDEVFS_CLEAR_HALT, &epArg);
+        }
         g_st.hidGetReportRc.store(0);
 
         if (jsHidCb) {
@@ -3296,19 +3318,14 @@ napi_value SetHardwareVolume(napi_env env, napi_callback_info info) {
     if (!g_st.open || g_st.fd < 0 || g_st.featureUnitId == 0 || g_st.acInterface < 0) {
         return MakeString(env, "{\"ok\":false,\"supported\":false}");
     }
-    if (!g_st.acClaimed) {
-        std::ostringstream o;
-        o << "{\"ok\":false,\"supported\":true,\"acClaimed\":false,\"reason\":\"ac_owned_by_kernel\",\"percent\":"
-          << percent << ",\"muted\":" << (muted ? "true" : "false") << "}";
-        return MakeString(env, o.str());
-    }
     int rcMaster = -1, errnoMaster = 0, rcMute = 0, errnoMute = 0;
     int16_t dbVal = 0;
     bool ok = ApplyHwVolumeLocked(static_cast<int>(percent), hasMutedArg, muted, rcMaster, errnoMaster, rcMute, errnoMute, dbVal);
     std::ostringstream o;
     o << "{\"ok\":" << (ok ? "true" : "false")
       << ",\"supported\":true"
-      << ",\"acClaimed\":true"
+      << ",\"acClaimed\":" << (g_st.acClaimed ? "true" : "false")
+      << ",\"reason\":\"" << ((!ok && !g_st.acClaimed) ? "ac_owned_by_kernel" : "") << "\""
       << ",\"dbVal\":" << static_cast<int>(dbVal)
       << ",\"rc\":" << rcMaster
       << ",\"rcMaster\":" << rcMaster

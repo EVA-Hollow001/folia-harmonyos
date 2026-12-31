@@ -166,7 +166,10 @@ export function FoliumHomePage({ entry, extraTabs, account, surfaceProps }: Foli
         onKeyDown={event => {
             // Keep the host's explicit global palette entry reachable, including from a ShadowRoot input.
             if (isCommandPaletteShortcut(event.nativeEvent)) return;
-            event.stopPropagation();
+            // 未被模组消费的 Escape 放行到 window，避免锁死系统侧滑返回。
+            if (event.key !== 'Escape' || event.defaultPrevented) {
+                event.stopPropagation();
+            }
             // 首页自己的页签循环键（bravais 的 F6）：页面开着时墙的按键监听让出，这里经首页 surface 的页签句柄接着循环——
             // 切到下一个模组页面，或绕回原生页签（随之关掉页面）。模组自己 preventDefault 的、在输入框里按的不接，
             // 没有这个循环的 suite（网格、TUI）不接。

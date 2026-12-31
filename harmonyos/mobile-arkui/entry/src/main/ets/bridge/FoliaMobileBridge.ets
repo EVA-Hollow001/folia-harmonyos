@@ -182,6 +182,7 @@ export class FoliaMobileBridge {
     };
     this.ws = new MobileSocketBridge(emitFn);
     this.usbDac = new MobileUsbDacService(emitFn, this.onDebugLog ?? undefined);
+    this.usbDac.initPrefs(context.filesDir);
     this.usbDac.startAutoAttach();
     this.hifiProxy = new MobileHifiHttpProxy(this.onDebugLog ?? undefined);
     this.hifi = new MobileHifiService(emitFn, this.onDebugLog ?? undefined, this.usbDac);
