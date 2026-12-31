@@ -184,9 +184,9 @@ struct ExclusiveState {
     int16_t volMinDb = static_cast<int16_t>(-60 * 256);
     int16_t volMaxDb = 0;
     int16_t volResDb = 256;
-    int16_t volCurDb = 0;
+    std::atomic<int16_t> volCurDb{0};
     int volRangeRc = -999;
-    int volCurRc = -999;
+    std::atomic<int> volCurRc{-999};
     std::vector<uint32_t> sampleRates;
     std::vector<AltSettingInfo> altSettings;
 
@@ -224,8 +224,9 @@ struct ExclusiveState {
     std::vector<struct usbdevfs_urb*> pendingIsoReapedUrbs;
 
     // ISO stream state
-    bool acClaimed = false;
-    bool asClaimed = false;
+    std::atomic<bool> acClaimed{false};
+    std::atomic<bool> asClaimed{false};
+    std::atomic<bool> acKernelBusy{false};
     int activeAsInterface = -1;
     int activeAltSetting = 0;
     uint32_t activeSampleRate = 0;
@@ -515,6 +516,7 @@ struct DirectState {
     std::atomic<double> fbRateHz{0.0};
     std::atomic<uint32_t> fbPackets{0};
     std::atomic<int> generation{0};
+    std::atomic<int> activeStartGen{0};
 
     std::thread mainThread;
     PcmRingBuffer ring;
@@ -887,17 +889,25 @@ void QueryFeatureUnitVolumeRange(int fd, ExclusiveState& st) {
     st.volMinDb = static_cast<int16_t>(-60 * 256);
     st.volMaxDb = 0;
     st.volResDb = 256;
-    st.volCurDb = 0;
+    st.volCurDb.store(0);
     st.volRangeRc = -999;
-    st.volCurRc = -999;
+    st.volCurRc.store(-999);
     if (st.featureUnitId == 0 || st.acInterface < 0) return;
     uint16_t wIndex = static_cast<uint16_t>((st.featureUnitId << 8) | (st.acInterface & 0xFF));
     if (st.uacVersion == 2) {
         uint8_t rbuf[16] = {0};
-        // UAC2 RANGE = 0x02, FU_VOLUME_CONTROL = 0x02 -> wValue = 0x0200 (Master), fallback 0x0201 (Ch1)
-        int rrc = UsbControl(fd, 0xA1, 0x02, 0x0200, wIndex, rbuf, sizeof(rbuf), 300);
-        if (rrc < 8) {
-            rrc = UsbControl(fd, 0xA1, 0x02, 0x0201, wIndex, rbuf, sizeof(rbuf), 300);
+        // UAC2 RANGE = 0x02, FU_VOLUME_CONTROL = 0x02 -> wValue = 0x0200 (Master), fallback 0x0201 (Ch1) only on STALL (EPIPE)
+        int rrc = UsbControl(fd, 0xA1, 0x02, 0x0200, wIndex, rbuf, sizeof(rbuf), 100);
+        int rErr = (rrc < 0) ? errno : 0;
+        if (rrc < 0 && (rErr == EBUSY || rErr == ETIMEDOUT || rErr == ENODEV || rErr == ESHUTDOWN || rErr == EBADF)) {
+            st.volRangeRc = rrc;
+            if (!st.acClaimed.load() && (rErr == EBUSY || rErr == EACCES || rErr == EPERM)) {
+                st.acKernelBusy.store(true);
+            }
+            return;
+        }
+        if (rrc < 8 && rErr == EPIPE) {
+            rrc = UsbControl(fd, 0xA1, 0x02, 0x0201, wIndex, rbuf, sizeof(rbuf), 100);
         }
         st.volRangeRc = rrc;
         if (rrc >= 8) {
@@ -914,21 +924,33 @@ void QueryFeatureUnitVolumeRange(int fd, ExclusiveState& st) {
             }
         }
         uint8_t cbuf[2] = {0};
-        int crc = UsbControl(fd, 0xA1, 0x01, 0x0200, wIndex, cbuf, 2, 300);
-        if (crc < 2) {
-            crc = UsbControl(fd, 0xA1, 0x01, 0x0201, wIndex, cbuf, 2, 300);
+        int crc = UsbControl(fd, 0xA1, 0x01, 0x0200, wIndex, cbuf, 2, 100);
+        int cErr = (crc < 0) ? errno : 0;
+        if (crc < 0 && (cErr == EBUSY || cErr == ETIMEDOUT || cErr == ENODEV || cErr == ESHUTDOWN || cErr == EBADF)) {
+            st.volCurRc.store(crc);
+            return;
         }
-        st.volCurRc = crc;
+        if (crc < 2 && cErr == EPIPE) {
+            crc = UsbControl(fd, 0xA1, 0x01, 0x0201, wIndex, cbuf, 2, 100);
+        }
+        st.volCurRc.store(crc);
         if (crc >= 2) {
-            st.volCurDb = static_cast<int16_t>(cbuf[0] | (cbuf[1] << 8));
+            st.volCurDb.store(static_cast<int16_t>(cbuf[0] | (cbuf[1] << 8)));
         }
     } else {
         uint8_t b[2] = {0};
-        int rMn = UsbControl(fd, 0xA1, 0x82, 0x0200, wIndex, b, 2, 250);
+        int rMn = UsbControl(fd, 0xA1, 0x82, 0x0200, wIndex, b, 2, 100);
+        if (rMn < 0 && (errno == EBUSY || errno == ETIMEDOUT || errno == ENODEV || errno == ESHUTDOWN || errno == EBADF)) {
+            st.volRangeRc = rMn;
+            if (!st.acClaimed.load() && (errno == EBUSY || errno == EACCES || errno == EPERM)) {
+                st.acKernelBusy.store(true);
+            }
+            return;
+        }
         int16_t mn = static_cast<int16_t>(b[0] | (b[1] << 8));
-        int rMx = UsbControl(fd, 0xA1, 0x83, 0x0200, wIndex, b, 2, 250);
+        int rMx = UsbControl(fd, 0xA1, 0x83, 0x0200, wIndex, b, 2, 100);
         int16_t mx = static_cast<int16_t>(b[0] | (b[1] << 8));
-        int rRs = UsbControl(fd, 0xA1, 0x84, 0x0200, wIndex, b, 2, 250);
+        int rRs = UsbControl(fd, 0xA1, 0x84, 0x0200, wIndex, b, 2, 100);
         int16_t rs = static_cast<int16_t>(b[0] | (b[1] << 8));
         st.volRangeRc = (rMn >= 2 && rMx >= 2 && rRs >= 2) ? 6 : -1;
         if (st.volRangeRc > 0 && mx > mn && rs > 0) {
@@ -936,9 +958,9 @@ void QueryFeatureUnitVolumeRange(int fd, ExclusiveState& st) {
             st.volMaxDb = mx;
             st.volResDb = rs;
         }
-        int crc = UsbControl(fd, 0xA1, 0x81, 0x0200, wIndex, b, 2, 250);
-        st.volCurRc = crc;
-        if (crc >= 2) st.volCurDb = static_cast<int16_t>(b[0] | (b[1] << 8));
+        int crc = UsbControl(fd, 0xA1, 0x81, 0x0200, wIndex, b, 2, 100);
+        st.volCurRc.store(crc);
+        if (crc >= 2) st.volCurDb.store(static_cast<int16_t>(b[0] | (b[1] << 8)));
     }
 }
 
@@ -1245,7 +1267,11 @@ void HidThreadLoop(int fd, int hidIface, uint8_t ep, uint16_t maxPkt, std::strin
     auto lastRepeat = heldStart;
 
     // Mode 1 (PRIMARY): interrupt URB kept continuously queued on host controller
-    // (prevents dropped button presses on dwc3/xhci caused by synchronous bulk timeout gaps).
+    // (heap-allocated per submission to eliminate kernel DMA stack UAF on discard).
+    struct HidUrbHolder {
+        struct usbdevfs_urb urb;
+        std::vector<uint8_t> buf;
+    };
     SetHidMode("int-urb");
     bool useBulkFallback = false;
     int urbConsecErr = 0;
@@ -1255,18 +1281,19 @@ void HidThreadLoop(int fd, int hidIface, uint8_t ep, uint16_t maxPkt, std::strin
             std::lock_guard<std::mutex> lk(g_st.urbDispatchMu);
             g_st.pendingHidReapedUrb = nullptr;
         }
-        memset(buf.data(), 0, buf.size());
-        struct usbdevfs_urb urb;
-        memset(&urb, 0, sizeof(urb));
-        urb.type = USBDEVFS_URB_TYPE_INTERRUPT;
-        urb.endpoint = ep;
-        urb.buffer = buf.data();
-        urb.buffer_length = static_cast<int>(buf.size());
-        urb.usercontext = reinterpret_cast<void*>(kHidUrbTag);
+        HidUrbHolder* holder = new HidUrbHolder();
+        memset(&holder->urb, 0, sizeof(holder->urb));
+        holder->buf.assign(buf.size(), 0);
+        holder->urb.type = USBDEVFS_URB_TYPE_INTERRUPT;
+        holder->urb.endpoint = ep;
+        holder->urb.buffer = holder->buf.data();
+        holder->urb.buffer_length = static_cast<int>(holder->buf.size());
+        holder->urb.usercontext = reinterpret_cast<void*>(kHidUrbTag);
 
         g_st.hidReadCalls.fetch_add(1);
-        if (ioctl(fd, USBDEVFS_SUBMITURB, &urb) < 0) {
+        if (ioctl(fd, USBDEVFS_SUBMITURB, &holder->urb) < 0) {
             int e = errno;
+            delete holder;
             g_st.hidLastErrno.store(e);
             if (e == EINTR) continue;
             if (e == ENODEV || e == ESHUTDOWN || e == EBADF || e == ENXIO) {
@@ -1289,10 +1316,11 @@ void HidThreadLoop(int fd, int hidIface, uint8_t ep, uint16_t maxPkt, std::strin
         }
 
         bool reaped = false;
+        bool hupFatal = false;
         while (!g_st.hidStop.load()) {
             {
                 std::lock_guard<std::mutex> lk(g_st.urbDispatchMu);
-                if (g_st.pendingHidReapedUrb == &urb) {
+                if (g_st.pendingHidReapedUrb == &holder->urb) {
                     g_st.pendingHidReapedUrb = nullptr;
                     reaped = true;
                     break;
@@ -1300,15 +1328,24 @@ void HidThreadLoop(int fd, int hidIface, uint8_t ep, uint16_t maxPkt, std::strin
             }
             struct pollfd pfd;
             pfd.fd = fd;
-            pfd.events = POLLOUT | POLLIN | POLLERR;
+            pfd.events = POLLOUT; // usbfs signals URB completion via POLLOUT; kernel always reports POLLERR|POLLHUP|POLLNVAL
             pfd.revents = 0;
             int timeoutMs = (heldVolUsage != 0) ? 40 : 120;
             int pr = poll(&pfd, 1, timeoutMs);
             if (pr > 0) {
+                int reapedCount = 0;
                 for (int tries = 0; tries < 16; tries++) {
                     void* reapedPtr = nullptr;
-                    if (ioctl(fd, USBDEVFS_REAPURBNDELAY, &reapedPtr) != 0 || !reapedPtr) break;
-                    if (reapedPtr == &urb) {
+                    if (ioctl(fd, USBDEVFS_REAPURBNDELAY, &reapedPtr) != 0) {
+                        int re = errno;
+                        if (re == ENODEV || re == ESHUTDOWN || re == EBADF || re == ENXIO) {
+                            hupFatal = true;
+                        }
+                        break;
+                    }
+                    if (!reapedPtr) break;
+                    reapedCount++;
+                    if (reapedPtr == &holder->urb) {
                         reaped = true;
                         break;
                     }
@@ -1320,12 +1357,19 @@ void HidThreadLoop(int fd, int hidIface, uint8_t ep, uint16_t maxPkt, std::strin
                     }
                 }
                 if (reaped) break;
+                if (hupFatal || (pfd.revents & (POLLHUP | POLLNVAL))) {
+                    hupFatal = true;
+                    break;
+                }
+                if (reapedCount == 0) {
+                    usleep(5000);
+                }
             } else {
                 MaybeRepeatHeldVolume(heldVolUsage, heldVolRawHex, devName, heldStart, lastRepeat);
             }
             {
                 std::lock_guard<std::mutex> lk(g_st.urbDispatchMu);
-                if (g_st.pendingHidReapedUrb == &urb) {
+                if (g_st.pendingHidReapedUrb == &holder->urb) {
                     g_st.pendingHidReapedUrb = nullptr;
                     reaped = true;
                     break;
@@ -1333,54 +1377,84 @@ void HidThreadLoop(int fd, int hidIface, uint8_t ep, uint16_t maxPkt, std::strin
             }
         }
         if (!reaped) {
-            ioctl(fd, USBDEVFS_DISCARDURB, &urb);
-            for (int i = 0; i < 10; i++) {
-                void* reapedPtr = nullptr;
-                if (ioctl(fd, USBDEVFS_REAPURBNDELAY, &reapedPtr) != 0) {
-                    usleep(5000);
-                    continue;
-                }
-                if (reapedPtr == &urb) break;
-                if (reapedPtr) {
-                    struct usbdevfs_urb* other = static_cast<struct usbdevfs_urb*>(reapedPtr);
-                    if (reinterpret_cast<uintptr_t>(other->usercontext) != kHidUrbTag) {
-                        std::lock_guard<std::mutex> lk(g_st.urbDispatchMu);
-                        g_st.pendingIsoReapedUrbs.push_back(other);
+            int discRc = ioctl(fd, USBDEVFS_DISCARDURB, &holder->urb);
+            int discErr = (discRc < 0) ? errno : 0;
+            bool safeToFree = (discErr == ENODEV || discErr == EBADF || discErr == ESHUTDOWN || discErr == ENXIO);
+            if (!safeToFree) {
+                for (int i = 0; i < 50; i++) {
+                    bool found = false;
+                    for (int t = 0; t < 16; t++) {
+                        void* reapedPtr = nullptr;
+                        if (ioctl(fd, USBDEVFS_REAPURBNDELAY, &reapedPtr) != 0) {
+                            int re = errno;
+                            if (re == ENODEV || re == EBADF || re == ESHUTDOWN || re == ENXIO) {
+                                safeToFree = true;
+                            }
+                            break;
+                        }
+                        if (!reapedPtr) break;
+                        if (reapedPtr == &holder->urb) {
+                            safeToFree = true;
+                            found = true;
+                            break;
+                        }
+                        struct usbdevfs_urb* other = static_cast<struct usbdevfs_urb*>(reapedPtr);
+                        if (reinterpret_cast<uintptr_t>(other->usercontext) != kHidUrbTag) {
+                            std::lock_guard<std::mutex> lk(g_st.urbDispatchMu);
+                            g_st.pendingIsoReapedUrbs.push_back(other);
+                        }
                     }
+                    if (found || safeToFree) break;
+                    usleep(5000);
                 }
+            }
+            // If kernel still hasn't returned the discarded URB after 250ms, leak ~128B instead of DMA UAF.
+            if (safeToFree) delete holder;
+            if (hupFatal) {
+                g_st.hidDisconnected.store(true);
+                SetHidMode("disconnected");
             }
             return;
         }
 
-        g_st.hidLastUrbStatus.store(urb.status);
-        if (urb.status == -ENODEV || urb.status == -ESHUTDOWN || urb.status == -ENXIO) {
-            g_st.hidLastErrno.store(-urb.status);
+        int urbStatus = holder->urb.status;
+        int urbActLen = holder->urb.actual_length;
+        if (urbStatus == 0 && urbActLen > 0) {
+            size_t copyLen = std::min<size_t>(static_cast<size_t>(urbActLen), buf.size());
+            memcpy(buf.data(), holder->buf.data(), copyLen);
+            urbActLen = static_cast<int>(copyLen);
+        }
+        delete holder;
+
+        g_st.hidLastUrbStatus.store(urbStatus);
+        if (urbStatus == -ENODEV || urbStatus == -ESHUTDOWN || urbStatus == -ENXIO) {
+            g_st.hidLastErrno.store(-urbStatus);
             g_st.hidDisconnected.store(true);
             SetHidMode("disconnected");
             return;
         }
-        if (urb.status == 0 && urb.actual_length > 0) {
+        if (urbStatus == 0 && urbActLen > 0) {
             g_st.hidPacketCount.fetch_add(1);
             g_st.hidLastErrno.store(0);
             urbConsecErr = 0;
             urbPipeRetries = 0;
-            ProcessHidReport(buf.data(), static_cast<size_t>(urb.actual_length), devName, mappings, prevBuf, hasPrev, heldVolUsage, heldVolRawHex, heldStart, lastRepeat);
+            ProcessHidReport(buf.data(), static_cast<size_t>(urbActLen), devName, mappings, prevBuf, hasPrev, heldVolUsage, heldVolRawHex, heldStart, lastRepeat);
             MaybeRepeatHeldVolume(heldVolUsage, heldVolRawHex, devName, heldStart, lastRepeat);
             continue;
         }
-        if (urb.status == -EPIPE && urbPipeRetries < 4) {
+        if (urbStatus == -EPIPE && urbPipeRetries < 4) {
             urbPipeRetries++;
             unsigned int epArg = ep;
             ioctl(fd, USBDEVFS_CLEAR_HALT, &epArg);
             usleep(15000);
             continue;
         }
-        if (urb.status == 0 || urb.status == -ENOENT || urb.status == -ECONNRESET || urb.status == -EAGAIN || urb.status == -ETIMEDOUT) {
+        if (urbStatus == 0 || urbStatus == -ENOENT || urbStatus == -ECONNRESET || urbStatus == -EAGAIN || urbStatus == -ETIMEDOUT) {
             MaybeRepeatHeldVolume(heldVolUsage, heldVolRawHex, devName, heldStart, lastRepeat);
             continue;
         }
         g_st.hidErrorCount.fetch_add(1);
-        g_st.hidLastErrno.store(urb.status < 0 ? -urb.status : urb.status);
+        g_st.hidLastErrno.store(urbStatus < 0 ? -urbStatus : urbStatus);
         urbConsecErr++;
         if (urbConsecErr >= 15) {
             useBulkFallback = true;
@@ -1461,18 +1535,19 @@ void HidThreadLoop(int fd, int hidIface, uint8_t ep, uint16_t maxPkt, std::strin
 void StopIsoLocked() {
     g_st.isoStop.store(true);
     if (g_st.isoThread.joinable()) g_st.isoThread.join();
-    if (g_st.fd >= 0 && g_st.asClaimed && g_st.activeAsInterface >= 0) {
+    if (g_st.fd >= 0 && g_st.asClaimed.load() && g_st.activeAsInterface >= 0) {
         struct usbdevfs_setinterface si;
         si.interface = static_cast<unsigned int>(g_st.activeAsInterface);
         si.altsetting = 0;
         ioctl(g_st.fd, USBDEVFS_SETINTERFACE, &si);
         ReleaseIface(g_st.fd, g_st.activeAsInterface);
     }
-    if (g_st.fd >= 0 && g_st.acClaimed && g_st.acInterface >= 0) {
+    if (g_st.fd >= 0 && g_st.acClaimed.load() && g_st.acInterface >= 0) {
         ReleaseIface(g_st.fd, g_st.acInterface);
     }
-    g_st.asClaimed = false;
-    g_st.acClaimed = false;
+    g_st.asClaimed.store(false);
+    g_st.acClaimed.store(false);
+    g_st.acKernelBusy.store(false);
     g_st.activeAsInterface = -1;
     g_st.activeAltSetting = 0;
     g_st.activeSampleRate = 0;
@@ -1618,8 +1693,17 @@ bool ApplyHwVolumeLocked(int percent, bool hasMutedArg, bool muted, int& rcMaste
     uint16_t wIndex = static_cast<uint16_t>((g_st.featureUnitId << 8) | (g_st.acInterface & 0xFF));
     if (hasMutedArg || percent == 0) {
         uint8_t muteByte = muted ? 1 : 0;
-        rcMuteOut = UsbControl(g_st.fd, 0x21, 0x01, 0x0100, wIndex, &muteByte, 1, 300);
-        if (rcMuteOut < 0) errnoMuteOut = errno;
+        rcMuteOut = UsbControl(g_st.fd, 0x21, 0x01, 0x0100, wIndex, &muteByte, 1, 80);
+        if (rcMuteOut < 0) {
+            errnoMuteOut = errno;
+            if (errnoMuteOut == EBUSY || errnoMuteOut == EACCES || errnoMuteOut == EPERM) {
+                if (!g_st.acClaimed.load()) g_st.acKernelBusy.store(true);
+                return false;
+            }
+            if (errnoMuteOut == ENODEV || errnoMuteOut == ESHUTDOWN || errnoMuteOut == EBADF || errnoMuteOut == ETIMEDOUT) {
+                return false;
+            }
+        }
     }
     int16_t dbVal = static_cast<int16_t>(0x8000);
     if (percent > 0 && g_st.volMaxDb > g_st.volMinDb) {
@@ -1633,14 +1717,30 @@ bool ApplyHwVolumeLocked(int percent, bool hasMutedArg, bool muted, int& rcMaste
         dbVal = static_cast<int16_t>(raw);
     }
     uint8_t buf[2] = { static_cast<uint8_t>(dbVal & 0xFF), static_cast<uint8_t>((dbVal >> 8) & 0xFF) };
-    rcMasterOut = UsbControl(g_st.fd, 0x21, 0x01, 0x0200, wIndex, buf, 2, 300);
-    if (rcMasterOut < 0) errnoMasterOut = errno;
-    int rcLeft = UsbControl(g_st.fd, 0x21, 0x01, 0x0201, wIndex, buf, 2, 300);
-    int rcRight = UsbControl(g_st.fd, 0x21, 0x01, 0x0202, wIndex, buf, 2, 300);
+    rcMasterOut = UsbControl(g_st.fd, 0x21, 0x01, 0x0200, wIndex, buf, 2, 80);
+    if (rcMasterOut < 0) {
+        errnoMasterOut = errno;
+        if (errnoMasterOut == EBUSY || errnoMasterOut == EACCES || errnoMasterOut == EPERM) {
+            if (!g_st.acClaimed.load()) g_st.acKernelBusy.store(true);
+            return false;
+        }
+        if (errnoMasterOut == ENODEV || errnoMasterOut == ESHUTDOWN || errnoMasterOut == EBADF || errnoMasterOut == ETIMEDOUT) {
+            return false;
+        }
+    }
+    int rcLeft = -1;
+    int rcRight = -1;
+    if (rcMasterOut >= 0 || errnoMasterOut == EPIPE) {
+        rcLeft = UsbControl(g_st.fd, 0x21, 0x01, 0x0201, wIndex, buf, 2, 80);
+        int leftErr = (rcLeft < 0) ? errno : 0;
+        if (!(rcLeft < 0 && (leftErr == EBUSY || leftErr == ETIMEDOUT || leftErr == ENODEV || leftErr == ESHUTDOWN || leftErr == EBADF))) {
+            rcRight = UsbControl(g_st.fd, 0x21, 0x01, 0x0202, wIndex, buf, 2, 80);
+        }
+    }
     dbOut = dbVal;
     if (rcMasterOut >= 0 || rcLeft >= 0 || rcRight >= 0) {
-        g_st.volCurDb = dbVal;
-        g_st.volCurRc = 2;
+        g_st.volCurDb.store(dbVal);
+        g_st.volCurRc.store(2);
         return true;
     }
     return hasMutedArg && rcMuteOut >= 0;
@@ -1677,14 +1777,28 @@ void RestartStandaloneHidThreadIfNeeded() {
 }
 
 // Single background engine: FFmpeg 7.1 decode thread + single-thread poll/reap USB ISO OUT + ISO FB + HID IN
-void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, double startSec) {
+void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, double startSec, std::thread prevMain, std::thread prevHid) {
+    // Join previous direct worker & standalone HID thread OFF the JS main thread.
+    if (prevMain.joinable()) prevMain.join();
+    if (prevHid.joinable()) prevHid.join();
+
     auto aborted = [&] {
         return g_direct.stop.load() || g_direct.generation.load() != myGen;
     };
+    auto maybeRestartHid = [&] {
+        if (g_direct.activeStartGen.load() <= myGen) {
+            RestartStandaloneHidThreadIfNeeded();
+        }
+    };
+
+    if (aborted()) {
+        maybeRestartHid();
+        return;
+    }
 
     if (!EnsureFfLoaded()) {
         SetDirectDiag("failed", g_ff.error);
-        RestartStandaloneHidThreadIfNeeded();
+        maybeRestartHid();
         return;
     }
 
@@ -1697,14 +1811,14 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
     }
     g_ff.av_dict_set(&opts, "reconnect", "1", 0);
     g_ff.av_dict_set(&opts, "reconnect_streamed", "1", 0);
-    g_ff.av_dict_set(&opts, "reconnect_delay_max", "2", 0);
-    g_ff.av_dict_set(&opts, "rw_timeout", "6000000", 0);
+    g_ff.av_dict_set(&opts, "reconnect_delay_max", "1", 0);
+    g_ff.av_dict_set(&opts, "rw_timeout", "3000000", 0);
 
     int rc = g_ff.avformat_open_input(&fmt, url.c_str(), nullptr, &opts);
     g_ff.av_dict_free(&opts);
     if (rc < 0 || !fmt) {
         SetDirectDiag("failed", "avformat_open_input: " + FfErrStr(rc));
-        RestartStandaloneHidThreadIfNeeded();
+        maybeRestartHid();
         return;
     }
 
@@ -1718,13 +1832,13 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
         if (fmt) g_ff.avformat_close_input(&fmt);
     };
 
-    if (aborted()) { cleanupFf(); RestartStandaloneHidThreadIfNeeded(); return; }
+    if (aborted()) { cleanupFf(); maybeRestartHid(); return; }
 
     rc = g_ff.avformat_find_stream_info(fmt, nullptr);
     if (rc < 0) {
         SetDirectDiag("failed", "avformat_find_stream_info: " + FfErrStr(rc));
         cleanupFf();
-        RestartStandaloneHidThreadIfNeeded();
+        maybeRestartHid();
         return;
     }
 
@@ -1733,7 +1847,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
     if (audioIdx < 0) {
         SetDirectDiag("failed", "no audio stream: " + FfErrStr(audioIdx));
         cleanupFf();
-        RestartStandaloneHidThreadIfNeeded();
+        maybeRestartHid();
         return;
     }
 
@@ -1743,7 +1857,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
     if (!par) {
         SetDirectDiag("failed", "missing codecpar");
         cleanupFf();
-        RestartStandaloneHidThreadIfNeeded();
+        maybeRestartHid();
         return;
     }
 
@@ -1752,7 +1866,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
     if (!decoder) {
         SetDirectDiag("failed", "decoder not found for codecId=" + std::to_string(codecId));
         cleanupFf();
-        RestartStandaloneHidThreadIfNeeded();
+        maybeRestartHid();
         return;
     }
 
@@ -1760,7 +1874,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
     if (!decCtx || g_ff.avcodec_parameters_to_context(decCtx, par) < 0 || g_ff.avcodec_open2(decCtx, decoder, nullptr) < 0) {
         SetDirectDiag("failed", "avcodec_open2 failed");
         cleanupFf();
-        RestartStandaloneHidThreadIfNeeded();
+        maybeRestartHid();
         return;
     }
 
@@ -1782,9 +1896,11 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
     if (inSr < 8000 || inSr > 768000 || inCh <= 0 || inCh > 8) {
         SetDirectDiag("failed", "invalid stream params sr=" + std::to_string(inSr) + " ch=" + std::to_string(inCh));
         cleanupFf();
-        RestartStandaloneHidThreadIfNeeded();
+        maybeRestartHid();
         return;
     }
+
+    if (aborted()) { cleanupFf(); maybeRestartHid(); return; }
 
     if (startSec > 0.2) {
         int64_t targetUs = static_cast<int64_t>(startSec * 1000000.0);
@@ -1793,22 +1909,27 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
     }
 
     // 2) Claim AC/AS interfaces, select strictly PCM altSetting (filtering DSD), lock UAC2 hardware clock!
+    // Never hold g_st.mu across blocking UsbControl / ioctl transfers.
     int fd = -1;
     int uacVer = 0;
     int acIface = -1;
     uint8_t clockId = 0;
+    uint8_t featureUnitId = 0;
     uint8_t hidEp = 0;
     uint16_t hidMaxPkt = 8;
     std::string devName;
     std::vector<HidConsumerMapping> hidMappings;
+    std::vector<AltSettingInfo> altSettingsSnap;
     bool hidClaimedNow = false;
+    bool hasCachedVol = false;
+    int cachedVolPct = 100;
+    bool cachedVolMuted = false;
     AltSettingInfo chosen{};
     uint32_t lockedSr = 0;
     bool claimedAcHere = false;
     bool claimedAsHere = false;
 
     auto releaseAudioIfaces = [&] {
-        std::lock_guard<std::mutex> lk(g_st.mu);
         if (fd >= 0 && claimedAsHere) {
             struct usbdevfs_setinterface si;
             si.interface = static_cast<unsigned int>(chosen.ifaceId);
@@ -1819,12 +1940,25 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
         if (fd >= 0 && claimedAcHere && acIface >= 0) {
             ReleaseIface(fd, acIface, true);
         }
-        g_st.asClaimed = false;
-        g_st.acClaimed = false;
+        std::lock_guard<std::mutex> lk(g_st.mu);
+        g_st.asClaimed.store(false);
+        g_st.acClaimed.store(false);
+        g_st.acKernelBusy.store(false);
         g_st.activeAsInterface = -1;
         g_st.activeAltSetting = 0;
         g_st.activeSampleRate = 0;
     };
+
+    // Ensure no lingering standalone HID thread shares the fd before claiming AC/AS.
+    {
+        std::thread extraHid;
+        {
+            std::lock_guard<std::mutex> lk(g_st.mu);
+            g_st.hidStop.store(true);
+            if (g_st.hidThread.joinable()) extraHid = std::move(g_st.hidThread);
+        }
+        if (extraHid.joinable()) extraHid.join();
+    }
 
     {
         std::lock_guard<std::mutex> lk(g_st.mu);
@@ -1837,52 +1971,64 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
         uacVer = g_st.uacVersion;
         acIface = g_st.acInterface;
         clockId = g_st.clockId;
+        featureUnitId = g_st.featureUnitId;
         hidEp = g_st.hidEp;
         hidMaxPkt = g_st.hidMaxPacket > 0 ? g_st.hidMaxPacket : 8;
         devName = g_st.deviceName;
         hidMappings = g_st.hidMappings;
+        altSettingsSnap = g_st.altSettings;
         hidClaimedNow = g_st.hidClaimed.load();
+        hasCachedVol = g_st.hasCachedVol;
+        cachedVolPct = g_st.cachedVolPercent;
+        cachedVolMuted = g_st.cachedVolMuted;
+    }
 
-        uint8_t desiredBits = static_cast<uint8_t>(std::min(32, std::max(16, (bitsRaw <= 16 ? 16 : (bitsRaw <= 24 ? 24 : 32)))));
-        // Float/Double decoded formats pack to 32-bit integer PCM
-        if (inFmt == 3 || inFmt == 8 || inFmt == 4 || inFmt == 9) desiredBits = 32;
+    uint8_t desiredBits = static_cast<uint8_t>(std::min(32, std::max(16, (bitsRaw <= 16 ? 16 : (bitsRaw <= 24 ? 24 : 32)))));
+    if (inFmt == 3 || inFmt == 8 || inFmt == 4 || inFmt == 9) desiredBits = 32;
 
-        const AltSettingInfo* best = SelectBestPcmAlt(g_st.altSettings, uacVer, static_cast<uint8_t>(inCh), desiredBits);
-        if (!best) {
-            SetDirectDiag("failed", "no valid PCM AudioStreaming altSetting found (DSD filtered)");
-            cleanupFf();
-            // unlocked after scope
-            goto fail_relaunch_hid;
-        }
-        chosen = *best;
+    const AltSettingInfo* best = SelectBestPcmAlt(altSettingsSnap, uacVer, static_cast<uint8_t>(inCh), desiredBits);
+    if (!best) {
+        SetDirectDiag("failed", "no valid PCM AudioStreaming altSetting found (DSD filtered)");
+        cleanupFf();
+        maybeRestartHid();
+        return;
+    }
+    chosen = *best;
 
-        if (acIface >= 0) {
-            if (DisconnectAndClaim(fd, static_cast<unsigned int>(acIface)) == 0) {
-                claimedAcHere = true;
-                g_st.acClaimed = true;
-            } else {
-                int e = errno;
-                SetDirectDiag("failed", "claim AC iface failed errno=" + std::to_string(e) + " (" + strerror(e) + ")");
-                cleanupFf();
-                goto fail_relaunch_hid;
-            }
-        }
-
-        if (DisconnectAndClaim(fd, static_cast<unsigned int>(chosen.ifaceId)) != 0) {
+    if (acIface >= 0) {
+        if (DisconnectAndClaim(fd, static_cast<unsigned int>(acIface)) == 0) {
+            claimedAcHere = true;
+            g_st.acClaimed.store(true);
+            g_st.acKernelBusy.store(false);
+        } else {
             int e = errno;
-            if (claimedAcHere && acIface >= 0) {
-                ReleaseIface(fd, acIface, true);
-                claimedAcHere = false;
-                g_st.acClaimed = false;
-            }
-            SetDirectDiag("failed", "claim AS iface failed errno=" + std::to_string(e) + " (" + strerror(e) + ")");
+            SetDirectDiag("failed", "claim AC iface failed errno=" + std::to_string(e) + " (" + strerror(e) + ")");
             cleanupFf();
-            goto fail_relaunch_hid;
+            maybeRestartHid();
+            return;
         }
-        claimedAsHere = true;
-        g_st.asClaimed = true;
-        g_st.activeAsInterface = chosen.ifaceId;
+    }
 
+    if (DisconnectAndClaim(fd, static_cast<unsigned int>(chosen.ifaceId)) != 0) {
+        int e = errno;
+        if (claimedAcHere && acIface >= 0) {
+            ReleaseIface(fd, acIface, true);
+            claimedAcHere = false;
+            g_st.acClaimed.store(false);
+        }
+        SetDirectDiag("failed", "claim AS iface failed errno=" + std::to_string(e) + " (" + strerror(e) + ")");
+        cleanupFf();
+        maybeRestartHid();
+        return;
+    }
+    claimedAsHere = true;
+    {
+        std::lock_guard<std::mutex> lk(g_st.mu);
+        g_st.asClaimed.store(true);
+        g_st.activeAsInterface = chosen.ifaceId;
+    }
+
+    {
         struct usbdevfs_setinterface si;
         si.interface = static_cast<unsigned int>(chosen.ifaceId);
         si.altsetting = static_cast<unsigned int>(chosen.altSetting);
@@ -1890,57 +2036,145 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
             int e = errno;
             SetDirectDiag("failed", "SETINTERFACE alt=" + std::to_string(chosen.altSetting) + " errno=" + std::to_string(e));
             cleanupFf();
-            goto fail_release_all;
+            releaseAudioIfaces();
+            maybeRestartHid();
+            return;
         }
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_st.mu);
         g_st.activeAltSetting = chosen.altSetting;
+    }
 
-        // Lock hardware sample rate via UAC2 Clock Source SET_CUR + GET_CUR readback!
-        if (uacVer == 2 && clockId != 0 && acIface >= 0) {
-            uint8_t rateBytes[4] = {
-                static_cast<uint8_t>(inSr & 0xFF),
-                static_cast<uint8_t>((inSr >> 8) & 0xFF),
-                static_cast<uint8_t>((inSr >> 16) & 0xFF),
-                static_cast<uint8_t>((inSr >> 24) & 0xFF),
-            };
-            uint16_t wIndex = static_cast<uint16_t>((clockId << 8) | (acIface & 0xFF));
-            int sRc = UsbControl(fd, 0x21, 0x01, 0x0100, wIndex, rateBytes, 4, 500);
-            uint8_t rb[4] = {0};
-            int gRc = UsbControl(fd, 0xA1, 0x01, 0x0100, wIndex, rb, 4, 500);
-            if (gRc >= 4) {
-                lockedSr = static_cast<uint32_t>(rb[0])
-                    | (static_cast<uint32_t>(rb[1]) << 8)
-                    | (static_cast<uint32_t>(rb[2]) << 16)
-                    | (static_cast<uint32_t>(rb[3]) << 24);
-            } else if (sRc >= 4) {
-                lockedSr = static_cast<uint32_t>(inSr);
-            }
-            if (lockedSr != static_cast<uint32_t>(inSr)) {
-                SetDirectDiag("failed", "UAC2 clock lock mismatch: want=" + std::to_string(inSr) + " got=" + std::to_string(lockedSr) + " setRc=" + std::to_string(sRc) + " getRc=" + std::to_string(gRc));
-                cleanupFf();
-                goto fail_release_all;
-            }
-        } else {
-            uint8_t rateBytes[3] = {
-                static_cast<uint8_t>(inSr & 0xFF),
-                static_cast<uint8_t>((inSr >> 8) & 0xFF),
-                static_cast<uint8_t>((inSr >> 16) & 0xFF),
-            };
-            int sRc = UsbControl(fd, 0x22, 0x01, 0x0100, chosen.outEp, rateBytes, 3, 500);
-            if (sRc < 0) {
-                SetDirectDiag("failed", "UAC1 endpoint clock set failed rc=" + std::to_string(sRc));
-                cleanupFf();
-                goto fail_release_all;
-            }
+    // Lock hardware sample rate via UAC2 Clock Source SET_CUR + GET_CUR readback (unlocked!)
+    if (uacVer == 2 && clockId != 0 && acIface >= 0) {
+        uint8_t rateBytes[4] = {
+            static_cast<uint8_t>(inSr & 0xFF),
+            static_cast<uint8_t>((inSr >> 8) & 0xFF),
+            static_cast<uint8_t>((inSr >> 16) & 0xFF),
+            static_cast<uint8_t>((inSr >> 24) & 0xFF),
+        };
+        uint16_t wIndex = static_cast<uint16_t>((clockId << 8) | (acIface & 0xFF));
+        int sRc = UsbControl(fd, 0x21, 0x01, 0x0100, wIndex, rateBytes, 4, 200);
+        uint8_t rb[4] = {0};
+        int gRc = UsbControl(fd, 0xA1, 0x01, 0x0100, wIndex, rb, 4, 200);
+        if (gRc >= 4) {
+            lockedSr = static_cast<uint32_t>(rb[0])
+                | (static_cast<uint32_t>(rb[1]) << 8)
+                | (static_cast<uint32_t>(rb[2]) << 16)
+                | (static_cast<uint32_t>(rb[3]) << 24);
+        } else if (sRc >= 4) {
             lockedSr = static_cast<uint32_t>(inSr);
         }
-
-        // Re-query Feature Unit volume range now that we own AC interface & apply cached volume if set
-        QueryFeatureUnitVolumeRange(fd, g_st);
-        if (g_st.featureUnitId != 0 && g_st.hasCachedVol) {
-            int rM = 0, eM = 0, rMu = 0, eMu = 0; int16_t db = 0;
-            ApplyHwVolumeLocked(g_st.cachedVolPercent, true, g_st.cachedVolMuted, rM, eM, rMu, eMu, db);
+        if (lockedSr != static_cast<uint32_t>(inSr)) {
+            SetDirectDiag("failed", "UAC2 clock lock mismatch: want=" + std::to_string(inSr) + " got=" + std::to_string(lockedSr) + " setRc=" + std::to_string(sRc) + " getRc=" + std::to_string(gRc));
+            cleanupFf();
+            releaseAudioIfaces();
+            maybeRestartHid();
+            return;
         }
+    } else {
+        uint8_t rateBytes[3] = {
+            static_cast<uint8_t>(inSr & 0xFF),
+            static_cast<uint8_t>((inSr >> 8) & 0xFF),
+            static_cast<uint8_t>((inSr >> 16) & 0xFF),
+        };
+        int sRc = UsbControl(fd, 0x22, 0x01, 0x0100, chosen.outEp, rateBytes, 3, 200);
+        if (sRc < 0) {
+            SetDirectDiag("failed", "UAC1 endpoint clock set failed rc=" + std::to_string(sRc));
+            cleanupFf();
+            releaseAudioIfaces();
+            maybeRestartHid();
+            return;
+        }
+        lockedSr = static_cast<uint32_t>(inSr);
+    }
 
+    // Re-query Feature Unit volume range now that we own AC interface (unlocked UsbControl via snapshot)
+    int16_t qMin = static_cast<int16_t>(-60 * 256), qMax = 0, qRes = 256, qCur = 0;
+    int qRangeRc = -999, qCurRc = -999;
+    if (featureUnitId != 0 && acIface >= 0) {
+        uint16_t fuIdx = static_cast<uint16_t>((featureUnitId << 8) | (acIface & 0xFF));
+        if (uacVer == 2) {
+            uint8_t rbuf[16] = {0};
+            int rrc = UsbControl(fd, 0xA1, 0x02, 0x0200, fuIdx, rbuf, sizeof(rbuf), 100);
+            int rErr = (rrc < 0) ? errno : 0;
+            if (rrc < 8 && rErr == EPIPE) {
+                rrc = UsbControl(fd, 0xA1, 0x02, 0x0201, fuIdx, rbuf, sizeof(rbuf), 100);
+            }
+            qRangeRc = rrc;
+            if (rrc >= 8 && (static_cast<uint16_t>(rbuf[0] | (rbuf[1] << 8))) >= 1) {
+                int16_t mn = static_cast<int16_t>(rbuf[2] | (rbuf[3] << 8));
+                int16_t mx = static_cast<int16_t>(rbuf[4] | (rbuf[5] << 8));
+                int16_t rs = static_cast<int16_t>(rbuf[6] | (rbuf[7] << 8));
+                if (mx > mn && rs > 0) { qMin = mn; qMax = mx; qRes = rs; }
+            }
+            uint8_t cbuf[2] = {0};
+            int crc = UsbControl(fd, 0xA1, 0x01, 0x0200, fuIdx, cbuf, 2, 100);
+            int cErr = (crc < 0) ? errno : 0;
+            if (crc < 2 && cErr == EPIPE) {
+                crc = UsbControl(fd, 0xA1, 0x01, 0x0201, fuIdx, cbuf, 2, 100);
+            }
+            qCurRc = crc;
+            if (crc >= 2) qCur = static_cast<int16_t>(cbuf[0] | (cbuf[1] << 8));
+        } else {
+            uint8_t b[2] = {0};
+            int rMn = UsbControl(fd, 0xA1, 0x82, 0x0200, fuIdx, b, 2, 100);
+            int16_t mn = static_cast<int16_t>(b[0] | (b[1] << 8));
+            int rMx = UsbControl(fd, 0xA1, 0x83, 0x0200, fuIdx, b, 2, 100);
+            int16_t mx = static_cast<int16_t>(b[0] | (b[1] << 8));
+            int rRs = UsbControl(fd, 0xA1, 0x84, 0x0200, fuIdx, b, 2, 100);
+            int16_t rs = static_cast<int16_t>(b[0] | (b[1] << 8));
+            qRangeRc = (rMn >= 2 && rMx >= 2 && rRs >= 2) ? 6 : -1;
+            if (qRangeRc > 0 && mx > mn && rs > 0) { qMin = mn; qMax = mx; qRes = rs; }
+            int crc = UsbControl(fd, 0xA1, 0x81, 0x0200, fuIdx, b, 2, 100);
+            qCurRc = crc;
+            if (crc >= 2) qCur = static_cast<int16_t>(b[0] | (b[1] << 8));
+        }
+        {
+            std::lock_guard<std::mutex> lk(g_st.mu);
+            g_st.volMinDb = qMin;
+            g_st.volMaxDb = qMax;
+            g_st.volResDb = qRes;
+            g_st.volRangeRc = qRangeRc;
+            g_st.volCurDb.store(qCur);
+            g_st.volCurRc.store(qCurRc);
+        }
+        if (hasCachedVol) {
+            int pct = std::max(0, std::min(100, cachedVolPct));
+            uint8_t muteByte = cachedVolMuted ? 1 : 0;
+            UsbControl(fd, 0x21, 0x01, 0x0100, fuIdx, &muteByte, 1, 80);
+            int16_t dbVal = static_cast<int16_t>(0x8000);
+            if (pct > 0 && qMax > qMin) {
+                int32_t span = static_cast<int32_t>(qMax) - static_cast<int32_t>(qMin);
+                int32_t raw = static_cast<int32_t>(qMin) + (span * pct) / 100;
+                if (qRes > 0) {
+                    int32_t steps = (raw - static_cast<int32_t>(qMin) + qRes / 2) / qRes;
+                    raw = static_cast<int32_t>(qMin) + steps * qRes;
+                }
+                raw = std::max<int32_t>(qMin, std::min<int32_t>(qMax, raw));
+                dbVal = static_cast<int16_t>(raw);
+            }
+            uint8_t vbuf[2] = { static_cast<uint8_t>(dbVal & 0xFF), static_cast<uint8_t>((dbVal >> 8) & 0xFF) };
+            int rM = UsbControl(fd, 0x21, 0x01, 0x0200, fuIdx, vbuf, 2, 80);
+            int mErr = (rM < 0) ? errno : 0;
+            int rL = -1, rR = -1;
+            if (rM >= 0 || mErr == EPIPE) {
+                rL = UsbControl(fd, 0x21, 0x01, 0x0201, fuIdx, vbuf, 2, 80);
+                int lErr = (rL < 0) ? errno : 0;
+                if (rL >= 0 || lErr == EPIPE) {
+                    rR = UsbControl(fd, 0x21, 0x01, 0x0202, fuIdx, vbuf, 2, 80);
+                }
+            }
+            if (rM >= 0 || rL >= 0 || rR >= 0) {
+                g_st.volCurDb.store(dbVal);
+                g_st.volCurRc.store(2);
+            }
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(g_st.mu);
         g_st.activeSampleRate = lockedSr;
         g_st.activeChannels = chosen.channels > 0 ? chosen.channels : static_cast<uint8_t>(inCh);
         g_st.activeBitDepth = static_cast<uint8_t>(chosen.subslotSize * 8);
@@ -1989,7 +2223,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
             SetDirectDiag("failed", "av_packet_alloc/av_frame_alloc failed");
             cleanupFf();
             releaseAudioIfaces();
-            RestartStandaloneHidThreadIfNeeded();
+            maybeRestartHid();
             return;
         }
 
@@ -2084,7 +2318,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
             if (decThread.joinable()) decThread.join();
             cleanupFf();
             releaseAudioIfaces();
-            RestartStandaloneHidThreadIfNeeded();
+            maybeRestartHid();
             return;
         }
 
@@ -2358,14 +2592,9 @@ stream_done:
                 g_direct.state = "stopped";
             }
         }
-        RestartStandaloneHidThreadIfNeeded();
+        maybeRestartHid();
         return;
     }
-
-fail_release_all:
-    releaseAudioIfaces();
-fail_relaunch_hid:
-    RestartStandaloneHidThreadIfNeeded();
 }
 
 void CloseExclusiveLocked() {
@@ -2392,6 +2621,9 @@ void CloseExclusiveLocked() {
     g_st.open = false;
     g_st.externalFd = false;
     g_st.fd = -1;
+    g_st.acClaimed.store(false);
+    g_st.asClaimed.store(false);
+    g_st.acKernelBusy.store(false);
     g_st.hidCandidates.clear();
     g_st.hidInterface = -1;
     g_st.hidEp = 0;
@@ -2807,14 +3039,15 @@ napi_value RequestUsbPermission(napi_env env, napi_callback_info info) {
 
 
 std::string FinishOpenExclusiveLocked(napi_env env, napi_value jsHidCb, const std::string& devName, const std::string& prodName, uint16_t vendorId, uint16_t productId, int32_t fd) {
+    g_st.acKernelBusy.store(false);
     // Read full USB Configuration Descriptor via control transfer
     uint8_t cfgHdr[9] = {0};
-    int hn = UsbControl(fd, 0x80, 0x06, 0x0200, 0, cfgHdr, sizeof(cfgHdr), 500);
+    int hn = UsbControl(fd, 0x80, 0x06, 0x0200, 0, cfgHdr, sizeof(cfgHdr), 150);
     if (hn >= 4) {
         uint16_t totalLen = static_cast<uint16_t>(cfgHdr[2] | (cfgHdr[3] << 8));
         if (totalLen >= 9 && totalLen <= 4096) {
             std::vector<uint8_t> cfgBuf(totalLen, 0);
-            int bn = UsbControl(fd, 0x80, 0x06, 0x0200, 0, cfgBuf.data(), totalLen, 500);
+            int bn = UsbControl(fd, 0x80, 0x06, 0x0200, 0, cfgBuf.data(), totalLen, 150);
             if (bn >= 9) {
                 cfgBuf.resize(static_cast<size_t>(bn));
                 ParseConfigDescriptor(cfgBuf, g_st);
@@ -2852,9 +3085,9 @@ std::string FinishOpenExclusiveLocked(napi_env env, napi_value jsHidCb, const st
 
         uint16_t wantLen = (cand.descLen > 0 && cand.descLen <= 1024) ? cand.descLen : 256;
         uint8_t rptDesc[1024] = {0};
-        int rn = UsbControl(fd, 0x81, 0x06, 0x2200, static_cast<uint16_t>(cand.ifaceId), rptDesc, wantLen, 500);
-        if (rn <= 0 && wantLen != 1024) {
-            rn = UsbControl(fd, 0x81, 0x06, 0x2200, static_cast<uint16_t>(cand.ifaceId), rptDesc, sizeof(rptDesc), 500);
+        int rn = UsbControl(fd, 0x81, 0x06, 0x2200, static_cast<uint16_t>(cand.ifaceId), rptDesc, wantLen, 150);
+        if (rn < 0 && (errno == EOVERFLOW || errno == EPIPE) && wantLen != 1024) {
+            rn = UsbControl(fd, 0x81, 0x06, 0x2200, static_cast<uint16_t>(cand.ifaceId), rptDesc, sizeof(rptDesc), 150);
         }
         std::vector<HidConsumerMapping> parsedMap;
         if (rn > 0) {
@@ -2898,7 +3131,7 @@ std::string FinishOpenExclusiveLocked(napi_env env, napi_value jsHidCb, const st
         g_st.hidMappings = std::move(chosenMappings);
         g_st.hidClaimed.store(true);
         SetHidMode("starting");
-        int idleRc = UsbControl(fd, 0x21, 0x0A, 0x0000, static_cast<uint16_t>(g_st.hidInterface), nullptr, 0, 300);
+        int idleRc = UsbControl(fd, 0x21, 0x0A, 0x0000, static_cast<uint16_t>(g_st.hidInterface), nullptr, 0, 100);
         g_st.hidSetIdleRc.store(idleRc);
         {
             unsigned int epArg = g_st.hidEp;
@@ -2943,13 +3176,13 @@ std::string FinishOpenExclusiveLocked(napi_env env, napi_value jsHidCb, const st
       << ",\"clockId\":" << static_cast<int>(g_st.clockId)
       << ",\"hasFeatureUnit\":" << (g_st.featureUnitId != 0 ? "true" : "false")
       << ",\"featureUnitId\":" << static_cast<int>(g_st.featureUnitId)
-      << ",\"acClaimed\":" << (g_st.acClaimed ? "true" : "false")
+      << ",\"acClaimed\":" << (g_st.acClaimed.load() ? "true" : "false")
       << ",\"volMinDb\":" << static_cast<int>(g_st.volMinDb)
       << ",\"volMaxDb\":" << static_cast<int>(g_st.volMaxDb)
       << ",\"volResDb\":" << static_cast<int>(g_st.volResDb)
-      << ",\"volCurDb\":" << static_cast<int>(g_st.volCurDb)
+      << ",\"volCurDb\":" << static_cast<int>(g_st.volCurDb.load())
       << ",\"volRangeRc\":" << g_st.volRangeRc
-      << ",\"volCurRc\":" << g_st.volCurRc
+      << ",\"volCurRc\":" << g_st.volCurRc.load()
       << ",\"hidClaimed\":" << (g_st.hidClaimed.load() ? "true" : "false")
       << ",\"hidInterfaceId\":" << g_st.hidInterface
       << ",\"hidEndpoint\":" << static_cast<int>(g_st.hidEp)
@@ -3043,7 +3276,7 @@ napi_value OpenExclusiveDevice(napi_env env, napi_callback_info info) {
         std::lock_guard<std::mutex> dlk(g_direct.mu);
         if (g_st.open && g_st.deviceName == devName && (g_direct.state == "starting" || g_direct.state == "playing")) {
             std::ostringstream o;
-            o << "{\"ok\":true,\"alreadyOpen\":true,\"directBusy\":true,\"deviceName\":\"" << EscapeJson(g_st.deviceName) << "\",\"acClaimed\":" << (g_st.acClaimed ? "true" : "false") << ",\"hidClaimed\":" << (g_st.hidClaimed.load() ? "true" : "false") << "}";
+            o << "{\"ok\":true,\"alreadyOpen\":true,\"directBusy\":true,\"deviceName\":\"" << EscapeJson(g_st.deviceName) << "\",\"acClaimed\":" << (g_st.acClaimed.load() ? "true" : "false") << ",\"hidClaimed\":" << (g_st.hidClaimed.load() ? "true" : "false") << "}";
             return MakeString(env, o.str());
         }
     }
@@ -3068,13 +3301,13 @@ napi_value OpenExclusiveDevice(napi_env env, napi_callback_info info) {
           << ",\"clockId\":" << static_cast<int>(g_st.clockId)
           << ",\"hasFeatureUnit\":" << (g_st.featureUnitId != 0 ? "true" : "false")
           << ",\"featureUnitId\":" << static_cast<int>(g_st.featureUnitId)
-          << ",\"acClaimed\":" << (g_st.acClaimed ? "true" : "false")
+          << ",\"acClaimed\":" << (g_st.acClaimed.load() ? "true" : "false")
           << ",\"volMinDb\":" << static_cast<int>(g_st.volMinDb)
           << ",\"volMaxDb\":" << static_cast<int>(g_st.volMaxDb)
           << ",\"volResDb\":" << static_cast<int>(g_st.volResDb)
-          << ",\"volCurDb\":" << static_cast<int>(g_st.volCurDb)
+          << ",\"volCurDb\":" << static_cast<int>(g_st.volCurDb.load())
           << ",\"volRangeRc\":" << g_st.volRangeRc
-          << ",\"volCurRc\":" << g_st.volCurRc
+          << ",\"volCurRc\":" << g_st.volCurRc.load()
           << ",\"hidClaimed\":" << (g_st.hidClaimed.load() ? "true" : "false")
           << ",\"hidEndpoint\":" << static_cast<int>(g_st.hidEp)
           << ",\"hidUsageCount\":" << g_st.hidMappings.size()
@@ -3198,7 +3431,8 @@ napi_value StartPcmIsoStream(napi_env env, napi_callback_info info) {
 
     if (g_st.acInterface >= 0) {
         if (DisconnectAndClaim(g_st.fd, static_cast<unsigned int>(g_st.acInterface)) == 0) {
-            g_st.acClaimed = true;
+            g_st.acClaimed.store(true);
+            g_st.acKernelBusy.store(false);
         } else {
             int e = errno;
             std::ostringstream o;
@@ -3214,7 +3448,7 @@ napi_value StartPcmIsoStream(napi_env env, napi_callback_info info) {
         o << "{\"ok\":false,\"stage\":\"claim_as\",\"errno\":" << e << ",\"error\":\"" << EscapeJson(strerror(e)) << "\"}";
         return MakeString(env, o.str());
     }
-    g_st.asClaimed = true;
+    g_st.asClaimed.store(true);
     g_st.activeAsInterface = best->ifaceId;
 
     struct usbdevfs_setinterface si;
@@ -3318,14 +3552,20 @@ napi_value SetHardwareVolume(napi_env env, napi_callback_info info) {
     if (!g_st.open || g_st.fd < 0 || g_st.featureUnitId == 0 || g_st.acInterface < 0) {
         return MakeString(env, "{\"ok\":false,\"supported\":false}");
     }
+    if (!g_st.acClaimed.load() && g_st.acKernelBusy.load()) {
+        std::ostringstream o;
+        o << "{\"ok\":false,\"supported\":true,\"acClaimed\":false,\"reason\":\"ac_owned_by_kernel\",\"percent\":"
+          << percent << ",\"muted\":" << (muted ? "true" : "false") << "}";
+        return MakeString(env, o.str());
+    }
     int rcMaster = -1, errnoMaster = 0, rcMute = 0, errnoMute = 0;
     int16_t dbVal = 0;
     bool ok = ApplyHwVolumeLocked(static_cast<int>(percent), hasMutedArg, muted, rcMaster, errnoMaster, rcMute, errnoMute, dbVal);
     std::ostringstream o;
     o << "{\"ok\":" << (ok ? "true" : "false")
       << ",\"supported\":true"
-      << ",\"acClaimed\":" << (g_st.acClaimed ? "true" : "false")
-      << ",\"reason\":\"" << ((!ok && !g_st.acClaimed) ? "ac_owned_by_kernel" : "") << "\""
+      << ",\"acClaimed\":" << (g_st.acClaimed.load() ? "true" : "false")
+      << ",\"reason\":\"" << ((!ok && !g_st.acClaimed.load()) ? "ac_owned_by_kernel" : "") << "\""
       << ",\"dbVal\":" << static_cast<int>(dbVal)
       << ",\"rc\":" << rcMaster
       << ",\"rcMaster\":" << rcMaster
@@ -3382,25 +3622,31 @@ napi_value DirectPlayUrl(napi_env env, napi_callback_info info) {
         }
     }
 
-    // Stop any previous direct stream cleanly (without holding g_st.mu)
-    StopDirectExternal();
+    // Hand off previous direct worker & standalone HID thread to the new worker OFF the JS main thread!
+    int myGen = g_direct.generation.fetch_add(1) + 1;
+    g_direct.activeStartGen.store(myGen);
+    g_direct.stop.store(true);
+    g_direct.ring.Abort();
 
-    // Pause standalone HID thread cleanly so direct worker is sole owner of usbdevfs fd
-    std::thread hidToJoin;
+    std::thread prevMain;
+    {
+        std::lock_guard<std::mutex> lk(g_direct.mu);
+        if (g_direct.mainThread.joinable()) prevMain = std::move(g_direct.mainThread);
+        ResetDirectMetaLocked();
+        g_direct.state = "starting";
+    }
+    g_direct.stop.store(false);
+
+    std::thread prevHid;
     {
         std::lock_guard<std::mutex> lk(g_st.mu);
         g_st.hidStop.store(true);
-        if (g_st.hidThread.joinable()) hidToJoin = std::move(g_st.hidThread);
+        if (g_st.hidThread.joinable()) prevHid = std::move(g_st.hidThread);
     }
-    if (hidToJoin.joinable()) hidToJoin.join();
 
-    int myGen = g_direct.generation.fetch_add(1) + 1;
-    g_direct.stop.store(false);
     {
         std::lock_guard<std::mutex> lk(g_direct.mu);
-        ResetDirectMetaLocked();
-        g_direct.state = "starting";
-        g_direct.mainThread = std::thread(DirectPlaybackWorker, myGen, url, headersJson, startSec);
+        g_direct.mainThread = std::thread(DirectPlaybackWorker, myGen, url, headersJson, startSec, std::move(prevMain), std::move(prevHid));
     }
     return MakeString(env, "{\"ok\":true,\"starting\":true}");
 }
@@ -3441,21 +3687,20 @@ napi_value DirectSetLoop(napi_env env, napi_callback_info info) {
 }
 
 napi_value DirectStop(napi_env env, napi_callback_info) {
-    StopDirectExternal();
+    // Non-blocking stop on JS main thread: worker exits in background, releases AC/AS, and restarts standalone HID
+    // because activeStartGen is NOT bumped. Next DirectPlayUrl/CloseExclusiveDevice joins it cleanly.
+    g_direct.generation.fetch_add(1);
+    g_direct.stop.store(true);
+    g_direct.ring.Abort();
     SetDirectDiag("stopped", "");
     return MakeString(env, "{\"ok\":true}");
 }
 
 napi_value GetDirectStatus(napi_env env, napi_callback_info) {
-    bool acClaimed = false, asClaimed = false;
-    int16_t curDb = 0; int curRc = -999;
-    {
-        std::lock_guard<std::mutex> lk(g_st.mu);
-        acClaimed = g_st.acClaimed;
-        asClaimed = g_st.asClaimed;
-        curDb = g_st.volCurDb;
-        curRc = g_st.volCurRc;
-    }
+    bool acClaimed = g_st.acClaimed.load();
+    bool asClaimed = g_st.asClaimed.load();
+    int16_t curDb = g_st.volCurDb.load();
+    int curRc = g_st.volCurRc.load();
     std::lock_guard<std::mutex> lk(g_direct.mu);
     uint64_t sent = g_direct.framesSent.load();
     double timePos = (g_direct.lockedSampleRate > 0) ? (static_cast<double>(sent) / static_cast<double>(g_direct.lockedSampleRate)) : 0.0;
@@ -3500,13 +3745,13 @@ napi_value GetStatus(napi_env env, napi_callback_info) {
       << ",\"uacVersion\":" << g_st.uacVersion
       << ",\"hasFeatureUnit\":" << (g_st.featureUnitId != 0 ? "true" : "false")
       << ",\"featureUnitId\":" << static_cast<int>(g_st.featureUnitId)
-      << ",\"acClaimed\":" << (g_st.acClaimed ? "true" : "false")
+      << ",\"acClaimed\":" << (g_st.acClaimed.load() ? "true" : "false")
       << ",\"volMinDb\":" << static_cast<int>(g_st.volMinDb)
       << ",\"volMaxDb\":" << static_cast<int>(g_st.volMaxDb)
       << ",\"volResDb\":" << static_cast<int>(g_st.volResDb)
-      << ",\"volCurDb\":" << static_cast<int>(g_st.volCurDb)
+      << ",\"volCurDb\":" << static_cast<int>(g_st.volCurDb.load())
       << ",\"volRangeRc\":" << g_st.volRangeRc
-      << ",\"volCurRc\":" << g_st.volCurRc
+      << ",\"volCurRc\":" << g_st.volCurRc.load()
       << ",\"hidClaimed\":" << (g_st.hidClaimed.load() ? "true" : "false")
       << ",\"hidEndpoint\":" << static_cast<int>(g_st.hidEp)
       << ",\"hidUsageCount\":" << g_st.hidMappings.size()
@@ -3523,7 +3768,7 @@ napi_value GetStatus(napi_env env, napi_callback_info) {
       << ",\"hidKernelRebound\":" << (g_st.hidKernelRebound.load() ? "true" : "false")
       << ",\"hidLastRawHex\":\"" << EscapeJson(lastHex) << "\""
       << ",\"hidNonZeroRawHex\":\"" << EscapeJson(nonZeroHex) << "\""
-      << ",\"streaming\":" << (g_st.asClaimed ? "true" : "false")
+      << ",\"streaming\":" << (g_st.asClaimed.load() ? "true" : "false")
       << ",\"activeSampleRate\":" << g_st.activeSampleRate
       << ",\"activeBitDepth\":" << static_cast<int>(g_st.activeBitDepth)
       << ",\"isoFramesSent\":" << g_st.isoFramesSent.load()

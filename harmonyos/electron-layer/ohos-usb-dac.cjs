@@ -18,6 +18,7 @@ let fallbackInstalled = false;
 let lastHidEvent = null;
 let lastOpenInfo = null;
 let lastFallbackDispatch = { action: '', at: 0 };
+let lastAttachAttempt = { deviceName: '', at: 0, failCount: 0 };
 
 function prefsPath() {
   try { return path.join(app.getPath('userData'), PREFS_FILE); } catch (_) { return ''; }
@@ -120,8 +121,11 @@ function dispatchHidAction(evt) {
       let hwOk = false;
       const m = loadNative();
       if (m && typeof m.setHardwareVolume === 'function') {
-        const st = getStatus();
-        const hasFU = Boolean((lastOpenInfo && lastOpenInfo.hasFeatureUnit) || (st && st.hasFeatureUnit));
+        let hasFU = Boolean(lastOpenInfo && lastOpenInfo.hasFeatureUnit);
+        if (!lastOpenInfo) {
+          const st = parseJson(m.getStatus(), null);
+          hasFU = Boolean(st && st.hasFeatureUnit);
+        }
         if (hasFU) {
           const r = m.setHardwareVolume(pct, muted);
           const parsed = parseJson(r, { ok: false });
@@ -207,15 +211,33 @@ function autoAttachAuthorizedHid() {
       }
     }
 
-    if (devices.length === 0) return;
+    if (devices.length === 0) {
+      lastAttachAttempt = { deviceName: '', at: 0, failCount: 0 };
+      return;
+    }
     const cur = getStatus();
     // 只挂载已获得系统授权且包含 HID 接口的 USB 声卡（或用户开启直通时已授权的任意 USB DAC）
     const permDev = devices.find((d) => d && d.hasPermission && (d.hasHid || directModeEnabled));
-    if (!permDev) return;
+    if (!permDev) {
+      lastAttachAttempt = { deviceName: '', at: 0, failCount: 0 };
+      return;
+    }
+    if (lastAttachAttempt.deviceName !== permDev.deviceName) {
+      lastAttachAttempt = { deviceName: permDev.deviceName, at: 0, failCount: 0 };
+    }
     if (!cur.open || cur.deviceName !== permDev.deviceName || (permDev.hasHid && !cur.hidClaimed && !cur.hidKernelRebound)) {
+      const now = Date.now();
+      if (lastAttachAttempt.failCount > 0) {
+        const backoffMs = Math.min(60000, 15000 * lastAttachAttempt.failCount);
+        if (now - lastAttachAttempt.at < backoffMs) return;
+      }
       const res = ensureOpen(permDev.deviceName);
-      if (res && res.ok) {
+      if (res && res.ok && (!permDev.hasHid || res.hidClaimed)) {
+        lastAttachAttempt = { deviceName: permDev.deviceName, at: now, failCount: 0 };
         console.info('[ohos-usb-hid] auto-attached authorized USB device: ' + permDev.deviceName + ' hidClaimed=' + res.hidClaimed + ' hidMode=' + (res.hidMode || ''));
+      } else {
+        lastAttachAttempt = { deviceName: permDev.deviceName, at: now, failCount: lastAttachAttempt.failCount + 1 };
+        console.info('[ohos-usb-hid] auto-attach retry backoff #' + lastAttachAttempt.failCount + ' for ' + permDev.deviceName + ': hidClaimed=' + Boolean(res && res.hidClaimed));
       }
     }
   } catch (e) {
@@ -429,8 +451,20 @@ function isDirectReady() {
   if (!ff || !ff.ok) return false;
   const base = parseJson(m.getStatus(), { open: false });
   if (!base.open) {
-    const opened = ensureOpen(preferredDeviceName || undefined);
+    const listed = listDevices();
+    const devices = (listed && Array.isArray(listed.devices)) ? listed.devices : [];
+    const exactDev = preferredDeviceName
+      ? devices.find((d) => d && d.deviceName === preferredDeviceName && d.hasPermission)
+      : null;
+    const targetDev = exactDev || devices.find((d) => d && d.hasPermission) || null;
+    if (!targetDev) return false;
+    const opened = ensureOpen(targetDev.deviceName);
     if (!opened || !opened.ok) return false;
+    if (preferredDeviceName !== targetDev.deviceName) {
+      preferredDeviceName = targetDev.deviceName;
+      savePrefs();
+      console.info('[ohos-usb-dac] updated preferredDeviceName -> ' + preferredDeviceName);
+    }
   }
   return true;
 }
