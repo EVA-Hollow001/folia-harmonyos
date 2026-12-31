@@ -865,6 +865,19 @@ struct Index {
                       }
                     }
                   };
+                  window.foliaMobile.on('usb:acChanged', function(ev) {
+                    if (!ev || !ev.acClaimed) return;
+                    if (!window.__foliaNativeHidBridge || typeof window.__foliaNativeHidBridge.getVolume !== 'function') return;
+                    try {
+                      var v = window.__foliaNativeHidBridge.getVolume();
+                      if (v && typeof v.volume === 'number' && isFinite(v.volume)) {
+                        window.foliaMobile.usbDacInvoke('usbDacSetHardwareVolume', {
+                          percent: Math.max(0, Math.min(100, Math.round(v.volume * 100))),
+                          muted: !!v.muted
+                        }).catch(function() {});
+                      }
+                    } catch (e) {}
+                  });
                   window.foliaMobile.on('usb:hid', function(ev) {
                     if (!ev || !ev.action) return;
                     if (!window.__foliaNativeHidBridge || typeof window.__foliaNativeHidBridge.dispatch !== 'function') return;

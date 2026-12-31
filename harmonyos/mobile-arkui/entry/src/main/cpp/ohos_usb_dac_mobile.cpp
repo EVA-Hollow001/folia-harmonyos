@@ -224,6 +224,7 @@ struct ExclusiveState {
     std::vector<struct usbdevfs_urb*> pendingIsoReapedUrbs;
 
     // ISO stream state
+    std::atomic<bool> keepAcClaimed{false};
     std::atomic<bool> acClaimed{false};
     std::atomic<bool> asClaimed{false};
     std::atomic<bool> acKernelBusy{false};
@@ -886,9 +887,16 @@ void QuerySampleRates(int fd, ExclusiveState& st) {
 }
 
 void QueryFeatureUnitVolumeRange(int fd, ExclusiveState& st) {
-    st.volMinDb = static_cast<int16_t>(-60 * 256);
-    st.volMaxDb = 0;
-    st.volResDb = 256;
+    if (st.vendorId == 0x2fc6) {
+        // Luxury & Precision / Comtrue CT7601 exact volume scale: -63.5 dB (-16256) .. 0 dB, 0.5 dB (128) step
+        st.volMinDb = static_cast<int16_t>(-16256);
+        st.volMaxDb = 0;
+        st.volResDb = 128;
+    } else {
+        st.volMinDb = static_cast<int16_t>(-60 * 256);
+        st.volMaxDb = 0;
+        st.volResDb = 256;
+    }
     st.volCurDb.store(0);
     st.volRangeRc = -999;
     st.volCurRc.store(-999);
@@ -962,6 +970,25 @@ void QueryFeatureUnitVolumeRange(int fd, ExclusiveState& st) {
         st.volCurRc.store(crc);
         if (crc >= 2) st.volCurDb.store(static_cast<int16_t>(b[0] | (b[1] << 8)));
     }
+}
+
+bool EnsureAcClaimedLocked(bool requeryRange) {
+    if (!g_st.open || g_st.fd < 0 || g_st.acInterface < 0) return false;
+    if (g_st.acClaimed.load()) return true;
+    if (DisconnectAndClaim(g_st.fd, static_cast<unsigned int>(g_st.acInterface)) == 0) {
+        g_st.acClaimed.store(true);
+        g_st.acKernelBusy.store(false);
+        if (requeryRange) {
+            QuerySampleRates(g_st.fd, g_st);
+            QueryFeatureUnitVolumeRange(g_st.fd, g_st);
+        }
+        return true;
+    }
+    int e = errno;
+    if (e == EBUSY || e == EACCES || e == EPERM) {
+        g_st.acKernelBusy.store(true);
+    }
+    return false;
 }
 
 // ---- HID Report Descriptor parser (Consumer Page 0x0C) ----
@@ -1328,9 +1355,9 @@ void HidThreadLoop(int fd, int hidIface, uint8_t ep, uint16_t maxPkt, std::strin
             }
             struct pollfd pfd;
             pfd.fd = fd;
-            pfd.events = POLLOUT; // usbfs signals URB completion via POLLOUT; kernel always reports POLLERR|POLLHUP|POLLNVAL
+            pfd.events = POLLIN | POLLOUT; // Include POLLIN for HongMeng Kernel 1.13 usbfs interrupt IN wakeups
             pfd.revents = 0;
-            int timeoutMs = (heldVolUsage != 0) ? 40 : 120;
+            int timeoutMs = (heldVolUsage != 0) ? 40 : 50;
             int pr = poll(&pfd, 1, timeoutMs);
             if (pr > 0) {
                 int reapedCount = 0;
@@ -1365,6 +1392,30 @@ void HidThreadLoop(int fd, int hidIface, uint8_t ep, uint16_t maxPkt, std::strin
                     usleep(5000);
                 }
             } else {
+                // On HongMeng Kernel usbfs, poll() may occasionally miss waking for Interrupt IN URBs;
+                // perform one non-blocking reap sweep on every timeout (<= 50ms latency, ~0% CPU).
+                for (int tries = 0; tries < 8; tries++) {
+                    void* reapedPtr = nullptr;
+                    if (ioctl(fd, USBDEVFS_REAPURBNDELAY, &reapedPtr) != 0) {
+                        int re = errno;
+                        if (re == ENODEV || re == ESHUTDOWN || re == EBADF || re == ENXIO) {
+                            hupFatal = true;
+                        }
+                        break;
+                    }
+                    if (!reapedPtr) break;
+                    if (reapedPtr == &holder->urb) {
+                        reaped = true;
+                        break;
+                    }
+                    struct usbdevfs_urb* other = static_cast<struct usbdevfs_urb*>(reapedPtr);
+                    if (reinterpret_cast<uintptr_t>(other->usercontext) != kHidUrbTag) {
+                        std::lock_guard<std::mutex> lk(g_st.urbDispatchMu);
+                        g_st.pendingIsoReapedUrbs.push_back(other);
+                        g_st.urbDispatchCv.notify_all();
+                    }
+                }
+                if (reaped || hupFatal) break;
                 MaybeRepeatHeldVolume(heldVolUsage, heldVolRawHex, devName, heldStart, lastRepeat);
             }
             {
@@ -1691,7 +1742,7 @@ bool ApplyHwVolumeLocked(int percent, bool hasMutedArg, bool muted, int& rcMaste
     }
     percent = std::max(0, std::min(100, percent));
     uint16_t wIndex = static_cast<uint16_t>((g_st.featureUnitId << 8) | (g_st.acInterface & 0xFF));
-    if (hasMutedArg || percent == 0) {
+    if (hasMutedArg || percent == 0 || (percent > 0 && !muted && g_st.cachedVolMuted)) {
         uint8_t muteByte = muted ? 1 : 0;
         rcMuteOut = UsbControl(g_st.fd, 0x21, 0x01, 0x0100, wIndex, &muteByte, 1, 80);
         if (rcMuteOut < 0) {
@@ -1937,13 +1988,16 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
             ioctl(fd, USBDEVFS_SETINTERFACE, &si);
             ReleaseIface(fd, chosen.ifaceId, true);
         }
-        if (fd >= 0 && claimedAcHere && acIface >= 0) {
+        bool keepAc = g_st.keepAcClaimed.load();
+        if (!keepAc && fd >= 0 && claimedAcHere && acIface >= 0) {
             ReleaseIface(fd, acIface, true);
         }
         std::lock_guard<std::mutex> lk(g_st.mu);
         g_st.asClaimed.store(false);
-        g_st.acClaimed.store(false);
-        g_st.acKernelBusy.store(false);
+        if (!keepAc) {
+            g_st.acClaimed.store(false);
+            g_st.acKernelBusy.store(false);
+        }
         g_st.activeAsInterface = -1;
         g_st.activeAltSetting = 0;
         g_st.activeSampleRate = 0;
@@ -1995,7 +2049,8 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
     }
     chosen = *best;
 
-    if (acIface >= 0) {
+    bool acAlreadyOwned = g_st.acClaimed.load();
+    if (!acAlreadyOwned && acIface >= 0) {
         if (DisconnectAndClaim(fd, static_cast<unsigned int>(acIface)) == 0) {
             claimedAcHere = true;
             g_st.acClaimed.store(true);
@@ -2007,11 +2062,13 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
             maybeRestartHid();
             return;
         }
+    } else if (acAlreadyOwned) {
+        claimedAcHere = true;
     }
 
     if (DisconnectAndClaim(fd, static_cast<unsigned int>(chosen.ifaceId)) != 0) {
         int e = errno;
-        if (claimedAcHere && acIface >= 0) {
+        if (claimedAcHere && !g_st.keepAcClaimed.load() && acIface >= 0) {
             ReleaseIface(fd, acIface, true);
             claimedAcHere = false;
             g_st.acClaimed.store(false);
@@ -2091,7 +2148,10 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
     }
 
     // Re-query Feature Unit volume range now that we own AC interface (unlocked UsbControl via snapshot)
-    int16_t qMin = static_cast<int16_t>(-60 * 256), qMax = 0, qRes = 256, qCur = 0;
+    int16_t qMin = static_cast<int16_t>((g_st.vendorId == 0x2fc6) ? -16256 : (-60 * 256));
+    int16_t qMax = 0;
+    int16_t qRes = static_cast<int16_t>((g_st.vendorId == 0x2fc6) ? 128 : 256);
+    int16_t qCur = 0;
     int qRangeRc = -999, qCurRc = -999;
     if (featureUnitId != 0 && acIface >= 0) {
         uint16_t fuIdx = static_cast<uint16_t>((featureUnitId << 8) | (acIface & 0xFF));
@@ -2621,6 +2681,7 @@ void CloseExclusiveLocked() {
     g_st.open = false;
     g_st.externalFd = false;
     g_st.fd = -1;
+    g_st.keepAcClaimed.store(false);
     g_st.acClaimed.store(false);
     g_st.asClaimed.store(false);
     g_st.acKernelBusy.store(false);
@@ -3038,8 +3099,9 @@ napi_value RequestUsbPermission(napi_env env, napi_callback_info info) {
 }
 
 
-std::string FinishOpenExclusiveLocked(napi_env env, napi_value jsHidCb, const std::string& devName, const std::string& prodName, uint16_t vendorId, uint16_t productId, int32_t fd) {
+std::string FinishOpenExclusiveLocked(napi_env env, napi_value jsHidCb, const std::string& devName, const std::string& prodName, uint16_t vendorId, uint16_t productId, int32_t fd, bool claimAc) {
     g_st.acKernelBusy.store(false);
+    g_st.keepAcClaimed.store(claimAc);
     // Read full USB Configuration Descriptor via control transfer
     uint8_t cfgHdr[9] = {0};
     int hn = UsbControl(fd, 0x80, 0x06, 0x0200, 0, cfgHdr, sizeof(cfgHdr), 150);
@@ -3051,6 +3113,9 @@ std::string FinishOpenExclusiveLocked(napi_env env, napi_value jsHidCb, const st
             if (bn >= 9) {
                 cfgBuf.resize(static_cast<size_t>(bn));
                 ParseConfigDescriptor(cfgBuf, g_st);
+                if (claimAc && g_st.acInterface >= 0) {
+                    EnsureAcClaimedLocked(false);
+                }
                 QuerySampleRates(fd, g_st);
                 QueryFeatureUnitVolumeRange(fd, g_st);
             }
@@ -3177,6 +3242,7 @@ std::string FinishOpenExclusiveLocked(napi_env env, napi_value jsHidCb, const st
       << ",\"hasFeatureUnit\":" << (g_st.featureUnitId != 0 ? "true" : "false")
       << ",\"featureUnitId\":" << static_cast<int>(g_st.featureUnitId)
       << ",\"acClaimed\":" << (g_st.acClaimed.load() ? "true" : "false")
+      << ",\"keepAcClaimed\":" << (g_st.keepAcClaimed.load() ? "true" : "false")
       << ",\"volMinDb\":" << static_cast<int>(g_st.volMinDb)
       << ",\"volMaxDb\":" << static_cast<int>(g_st.volMaxDb)
       << ",\"volResDb\":" << static_cast<int>(g_st.volResDb)
@@ -3198,8 +3264,8 @@ std::string FinishOpenExclusiveLocked(napi_env env, napi_value jsHidCb, const st
 }
 
 napi_value OpenExclusiveDeviceWithFd(napi_env env, napi_callback_info info) {
-    size_t argc = 6;
-    napi_value argv[6];
+    size_t argc = 7;
+    napi_value argv[7];
     napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
     if (argc < 5) {
         return MakeString(env, "{\"ok\":false,\"error\":\"invalid arguments\"}");
@@ -3211,6 +3277,12 @@ napi_value OpenExclusiveDeviceWithFd(napi_env env, napi_callback_info info) {
     napi_get_value_int64(env, argv[3], &pid);
     napi_get_value_int64(env, argv[4], &fd64);
     napi_value jsHidCb = (argc >= 6) ? argv[5] : nullptr;
+    bool claimAc = false;
+    if (argc >= 7) {
+        napi_valuetype vt = napi_undefined;
+        napi_typeof(env, argv[6], &vt);
+        if (vt == napi_boolean) napi_get_value_bool(env, argv[6], &claimAc);
+    }
     if (fd64 < 0) {
         return MakeString(env, "{\"ok\":false,\"error\":\"invalid fd\"}");
     }
@@ -3232,8 +3304,12 @@ napi_value OpenExclusiveDeviceWithFd(napi_env env, napi_callback_info info) {
         }
     }
     if (g_st.open && g_st.deviceName == devName && g_st.fd == static_cast<int32_t>(fd64) && !g_st.hidDisconnected.load()) {
+        if (claimAc) {
+            g_st.keepAcClaimed.store(true);
+            if (!g_st.acClaimed.load()) EnsureAcClaimedLocked(true);
+        }
         std::ostringstream o;
-        o << "{\"ok\":true,\"alreadyOpen\":true,\"deviceName\":\"" << EscapeJson(g_st.deviceName) << "\",\"hidClaimed\":" << (g_st.hidClaimed.load() ? "true" : "false") << "}";
+        o << "{\"ok\":true,\"alreadyOpen\":true,\"deviceName\":\"" << EscapeJson(g_st.deviceName) << "\",\"acClaimed\":" << (g_st.acClaimed.load() ? "true" : "false") << ",\"hidClaimed\":" << (g_st.hidClaimed.load() ? "true" : "false") << "}";
         return MakeString(env, o.str());
     }
     CloseExclusiveLocked();
@@ -3247,15 +3323,21 @@ napi_value OpenExclusiveDeviceWithFd(napi_env env, napi_callback_info info) {
     g_st.deviceName = devName;
     g_st.productName = prodName;
     g_st.hidCandidates.clear();
-    return MakeString(env, FinishOpenExclusiveLocked(env, jsHidCb, devName, prodName, g_st.vendorId, g_st.productId, g_st.fd));
+    return MakeString(env, FinishOpenExclusiveLocked(env, jsHidCb, devName, prodName, g_st.vendorId, g_st.productId, g_st.fd, claimAc));
 }
 
 napi_value OpenExclusiveDevice(napi_env env, napi_callback_info info) {
-    size_t argc = 2;
-    napi_value argv[2];
+    size_t argc = 3;
+    napi_value argv[3];
     napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
     std::string devName = argc >= 1 ? ReadString(env, argv[0]) : "";
     napi_value jsHidCb = (argc >= 2) ? argv[1] : nullptr;
+    bool claimAc = false;
+    if (argc >= 3) {
+        napi_valuetype vt = napi_undefined;
+        napi_typeof(env, argv[2], &vt);
+        if (vt == napi_boolean) napi_get_value_bool(env, argv[2], &claimAc);
+    }
 
     if (!EnsureUsbLoaded() || !g_usb.connectDevice || !g_usb.getFileDescriptor) {
         return MakeString(env, "{\"ok\":false,\"error\":\"OH_UsbManager connect symbols unavailable\"}");
@@ -3282,6 +3364,12 @@ napi_value OpenExclusiveDevice(napi_env env, napi_callback_info info) {
     }
 
     if (g_st.open && g_st.deviceName == devName && !g_st.hidDisconnected.load()) {
+        if (claimAc) {
+            g_st.keepAcClaimed.store(true);
+            if (!g_st.acClaimed.load()) {
+                EnsureAcClaimedLocked(true);
+            }
+        }
         std::ostringstream rs;
         rs << "[";
         for (size_t i = 0; i < g_st.sampleRates.size(); i++) {
@@ -3302,6 +3390,7 @@ napi_value OpenExclusiveDevice(napi_env env, napi_callback_info info) {
           << ",\"hasFeatureUnit\":" << (g_st.featureUnitId != 0 ? "true" : "false")
           << ",\"featureUnitId\":" << static_cast<int>(g_st.featureUnitId)
           << ",\"acClaimed\":" << (g_st.acClaimed.load() ? "true" : "false")
+      << ",\"keepAcClaimed\":" << (g_st.keepAcClaimed.load() ? "true" : "false")
           << ",\"volMinDb\":" << static_cast<int>(g_st.volMinDb)
           << ",\"volMaxDb\":" << static_cast<int>(g_st.volMaxDb)
           << ",\"volResDb\":" << static_cast<int>(g_st.volResDb)
@@ -3393,7 +3482,7 @@ napi_value OpenExclusiveDevice(napi_env env, napi_callback_info info) {
     g_st.hidInterval = 4;
     g_st.externalFd = false;
     g_st.hidDescLen = 0;
-    return MakeString(env, FinishOpenExclusiveLocked(env, jsHidCb, devName, prodName, vendorId, productId, fd));
+    return MakeString(env, FinishOpenExclusiveLocked(env, jsHidCb, devName, prodName, vendorId, productId, fd, claimAc));
 }
 
 napi_value StartPcmIsoStream(napi_env env, napi_callback_info info) {
@@ -3527,6 +3616,43 @@ napi_value StopPcmIsoStream(napi_env env, napi_callback_info) {
     return MakeString(env, "{\"ok\":true}");
 }
 
+napi_value ClaimAudioControl(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1];
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    bool claim = false;
+    if (argc >= 1) napi_get_value_bool(env, argv[0], &claim);
+
+    std::lock_guard<std::mutex> lk(g_st.mu);
+    g_st.keepAcClaimed.store(claim);
+    bool ok = false;
+    if (claim) {
+        ok = EnsureAcClaimedLocked(true);
+        if (ok && g_st.acClaimed.load() && g_st.hasCachedVol) {
+            int rcM = -1, errM = 0, rcMu = 0, errMu = 0;
+            int16_t dbV = 0;
+            ApplyHwVolumeLocked(g_st.cachedVolPercent, true, g_st.cachedVolMuted, rcM, errM, rcMu, errMu, dbV);
+        }
+    } else {
+        if (!g_st.asClaimed.load() && g_st.acClaimed.load() && g_st.fd >= 0 && g_st.acInterface >= 0) {
+            ReleaseIface(g_st.fd, g_st.acInterface, true);
+            g_st.acClaimed.store(false);
+            g_st.acKernelBusy.store(false);
+        }
+        ok = true;
+    }
+    std::ostringstream o;
+    o << "{\"ok\":" << (ok ? "true" : "false")
+      << ",\"acClaimed\":" << (g_st.acClaimed.load() ? "true" : "false")
+      << ",\"volMinDb\":" << static_cast<int>(g_st.volMinDb)
+      << ",\"volMaxDb\":" << static_cast<int>(g_st.volMaxDb)
+      << ",\"volResDb\":" << static_cast<int>(g_st.volResDb)
+      << ",\"volCurDb\":" << static_cast<int>(g_st.volCurDb.load())
+      << ",\"volRangeRc\":" << g_st.volRangeRc
+      << ",\"volCurRc\":" << g_st.volCurRc.load() << "}";
+    return MakeString(env, o.str());
+}
+
 napi_value SetHardwareVolume(napi_env env, napi_callback_info info) {
     size_t argc = 2;
     napi_value argv[2];
@@ -3546,25 +3672,36 @@ napi_value SetHardwareVolume(napi_env env, napi_callback_info info) {
     }
 
     std::lock_guard<std::mutex> lk(g_st.mu);
-    g_st.cachedVolPercent = static_cast<int>(percent);
-    g_st.cachedVolMuted = muted;
-    g_st.hasCachedVol = true;
     if (!g_st.open || g_st.fd < 0 || g_st.featureUnitId == 0 || g_st.acInterface < 0) {
+        g_st.cachedVolPercent = static_cast<int>(percent);
+        g_st.cachedVolMuted = muted;
+        g_st.hasCachedVol = true;
         return MakeString(env, "{\"ok\":false,\"supported\":false}");
     }
+    if (!g_st.acClaimed.load() && g_st.keepAcClaimed.load()) {
+        EnsureAcClaimedLocked(true);
+    }
     if (!g_st.acClaimed.load() && g_st.acKernelBusy.load()) {
+        g_st.cachedVolPercent = static_cast<int>(percent);
+        g_st.cachedVolMuted = muted;
+        g_st.hasCachedVol = true;
         std::ostringstream o;
         o << "{\"ok\":false,\"supported\":true,\"acClaimed\":false,\"reason\":\"ac_owned_by_kernel\",\"percent\":"
           << percent << ",\"muted\":" << (muted ? "true" : "false") << "}";
         return MakeString(env, o.str());
     }
+    bool prevMuted = g_st.cachedVolMuted;
     int rcMaster = -1, errnoMaster = 0, rcMute = 0, errnoMute = 0;
     int16_t dbVal = 0;
-    bool ok = ApplyHwVolumeLocked(static_cast<int>(percent), hasMutedArg, muted, rcMaster, errnoMaster, rcMute, errnoMute, dbVal);
+    bool ok = ApplyHwVolumeLocked(static_cast<int>(percent), hasMutedArg || prevMuted, muted, rcMaster, errnoMaster, rcMute, errnoMute, dbVal);
+    g_st.cachedVolPercent = static_cast<int>(percent);
+    g_st.cachedVolMuted = muted;
+    g_st.hasCachedVol = true;
     std::ostringstream o;
     o << "{\"ok\":" << (ok ? "true" : "false")
       << ",\"supported\":true"
       << ",\"acClaimed\":" << (g_st.acClaimed.load() ? "true" : "false")
+      << ",\"keepAcClaimed\":" << (g_st.keepAcClaimed.load() ? "true" : "false")
       << ",\"reason\":\"" << ((!ok && !g_st.acClaimed.load()) ? "ac_owned_by_kernel" : "") << "\""
       << ",\"dbVal\":" << static_cast<int>(dbVal)
       << ",\"rc\":" << rcMaster
@@ -3746,6 +3883,7 @@ napi_value GetStatus(napi_env env, napi_callback_info) {
       << ",\"hasFeatureUnit\":" << (g_st.featureUnitId != 0 ? "true" : "false")
       << ",\"featureUnitId\":" << static_cast<int>(g_st.featureUnitId)
       << ",\"acClaimed\":" << (g_st.acClaimed.load() ? "true" : "false")
+      << ",\"keepAcClaimed\":" << (g_st.keepAcClaimed.load() ? "true" : "false")
       << ",\"volMinDb\":" << static_cast<int>(g_st.volMinDb)
       << ",\"volMaxDb\":" << static_cast<int>(g_st.volMaxDb)
       << ",\"volResDb\":" << static_cast<int>(g_st.volResDb)
@@ -3791,6 +3929,7 @@ void RegisterUsbDacExports(napi_env env, napi_value exports) {
     reg("usbOpenExclusiveWithFd", OpenExclusiveDeviceWithFd);
     reg("usbStartPcmIsoStream", StartPcmIsoStream);
     reg("usbStopPcmIsoStream", StopPcmIsoStream);
+    reg("usbClaimAudioControl", ClaimAudioControl);
     reg("usbSetHardwareVolume", SetHardwareVolume);
     reg("usbCloseExclusive", CloseExclusiveDevice);
     reg("usbGetStatus", GetStatus);

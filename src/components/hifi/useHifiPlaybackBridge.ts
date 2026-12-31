@@ -8,6 +8,7 @@ import type { NextTrackOptions } from '../../types/appPlayback';
 import type { HifiErrorCode, HifiPlaybackStatus } from '../../types/hifi';
 import { useAudioSettingsStore } from '../../stores/useAudioSettingsStore';
 import { selectHifiEngineConfig, useHifiSettingsStore } from '../../stores/useHifiSettingsStore';
+import { invokeOhosUsbDac, isOhosUsbDacHost, syncUsbHardwareVolumeNow, useUsbHwVolumeStore } from '../../stores/useUsbHwVolumeStore';
 import { setDuration, setPlayerState, usePlaybackStore } from '../../stores/usePlaybackStore';
 import { setStatusMessage } from '../../stores/useStatusMessageStore';
 import { hifiEngine, useHifiEngineStore } from '../../services/hifi/hifiEngine';
@@ -98,7 +99,69 @@ export function useHifiPlaybackBridge({
     const bypassReplayGain = useHifiSettingsStore(state => state.bypassReplayGain);
     const replayGainMode = usePlaybackStore(state => state.replayGainMode);
     const replayGainAppliedDb = usePlaybackStore(state => state.replayGainAppliedDb);
+    const usbHwActive = useUsbHwVolumeStore(state => state.active);
     const loopFile = effectiveLoopMode === 'one';
+
+    // 鸿蒙 USB DAC 状态轮询：实时感知 AudioControl 独占接管状态（acClaimed），驱动比特完美硬件音量解锁。
+    useEffect(() => {
+        if (!isOhosUsbDacHost()) return;
+        let cancelled = false;
+        const pollUsb = async () => {
+            const res = await invokeOhosUsbDac<{
+                ok?: boolean;
+                status?: {
+                    open?: boolean;
+                    acClaimed?: boolean;
+                    hasFeatureUnit?: boolean;
+                    directModeEnabled?: boolean;
+                    deviceName?: string;
+                    volCurDb?: number;
+                    volCurRc?: number;
+                };
+            }>('usbDacList');
+            if (cancelled || !res?.status) return;
+            const st = res.status;
+            const db = typeof st.volCurRc === 'number' && st.volCurRc >= 0 && typeof st.volCurDb === 'number'
+                ? st.volCurDb
+                : null;
+            useUsbHwVolumeStore.getState().setUsbHwStatus({
+                active: Boolean(st.open && st.acClaimed && st.hasFeatureUnit),
+                acClaimed: Boolean(st.acClaimed),
+                directModeEnabled: Boolean(st.directModeEnabled),
+                deviceName: String(st.deviceName || ''),
+                volCurDb: db,
+            });
+        };
+        void pollUsb();
+        const timer = window.setInterval(() => { void pollUsb(); }, 3000);
+        return () => {
+            cancelled = true;
+            window.clearInterval(timer);
+        };
+    }, []);
+
+    // USB 硬件音量直控同步（线性 0..100 -> UAC2 Feature Unit SET_CUR -> W2 屏幕 0..100）。
+    // 刚接管或切换静音时立即下发防 100% 炸耳，快速拖动滑杆时 40ms 轻防抖。
+    const usbHwLastActiveRef = useRef(false);
+    const usbHwLastMutedRef = useRef(isMuted);
+    useEffect(() => {
+        if (!usbHwActive) {
+            usbHwLastActiveRef.current = false;
+            usbHwLastMutedRef.current = isMuted;
+            return;
+        }
+        const immediate = !usbHwLastActiveRef.current || usbHwLastMutedRef.current !== isMuted;
+        usbHwLastActiveRef.current = true;
+        usbHwLastMutedRef.current = isMuted;
+        if (immediate) {
+            void syncUsbHardwareVolumeNow(volume, isMuted);
+            return;
+        }
+        const t = window.setTimeout(() => {
+            void syncUsbHardwareVolumeNow(volume, isMuted);
+        }, 40);
+        return () => window.clearTimeout(t);
+    }, [isMuted, usbHwActive, volume]);
 
     // 推送回调里用的最新版本；渲染期不写 ref，放进 effect。
     const latestRef = useRef({ handleNextTrack, playSong, t, loopFile });

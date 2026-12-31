@@ -1,6 +1,7 @@
 import type { CommandPaletteSurface } from './types';
 import type { CommandPaletteContext } from '../types';
 import { useHifiSettingsStore } from '../../../stores/useHifiSettingsStore';
+import { useUsbHwVolumeStore } from '../../../stores/useUsbHwVolumeStore';
 
 // src/components/command-palette/surfaces/volumeSurface.ts
 // Declares the volume command's inline slider: a numeric input plus a panel body that previews
@@ -12,7 +13,9 @@ import { useHifiSettingsStore } from '../../../stores/useHifiSettingsStore';
  * it reaches mpv on its own. Read at each call: the route changes with each song.
  */
 export const isHifiVolumeFixed = (context: CommandPaletteContext) => (
-    context.playback.isHifiRoute() && !useHifiSettingsStore.getState().softwareVolume
+    context.playback.isHifiRoute()
+    && !useHifiSettingsStore.getState().softwareVolume
+    && !useUsbHwVolumeStore.getState().active
 );
 
 export const hifiVolumeFixedText = (context: CommandPaletteContext) => (

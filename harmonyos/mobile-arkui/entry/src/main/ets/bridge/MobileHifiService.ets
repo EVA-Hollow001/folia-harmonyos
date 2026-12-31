@@ -403,10 +403,8 @@ export class MobileHifiService {
       foliaNative.mpvSetPropAsync(this.handle, 'mute', this.config.muted ? 'yes' : 'no');
       foliaNative.mpvSetPropAsync(this.handle, 'replaygain', mapReplayGainToMpv(this.config.replayGainMode));
     }
-    if (!cfg.forceLiveVolume && this.usbDac && this.usbDac.isOpen()) {
-      const vol = this.config.volume ?? 100;
-      this.usbDac.setHardwareVolume(vol, this.config.muted === true);
-    }
+    // 硬件音量 0..100 由渲染端 useUsbHwVolumeStore 与 Index.ets usb:hid 桥以线性百分比直控，
+    // 避免 configure() 中 mpv 立方根曲线/默认 100 覆盖或炸耳 W2-ACG。
     this.pushState();
   }
 

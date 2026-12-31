@@ -19,8 +19,9 @@ export const mpvDestroy: (handle: Object) => void;
 
 export const usbListAudioDevices: () => string;
 export const usbRequestPermission: (deviceName: string) => Promise<string>;
-export const usbOpenExclusive: (deviceName: string, onHidEvent?: (eventJson: string) => void) => string;
-export const usbOpenExclusiveWithFd: (deviceName: string, productName: string, vendorId: number, productId: number, fd: number, onHidEvent?: (eventJson: string) => void) => string;
+export const usbOpenExclusive: (deviceName: string, onHidEvent?: (eventJson: string) => void, claimAc?: boolean) => string;
+export const usbOpenExclusiveWithFd: (deviceName: string, productName: string, vendorId: number, productId: number, fd: number, onHidEvent?: (eventJson: string) => void, claimAc?: boolean) => string;
+export const usbClaimAudioControl: (claim: boolean) => string;
 export const usbStartPcmIsoStream: (fifoPath: string, sampleRate: number, channels: number, bits: number) => string;
 export const usbStopPcmIsoStream: () => string;
 export const usbSetHardwareVolume: (percent: number, muted?: boolean) => string;

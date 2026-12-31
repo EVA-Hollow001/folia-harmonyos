@@ -1,10 +1,10 @@
 {
   "folium": 2,
   "id": "album-wall-ultra",
-  "name": "3D 专辑墙 Ultra",
-  "version": "1.0.0",
-  "author": "Jay Chan · Folia HarmonyOS",
-  "description": "旗舰级 3D 听音画廊：支持圆弧 / CoverFlow 镜像流 / 唱片店翻箱 / 3D 螺旋星环 / 巨幕展墙五形态丝滑变形；突破队列限制直连本地曲库、Navidrome 与歌单；内置镜面反射地板、音频实时呼吸光晕、黑胶+3D可拖拽唱臂、360° CD 宝石盒开盖与封套背面曲目翻转；马良 GPU LRU 纹理池与鸿蒙翻箱微震动。",
+  "name": "Cover Flow 3D 专辑墙",
+  "version": "2.0.0",
+  "author": "Jay Chan · Folia HarmonyOS (port of ashishgogula/coverflow, MIT)",
+  "description": "基于 GitHub 高星开源项目 ashishgogula/coverflow (MIT) 移植的经典 iOS Cover Flow 3D 专辑墙：纯 GPU 弹簧物理 120Hz 零 WebGL 崩溃、镜面倒影、多数据源（队列/本地/Navidrome/歌单）、实时队列同步、搜索排序与黑胶详情页。",
   "client": "client.mjs",
   "permissions": ["playback.control", "playback.queue"],
   "folia": ">=0.8.0"

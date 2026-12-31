@@ -5,6 +5,7 @@ import { useShallow } from 'zustand/react/shallow';
 import { hifiEngine, useHifiEngineStore } from '../../../../../services/hifi/hifiEngine';
 import { useAudioSettingsStore } from '../../../../../stores/useAudioSettingsStore';
 import { useHifiSettingsStore } from '../../../../../stores/useHifiSettingsStore';
+import { invokeOhosUsbDac, useUsbHwVolumeStore } from '../../../../../stores/useUsbHwVolumeStore';
 import type { HifiDevice } from '../../../../../types/hifi';
 import { Button, Group, Row, Select, Toggle } from '../../kit';
 import HifiDsdRows from './HifiDsdRows';
@@ -129,21 +130,7 @@ export const HifiOutputGroup: React.FC = () => {
         };
     }, []);
 
-    const invokeHarmony = async <T,>(action: string, payload?: Record<string, unknown>): Promise<T | null> => {
-        const win = window as unknown as {
-            electron?: { ohosHarmony?: { invoke?: (a: string, p?: Record<string, unknown>) => Promise<T> } };
-            foliaMobile?: { platform?: string; usbDacInvoke?: (a: string, p?: Record<string, unknown>) => Promise<T> };
-        };
-        const desktopFn = win.electron?.ohosHarmony?.invoke;
-        if (desktopFn) {
-            try { return await desktopFn(action, payload); } catch { return null; }
-        }
-        const mobileFn = win.foliaMobile?.platform === 'openharmony-mobile' ? win.foliaMobile.usbDacInvoke : undefined;
-        if (mobileFn) {
-            try { return await mobileFn(action, payload); } catch { return null; }
-        }
-        return null;
-    };
+    const invokeHarmony = invokeOhosUsbDac;
 
     const refreshUsbDac = async () => {
         if (!IS_OHOS || usbRefreshInFlightRef.current) return;
@@ -164,6 +151,8 @@ export const HifiOutputGroup: React.FC = () => {
                 hidKernelRebound?: boolean;
                 hidLastRawHex?: string;
                 acClaimed?: boolean;
+                hasFeatureUnit?: boolean;
+                deviceName?: string;
                 volCurDb?: number;
                 volCurRc?: number;
                 ffReady?: boolean;
@@ -188,13 +177,27 @@ export const HifiOutputGroup: React.FC = () => {
         }
         if (!res || !mountedRef.current) return;
         const dir = res.status?.direct;
+        const nextAcClaimed = Boolean(res.status?.acClaimed);
+        const nextOpen = Boolean(res.status?.open);
+        const nextHasFu = Boolean(res.status?.hasFeatureUnit);
+        const nextDirectEnabled = Boolean(res.status?.directModeEnabled);
+        const nextVolDb = typeof res.status?.volCurRc === 'number' && res.status.volCurRc >= 0 && typeof res.status?.volCurDb === 'number'
+            ? res.status.volCurDb
+            : null;
+        useUsbHwVolumeStore.getState().setUsbHwStatus({
+            active: nextOpen && nextAcClaimed && nextHasFu,
+            acClaimed: nextAcClaimed,
+            directModeEnabled: nextDirectEnabled,
+            deviceName: String(res.status?.deviceName || ''),
+            volCurDb: nextVolDb,
+        });
         setUsbDacState(prev => ({
             ...prev,
             loaded: true,
             devices: Array.isArray(res.list?.devices) ? res.list!.devices! : [],
-            directModeEnabled: Boolean(res.status?.directModeEnabled),
+            directModeEnabled: nextDirectEnabled,
             hidClaimed: Boolean(res.status?.hidClaimed),
-            open: Boolean(res.status?.open),
+            open: nextOpen,
             hidMode: String(res.status?.hidMode || ''),
             hidReadCalls: Number(res.status?.hidReadCalls || 0),
             hidPacketCount: Number(res.status?.hidPacketCount || 0),
@@ -203,10 +206,8 @@ export const HifiOutputGroup: React.FC = () => {
             hidDisconnected: Boolean(res.status?.hidDisconnected),
             hidKernelRebound: Boolean(res.status?.hidKernelRebound),
             hidLastRawHex: String(res.status?.hidLastRawHex || ''),
-            acClaimed: Boolean(res.status?.acClaimed),
-            volCurDb: typeof res.status?.volCurRc === 'number' && res.status.volCurRc >= 0 && typeof res.status?.volCurDb === 'number'
-                ? res.status.volCurDb
-                : null,
+            acClaimed: nextAcClaimed,
+            volCurDb: nextVolDb,
             ffReady: Boolean(res.status?.ffReady),
             ffError: String(res.status?.ffError || ''),
             directState: String(dir?.state || 'idle'),
@@ -423,7 +424,11 @@ export const HifiOutputGroup: React.FC = () => {
                     }
                     usbHint = parts.join(' · ');
                     if (dev.vendorId === 0x2fc6) {
-                        usbHint += '。乐彼 W2 开启 HIDKEY=ON 时，机身音量键控制 Folia 音量、声卡屏幕保持 100 属固件正常机制；需调机身 0~100 硬件音量可在 W2 菜单关闭 HIDKEY';
+                        if (usbDacState.acClaimed) {
+                            usbHint += '。已接管 W2 UAC2 硬件音量（确保 W2 机身菜单 HIDKEY=ON，Folia 音量条与 W2 按键/屏幕 0~100 实时双向同步，且保持比特完美）';
+                        } else {
+                            usbHint += '。当前为鸿蒙共享音频，系统不向 USB 声卡下发硬件音量（W2 屏幕固定 100）；开启下方「USB 硬件直通」即可接管 W2 硬件音量并同步屏幕 0~100';
+                        }
                     }
                 }
                 return (

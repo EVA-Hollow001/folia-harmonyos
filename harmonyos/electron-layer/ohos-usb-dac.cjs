@@ -21,6 +21,7 @@ let lastFallbackDispatch = { action: '', at: 0 };
 let lastAttachAttempt = { deviceName: '', at: 0, failCount: 0 };
 const autoPromptedDevices = new Set();
 let autoPromptInFlight = false;
+let lastHwVolPct = -1;
 
 function prefsPath() {
   try { return path.join(app.getPath('userData'), PREFS_FILE); } catch (_) { return ''; }
@@ -206,6 +207,34 @@ function pushStatusToast(text) {
   } catch (_) {}
 }
 
+function claimAudioControl(claim) {
+  const m = loadNative();
+  if (!m || typeof m.claimAudioControl !== 'function') return { ok: false, error: 'claimAudioControl unavailable' };
+  const res = parseJson(m.claimAudioControl(Boolean(claim)), { ok: false });
+  console.info('[ohos-usb-dac] claimAudioControl(' + Boolean(claim) + ') -> ' + JSON.stringify(res));
+  return res;
+}
+
+function syncCurrentAppVolumeToHw() {
+  try {
+    const win = mainWindow();
+    if (!win || !win.webContents || win.webContents.isDestroyed()) return;
+    win.webContents.executeJavaScript(`(function(){
+      try {
+        var b = window.__foliaNativeHidBridge;
+        if (b && typeof b.getVolume === 'function') return b.getVolume();
+      } catch (e) {}
+      return null;
+    })()`, true).then((v) => {
+      if (v && typeof v.volume === 'number' && Number.isFinite(v.volume)) {
+        const pct = Math.max(0, Math.min(100, Math.round(v.volume * 100)));
+        const r = setHardwareVolume(pct, Boolean(v.muted));
+        console.info('[ohos-usb-dac] syncCurrentAppVolumeToHw(' + pct + '%, muted=' + Boolean(v.muted) + ') -> ' + JSON.stringify(r));
+      }
+    }).catch(() => {});
+  } catch (_) {}
+}
+
 function autoPromptForDevice(devName, productName) {
   if (!devName || autoPromptInFlight || autoPromptedDevices.has(devName)) return false;
   const win = mainWindow();
@@ -309,6 +338,9 @@ function autoAttachAuthorizedHid() {
         lastAttachAttempt = { deviceName: permDev.deviceName, at: now, failCount: lastAttachAttempt.failCount + 1 };
         console.info('[ohos-usb-hid] auto-attach retry backoff #' + lastAttachAttempt.failCount + ' for ' + permDev.deviceName + ': hidClaimed=' + Boolean(res && res.hidClaimed));
       }
+    } else if (directModeEnabled && cur.open && !cur.acClaimed) {
+      const cr = claimAudioControl(true);
+      if (cr && cr.acClaimed) syncCurrentAppVolumeToHw();
     }
   } catch (e) {
     console.warn('[ohos-usb-hid] autoAttach err: ' + String(e));
@@ -428,13 +460,17 @@ function ensureOpen(deviceName) {
     if (permDev) target = permDev.deviceName;
   }
   if (!target) return { ok: false, error: 'no authorized usb dac' };
+  loadPrefs();
   const raw = m.openExclusiveDevice(String(target), (jsonStr) => {
     const evt = parseJson(jsonStr, null);
     if (evt) dispatchHidAction(evt);
-  });
+  }, Boolean(directModeEnabled));
   const res = parseJson(raw, { ok: false });
   if (res && res.ok) {
     lastOpenInfo = (res.alreadyOpen && lastOpenInfo) ? Object.assign({}, lastOpenInfo, res) : res;
+    if (directModeEnabled && res.acClaimed) {
+      syncCurrentAppVolumeToHw();
+    }
   }
   console.info('[ohos-usb-dac] ensureOpen(' + target + ') -> ' + JSON.stringify(res));
   return res;
@@ -551,6 +587,7 @@ async function setDirectEnabled(enabled, deviceName) {
     savePrefs();
     directStop();
     stopDirectStream();
+    claimAudioControl(false);
     if (typeof global.__ohosHifiOnDirectModeChanged === 'function') {
       try { global.__ohosHifiOnDirectModeChanged(false); } catch (_) {}
     }
@@ -565,16 +602,21 @@ async function setDirectEnabled(enabled, deviceName) {
   preferredDeviceName = String(deviceName || perm.deviceName || preferredDeviceName || '');
   directModeEnabled = true;
   savePrefs();
+  const cr = claimAudioControl(true);
+  if (cr && cr.acClaimed) {
+    syncCurrentAppVolumeToHw();
+  }
   if (typeof global.__ohosHifiOnDirectModeChanged === 'function') {
     try { global.__ohosHifiOnDirectModeChanged(true); } catch (_) {}
   }
-  return { ok: true, directModeEnabled: true, permission: perm, status: getStatus() };
+  return { ok: true, directModeEnabled: true, permission: perm, acClaim: cr, status: getStatus() };
 }
 
 function setHardwareVolume(percent, muted) {
   const m = loadNative();
   if (!m || typeof m.setHardwareVolume !== 'function') return { ok: false, error: nativeLoadErr || 'unavailable' };
   const pct = Math.max(0, Math.min(100, Math.round(Number(percent) || 0)));
+  lastHwVolPct = pct;
   const isMuted = typeof muted === 'boolean' ? muted : pct === 0;
   return parseJson(m.setHardwareVolume(pct, isMuted), { ok: false });
 }
@@ -606,7 +648,9 @@ const exportedApi = {
   release,
   setDirectEnabled,
   getStatus,
+  claimAudioControl,
   setHardwareVolume,
+  getLastHwVolPct: () => lastHwVolPct,
   dispatchHidAction,
   installMediaKeyFallback,
   autoPromptIfNeeded,

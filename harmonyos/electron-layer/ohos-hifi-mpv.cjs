@@ -797,10 +797,9 @@ function ohosSpawnMpv(cmd, args, opts) {
               return;
             }
             const mpvVol = Math.max(0, Math.min(150, rawVol));
-            const appPct = Math.max(0, Math.min(100, Math.round(Math.min(100, mpvVol))));
             directCachedMpvVol = mpvVol;
-            directCachedVol = appPct;
-            usbDac.setHardwareVolume(appPct, directCachedMuted);
+            // 不在此处下发 usbDac.setHardwareVolume：mpvSession 在软件音量关闭时固定下发 100，
+            // 会覆盖/炸耳 W2 硬件音量；真实 0..100 线性硬件音量由渲染端 useUsbHwVolumeStore 与 HID 桥统一驱动。
             pushProp('volume', mpvVol);
             reply('success');
             return;
@@ -808,7 +807,11 @@ function ohosSpawnMpv(cmd, args, opts) {
           if (prop === 'mute') {
             const muted = val === true || val === 'yes' || val === 1;
             directCachedMuted = muted;
-            usbDac.setHardwareVolume(directCachedVol, muted);
+            const lastPct = (typeof usbDac.getLastHwVolPct === 'function' && usbDac.getLastHwVolPct() >= 0)
+              ? usbDac.getLastHwVolPct()
+              : directCachedVol;
+            directCachedVol = lastPct;
+            usbDac.setHardwareVolume(lastPct, muted);
             reply('success');
             return;
           }
