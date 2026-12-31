@@ -222,13 +222,15 @@ const FloatingPlayerControls: React.FC<FloatingPlayerControlsProps> = ({
     // 胶囊自己的描边和投影；换按钮的浮层、上方的浮动命令照这个底色做成 capsuleGlass，边沿另用面板那条线。
     const glassBgExpanded = isDaylight ? 'bg-white/60 border border-white/20' : 'bg-black/40 border border-white/5';
     const glassBgCollapsed = isDaylight ? 'bg-white/40 border border-white/20 hover:bg-white/50' : 'bg-black/20 border border-white/5 hover:bg-black/30';
-    // 锐利通透的玻璃微高光描边 + 干净投影（去掉大面积白雾渐变与发灰外光晕）。
+    // 沉浸光感：内高光 + 边缘柔光 + 随主题强调色的外发光；不额外加合成层或 blur。
     const capsuleGlowStyle: React.CSSProperties = isDaylight
         ? {
-            boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.92), inset 0 0 0 0.5px rgba(0,0,0,0.06), 0 8px 24px rgba(15,23,42,0.10)',
+            boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.85), inset 0 -1px 0 rgba(255,255,255,0.25), inset 0 0 0 1px rgba(255,255,255,0.35), 0 10px 30px rgba(15,23,42,0.12), 0 0 24px color-mix(in srgb, var(--text-accent) 18%, transparent)',
+            backgroundImage: 'linear-gradient(180deg, rgba(255,255,255,0.28) 0%, rgba(255,255,255,0) 50%)',
         }
         : {
-            boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.18), inset 0 0 0 0.5px rgba(255,255,255,0.10), 0 10px 28px rgba(0,0,0,0.44)',
+            boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.18), inset 0 -1px 0 rgba(255,255,255,0.05), inset 0 0 0 1px rgba(255,255,255,0.08), 0 12px 32px rgba(0,0,0,0.38), 0 0 28px color-mix(in srgb, var(--text-accent) 24%, transparent)',
+            backgroundImage: 'linear-gradient(180deg, rgba(255,255,255,0.08) 0%, rgba(255,255,255,0) 48%)',
         };
     const trackColor = isDaylight ? 'rgba(0,0,0,0.05)' : 'rgba(255,255,255,0.1)';
     // Button bg logic

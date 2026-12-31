@@ -1,6 +1,7 @@
 import React from 'react';
 import { CircleHelp, ExternalLink, type LucideIcon } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { useOhosSwipeSelect } from '../../../../hooks/useOhosSwipeSelect';
 import { openOutsideLink } from '../../../../utils/system/outsideLink';
 import SettingsSearchField from './SettingsSearchField';
 import type { SettingsNavGroup, SettingsSectionId } from './settingsNavModel';
@@ -35,6 +36,17 @@ export const SettingsSideList: React.FC<SettingsSideListProps> = ({
     showSearch = true,
 }) => {
     const { t } = useTranslation();
+    const { ref: navSwipeRef, bindGlowHost, handlers: navSwipeHandlers } = useOhosSwipeSelect<HTMLElement>({
+        axis: 'y',
+        itemSelector: 'button[data-settings-nav-item]',
+        glowOnly: true,
+        onSelectByEl: (el) => {
+            const id = el.dataset.settingsNavItem;
+            if (!id) return;
+            if (id === 'help') onSelectHelp();
+            else onSelectSection(id as SettingsSectionId);
+        },
+    });
 
     const renderItem = (id: SettingsSectionId | 'help', Icon: LucideIcon, label: string, onSelect: () => void) => {
         const isActive = activeId === id;
@@ -45,8 +57,14 @@ export const SettingsSideList: React.FC<SettingsSideListProps> = ({
                 type="button"
                 aria-current={isActive ? 'page' : undefined}
                 onClick={onSelect}
-                className={`relative z-10 flex h-8 w-full shrink-0 items-center gap-2.5 whitespace-nowrap rounded-lg px-2.5 text-left text-[13px] transition-colors ${isActive ? 'ohos-immersive-pill bg-[var(--st-fill2)] text-[color:var(--st-t1)]' : 'text-[color:var(--st-t2)] hover:bg-[var(--st-fill)]'}`}
+                className={`relative z-10 flex h-8 w-full shrink-0 items-center gap-2.5 whitespace-nowrap rounded-lg px-2.5 text-left text-[13px] transition-colors ${isActive ? 'bg-[color-mix(in_srgb,var(--st-accent)_9%,transparent)] font-medium text-[color:var(--st-t1)]' : 'text-[color:var(--st-t2)] hover:bg-[var(--st-fill)]'}`}
             >
+                {isActive && (
+                    <span
+                        aria-hidden
+                        className="pointer-events-none absolute left-0.5 top-1/2 h-4 w-[3px] -translate-y-1/2 rounded-full bg-[var(--st-accent)]"
+                    />
+                )}
                 <Icon size={16} className={`shrink-0 ${isActive ? '' : 'opacity-70'}`} />
                 <span className="truncate">{label}</span>
             </button>
@@ -63,8 +81,8 @@ export const SettingsSideList: React.FC<SettingsSideListProps> = ({
                     className="shrink-0 px-0.5"
                 />
             )}
-            <div className="relative mt-1 flex min-h-0 flex-1 flex-col">
-                <nav className="relative z-10 flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto overflow-x-hidden px-1.5 py-1.5">
+            <div ref={bindGlowHost} className="ohos-immersive-strip ohos-immersive-clip ohos-immersive-sidebar-shell relative mt-1 flex min-h-0 flex-1 flex-col rounded-xl">
+                <nav ref={navSwipeRef} {...navSwipeHandlers} className="relative z-10 flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto overflow-x-hidden px-1.5 py-1.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
                     {groups.map(group => (
                         <div key={group.id} className="flex flex-col gap-0.5">
                             <div className="block px-2.5 pb-1 pt-3 text-xs leading-[18px] text-[color:var(--st-t3)]">

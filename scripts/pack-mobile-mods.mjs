@@ -18,7 +18,7 @@ const TARGET_DIRS = [
   'e:\\folia oh\\folia-mobile-arkui\\entry\\src\\main\\resources\\rawfile\\mobile-mods',
 ];
 
-const BUNDLE_VERSION = '2026-12-31-build250-v1';
+const BUNDLE_VERSION = '2026-12-31-build251-v1';
 const LEGACY_PERMISSION_MAP = {
   'ui.stage': 'stageLayers',
   'runtime.playback': 'playback.read',

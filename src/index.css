@@ -465,14 +465,14 @@ html[data-click-through='active'] body .click-through-interactive * {
 
 /* 鸿蒙原生沉浸光感选项条与弹性高亮胶囊（默认令牌挂在 :root，确保祖先 ohosImmersiveTokens(isDaylight) 正常继承而不被子级覆写） */
 :root {
-    --ohos-glow-tint: color-mix(in srgb, var(--st-accent, var(--text-accent, #ffffff)) 58%, #ffffff);
+    --ohos-glow-tint: color-mix(in srgb, var(--st-accent, var(--text-accent, #ffffff)) 55%, #ffffff);
     --ohos-glow-blend: screen;
-    --ohos-glow-fill: color-mix(in srgb, var(--ohos-glow-tint) 16%, transparent);
-    --ohos-glow-mid: color-mix(in srgb, var(--ohos-glow-tint) 4%, transparent);
-    --ohos-glow-edge: color-mix(in srgb, var(--ohos-glow-tint) 82%, transparent);
-    --ohos-glow-line: color-mix(in srgb, var(--ohos-glow-tint) 88%, transparent);
-    --ohos-pill-shadow: 0 1px 2px rgba(0, 0, 0, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.22), inset 0 0 0 0.5px rgba(255, 255, 255, 0.12);
-    --ohos-pill-scrub-shadow: 0 1px 2px rgba(0, 0, 0, 0.30), inset 0 1px 0 rgba(255, 255, 255, 0.38), inset 0 0 0 1px color-mix(in srgb, var(--ohos-glow-tint) 44%, transparent);
+    --ohos-glow-fill: color-mix(in srgb, var(--ohos-glow-tint) 18%, transparent);
+    --ohos-glow-mid: color-mix(in srgb, var(--ohos-glow-tint) 6%, transparent);
+    --ohos-glow-edge: color-mix(in srgb, var(--ohos-glow-tint) 78%, transparent);
+    --ohos-glow-line: color-mix(in srgb, var(--ohos-glow-tint) 86%, transparent);
+    --ohos-pill-shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
+    --ohos-pill-scrub-shadow: 0 2px 6px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.34), inset 0 0 0 1px color-mix(in srgb, var(--ohos-glow-tint) 42%, transparent);
 }
 
 @layer components {
@@ -499,12 +499,21 @@ html[data-click-through='active'] body .click-through-interactive * {
         mix-blend-mode: var(--ohos-glow-blend, screen);
         transition: opacity 200ms ease;
         background: radial-gradient(
-            76px 30px at var(--ohos-glow-x) var(--ohos-glow-y),
+            128px 52px at var(--ohos-glow-x) var(--ohos-glow-y),
             var(--ohos-glow-fill) 0%,
-            var(--ohos-glow-mid) 36%,
-            transparent 64%
+            var(--ohos-glow-mid) 42%,
+            transparent 74%
         );
         z-index: 0;
+    }
+
+    .ohos-immersive-sidebar-shell::before {
+        background: radial-gradient(
+            148px 96px at var(--ohos-glow-x) var(--ohos-glow-y),
+            var(--ohos-glow-fill) 0%,
+            var(--ohos-glow-mid) 44%,
+            transparent 76%
+        );
     }
 
     /* 真实鸿蒙 PointLight 1px 随动流光描边：使用 border-box + padding-box 差集，避免 content-box XOR 在圆角处出现直角切割 */
@@ -518,10 +527,10 @@ html[data-click-through='active'] body .click-through-interactive * {
         opacity: var(--ohos-glow-opacity);
         transition: opacity 200ms ease;
         background: radial-gradient(
-            84px circle at var(--ohos-glow-x) var(--ohos-glow-y),
+            112px circle at var(--ohos-glow-x) var(--ohos-glow-y),
             var(--ohos-glow-edge) 0%,
-            color-mix(in srgb, var(--ohos-glow-edge) 32%, transparent) 42%,
-            transparent 68%
+            color-mix(in srgb, var(--ohos-glow-edge) 32%, transparent) 44%,
+            transparent 72%
         ) border-box;
         background-origin: border-box;
         background-clip: border-box;
@@ -534,18 +543,34 @@ html[data-click-through='active'] body .click-through-interactive * {
 
     [data-ohos-scrubbing="true"].ohos-immersive-clip::after {
         background: radial-gradient(
-            108px circle at var(--ohos-glow-x) var(--ohos-glow-y),
+            144px circle at var(--ohos-glow-x) var(--ohos-glow-y),
             var(--ohos-glow-edge) 0%,
-            color-mix(in srgb, var(--ohos-glow-edge) 38%, transparent) 46%,
-            transparent 72%
+            color-mix(in srgb, var(--ohos-glow-edge) 38%, transparent) 48%,
+            transparent 74%
         ) border-box;
         background-origin: border-box;
         background-clip: border-box;
     }
 
-    /* 无底槽/下划线文字页签条：仅保留底部 2px 随动聚光带，不做矩形裁切的径向雾面 */
+    /* 无底槽/下划线文字页签条：底部锚定柔光晕 + 2px 随动流光带 */
     .ohos-immersive-underline {
         overflow: hidden;
+    }
+
+    .ohos-immersive-underline::before {
+        content: '';
+        position: absolute;
+        inset: 0;
+        pointer-events: none;
+        opacity: var(--ohos-glow-opacity);
+        mix-blend-mode: var(--ohos-glow-blend, screen);
+        transition: opacity 200ms ease;
+        background: radial-gradient(
+            96px 26px at var(--ohos-glow-x) 100%,
+            var(--ohos-glow-fill) 0%,
+            transparent 78%
+        );
+        z-index: 0;
     }
 
     .ohos-immersive-underline::after {
@@ -560,9 +585,9 @@ html[data-click-through='active'] body .click-through-interactive * {
         mix-blend-mode: var(--ohos-glow-blend, screen);
         transition: opacity 200ms ease;
         background: radial-gradient(
-            68px 4px at var(--ohos-glow-x) 50%,
+            88px 6px at var(--ohos-glow-x) 50%,
             var(--ohos-glow-line) 0%,
-            transparent 72%
+            transparent 76%
         );
         z-index: 20;
     }
@@ -579,6 +604,7 @@ html[data-click-through='active'] body .click-through-interactive * {
 
     :root[data-reduce-motion~='uiMicroMotion'] .ohos-immersive-clip::before,
     :root[data-reduce-motion~='uiMicroMotion'] .ohos-immersive-clip::after,
+    :root[data-reduce-motion~='uiMicroMotion'] .ohos-immersive-underline::before,
     :root[data-reduce-motion~='uiMicroMotion'] .ohos-immersive-underline::after {
         display: none;
     }
