@@ -15,6 +15,7 @@ import { omni } from '../../../../services/onlineMusic/omni';
 import { useGridViewSettingsStore } from '../../../../stores/useGridViewSettingsStore';
 import { useHomeLayoutSettingsStore, type StartupHomeTab } from '../../../../stores/useHomeLayoutSettingsStore';
 import { useLibraryStore } from '../../../../stores/useLibraryStore';
+import { usePlayerChromeSettingsStore } from '../../../../stores/usePlayerChromeSettingsStore';
 import { useOnlineProviderAccountStore } from '../../../../stores/useOnlineProviderAccountStore';
 import { setStatusMessage } from '../../../../stores/useStatusMessageStore';
 import { SCRATCHPAD_HANDLE_STYLE_LABEL_KEYS, SCRATCHPAD_HANDLE_STYLES, useScratchpadSettingsStore } from '../../../../stores/useScratchpadSettingsStore';
@@ -83,6 +84,8 @@ const HomePage: React.FC = () => {
     const activeSuiteId = useActiveLibrarySuiteId();
     const isGridActive = useIsGridLibraryActive();
     const navidromeEnabled = useLibraryStore(state => state.navidromeEnabled);
+    const autoHideHomeBar = usePlayerChromeSettingsStore(state => state.autoHideHomeProgressBar);
+    const setAutoHideHomeBar = usePlayerChromeSettingsStore(state => state.handleToggleAutoHideHomeProgressBar);
     const modHomeEntries = useFoliumRegistryEntries(homeTabsRegistry);
     const [splashCfg, setSplashCfg] = React.useState<SplashCustomization>(() => readSplashCustomization());
     const fileInputRef = React.useRef<HTMLInputElement | null>(null);
@@ -305,6 +308,12 @@ const HomePage: React.FC = () => {
                             </div>
                         </Reveal>
                     </div>
+                </Row>
+                <Row
+                    label={t('options.autoHideHomeProgressBar')}
+                    hint={t('options.autoHideHomeProgressBarDesc')}
+                >
+                    <Toggle checked={autoHideHomeBar} onChange={setAutoHideHomeBar} />
                 </Row>
                 {/* The home tabs come in two levels, and so do these: the first row is the groups that can be hidden (the
                     online group goes when all of its pages are off, Navidrome follows its own switch), the second the

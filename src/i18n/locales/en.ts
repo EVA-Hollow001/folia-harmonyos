@@ -3527,6 +3527,8 @@ export default {
     "nativeBlurBackgroundNotice": "Native glassmorphism blur is enabled; lyrics animation background settings are currently overridden.",
     "autoHidePlayerChrome": "Auto-hide player controls",
     "autoHidePlayerChromeDesc": "When enabled, the player progress bar and right side buttons will automatically hide when the mouse leaves the window for more than 3 seconds.",
+    "autoHideHomeProgressBar": "Auto-hide bottom bar on Home & Mods",
+    "autoHideHomeProgressBarDesc": "Automatically hide the floating bottom player bar after a pause on Home and mod tabs such as Cover Flow 3D; move near the bottom edge or tap the bottom indicator pill to reveal it.",
     "autoHideCursorWithPlayerChrome": "Hide the cursor as well",
     "autoHideCursorWithPlayerChromeDesc": "Once the controls are hidden, the mouse pointer goes away with them and comes back on the next mouse move. Turn this off to auto-hide the controls but keep the pointer.",
     "hideCursorWhenIdle": "Hide the cursor when idle",

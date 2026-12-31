@@ -22,6 +22,7 @@ let lastAttachAttempt = { deviceName: '', at: 0, failCount: 0 };
 const autoPromptedDevices = new Set();
 let autoPromptInFlight = false;
 let lastHwVolPct = -1;
+let acYieldedForWeb = false;
 
 function prefsPath() {
   try { return path.join(app.getPath('userData'), PREFS_FILE); } catch (_) { return ''; }
@@ -207,11 +208,21 @@ function pushStatusToast(text) {
   } catch (_) {}
 }
 
-function claimAudioControl(claim) {
+function claimAudioControl(claim, opts) {
+  const want = Boolean(claim);
+  const forWeb = Boolean(opts && opts.forWeb);
+  if (!want && forWeb) {
+    acYieldedForWeb = true;
+  } else if (want) {
+    acYieldedForWeb = false;
+  }
   const m = loadNative();
   if (!m || typeof m.claimAudioControl !== 'function') return { ok: false, error: 'claimAudioControl unavailable' };
-  const res = parseJson(m.claimAudioControl(Boolean(claim)), { ok: false });
-  console.info('[ohos-usb-dac] claimAudioControl(' + Boolean(claim) + ') -> ' + JSON.stringify(res));
+  const res = parseJson(m.claimAudioControl(want), { ok: false });
+  console.info('[ohos-usb-dac] claimAudioControl(' + want + ', forWeb=' + forWeb + ') -> ' + JSON.stringify(res));
+  if (want && res && res.acClaimed) {
+    syncCurrentAppVolumeToHw();
+  }
   return res;
 }
 
@@ -338,7 +349,7 @@ function autoAttachAuthorizedHid() {
         lastAttachAttempt = { deviceName: permDev.deviceName, at: now, failCount: lastAttachAttempt.failCount + 1 };
         console.info('[ohos-usb-hid] auto-attach retry backoff #' + lastAttachAttempt.failCount + ' for ' + permDev.deviceName + ': hidClaimed=' + Boolean(res && res.hidClaimed));
       }
-    } else if (directModeEnabled && cur.open && !cur.acClaimed) {
+    } else if (directModeEnabled && !acYieldedForWeb && cur.open && !cur.acClaimed) {
       const cr = claimAudioControl(true);
       if (cr && cr.acClaimed) syncCurrentAppVolumeToHw();
     }
@@ -498,6 +509,7 @@ function stopDirectStream() {
 
 function release(opts) {
   const keepDirectPref = Boolean(opts && opts.keepDirectPref);
+  acYieldedForWeb = false;
   if (!keepDirectPref) {
     directModeEnabled = false;
     savePrefs();
@@ -583,6 +595,7 @@ function isDirectReady() {
 async function setDirectEnabled(enabled, deviceName) {
   loadPrefs();
   if (!enabled) {
+    acYieldedForWeb = false;
     directModeEnabled = false;
     savePrefs();
     directStop();
@@ -600,6 +613,7 @@ async function setDirectEnabled(enabled, deviceName) {
     return { ok: false, directModeEnabled: false, permission: perm, error: (perm && perm.error) || '未获得 USB 设备访问授权' };
   }
   preferredDeviceName = String(deviceName || perm.deviceName || preferredDeviceName || '');
+  acYieldedForWeb = false;
   directModeEnabled = true;
   savePrefs();
   const cr = claimAudioControl(true);

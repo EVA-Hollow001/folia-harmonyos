@@ -63,7 +63,10 @@ export const Row: React.FC<RowProps> = ({ option, label, notice, hint, note, sub
     const [noteOpen, setNoteOpen] = useState(false);
     const linkRef = useRef<HTMLButtonElement>(null);
     const id = useId();
-    const text = option ? t(option.labelKey) : label;
+    const translatedOption = option ? t(option.labelKey) : undefined;
+    const text = option
+        ? (translatedOption && translatedOption !== option.labelKey ? translatedOption : (label ?? translatedOption))
+        : label;
     const isLink = Boolean(onClick);
     const notHere = Boolean(desktopOnly) && !isDesktopApp();
     const disabled = disabledByPage || notHere;

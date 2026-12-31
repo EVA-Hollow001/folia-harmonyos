@@ -228,6 +228,9 @@ struct ExclusiveState {
     std::atomic<bool> acClaimed{false};
     std::atomic<bool> asClaimed{false};
     std::atomic<bool> acKernelBusy{false};
+    std::atomic<int> acClaimErrno{0};
+    std::atomic<int> lastSetVolRc{-999};
+    std::atomic<int> lastSetVolErrno{0};
     int activeAsInterface = -1;
     int activeAltSetting = 0;
     uint32_t activeSampleRate = 0;
@@ -978,6 +981,7 @@ bool EnsureAcClaimedLocked(bool requeryRange) {
     if (DisconnectAndClaim(g_st.fd, static_cast<unsigned int>(g_st.acInterface)) == 0) {
         g_st.acClaimed.store(true);
         g_st.acKernelBusy.store(false);
+        g_st.acClaimErrno.store(0);
         if (requeryRange) {
             QuerySampleRates(g_st.fd, g_st);
             QueryFeatureUnitVolumeRange(g_st.fd, g_st);
@@ -985,6 +989,7 @@ bool EnsureAcClaimedLocked(bool requeryRange) {
         return true;
     }
     int e = errno;
+    g_st.acClaimErrno.store(e);
     if (e == EBUSY || e == EACCES || e == EPERM) {
         g_st.acKernelBusy.store(true);
     }
@@ -1756,7 +1761,7 @@ bool ApplyHwVolumeLocked(int percent, bool hasMutedArg, bool muted, int& rcMaste
             }
         }
     }
-    int16_t dbVal = static_cast<int16_t>(0x8000);
+    int16_t dbVal = (g_st.vendorId == 0x2fc6 || g_st.volMinDb < 0) ? g_st.volMinDb : static_cast<int16_t>(0x8000);
     if (percent > 0 && g_st.volMaxDb > g_st.volMinDb) {
         int32_t span = static_cast<int32_t>(g_st.volMaxDb) - static_cast<int32_t>(g_st.volMinDb);
         int32_t raw = static_cast<int32_t>(g_st.volMinDb) + (span * static_cast<int32_t>(percent)) / 100;
@@ -1980,7 +1985,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
     bool claimedAcHere = false;
     bool claimedAsHere = false;
 
-    auto releaseAudioIfaces = [&] {
+    auto releaseAudioIfaces = [&](bool forceReleaseAc) {
         if (fd >= 0 && claimedAsHere) {
             struct usbdevfs_setinterface si;
             si.interface = static_cast<unsigned int>(chosen.ifaceId);
@@ -1988,7 +1993,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
             ioctl(fd, USBDEVFS_SETINTERFACE, &si);
             ReleaseIface(fd, chosen.ifaceId, true);
         }
-        bool keepAc = g_st.keepAcClaimed.load();
+        bool keepAc = !forceReleaseAc && g_st.keepAcClaimed.load();
         if (!keepAc && fd >= 0 && claimedAcHere && acIface >= 0) {
             ReleaseIface(fd, acIface, true);
         }
@@ -2055,8 +2060,10 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
             claimedAcHere = true;
             g_st.acClaimed.store(true);
             g_st.acKernelBusy.store(false);
+            g_st.acClaimErrno.store(0);
         } else {
             int e = errno;
+            g_st.acClaimErrno.store(e);
             SetDirectDiag("failed", "claim AC iface failed errno=" + std::to_string(e) + " (" + strerror(e) + ")");
             cleanupFf();
             maybeRestartHid();
@@ -2093,7 +2100,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
             int e = errno;
             SetDirectDiag("failed", "SETINTERFACE alt=" + std::to_string(chosen.altSetting) + " errno=" + std::to_string(e));
             cleanupFf();
-            releaseAudioIfaces();
+            releaseAudioIfaces(true);
             maybeRestartHid();
             return;
         }
@@ -2123,10 +2130,23 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
         } else if (sRc >= 4) {
             lockedSr = static_cast<uint32_t>(inSr);
         }
+        if (sRc >= 4 && lockedSr != static_cast<uint32_t>(inSr)) {
+            usleep(25000);
+            memset(rb, 0, sizeof(rb));
+            gRc = UsbControl(fd, 0xA1, 0x01, 0x0100, wIndex, rb, 4, 200);
+            if (gRc >= 4) {
+                lockedSr = static_cast<uint32_t>(rb[0])
+                    | (static_cast<uint32_t>(rb[1]) << 8)
+                    | (static_cast<uint32_t>(rb[2]) << 16)
+                    | (static_cast<uint32_t>(rb[3]) << 24);
+            } else {
+                lockedSr = static_cast<uint32_t>(inSr);
+            }
+        }
         if (lockedSr != static_cast<uint32_t>(inSr)) {
             SetDirectDiag("failed", "UAC2 clock lock mismatch: want=" + std::to_string(inSr) + " got=" + std::to_string(lockedSr) + " setRc=" + std::to_string(sRc) + " getRc=" + std::to_string(gRc));
             cleanupFf();
-            releaseAudioIfaces();
+            releaseAudioIfaces(true);
             maybeRestartHid();
             return;
         }
@@ -2140,7 +2160,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
         if (sRc < 0) {
             SetDirectDiag("failed", "UAC1 endpoint clock set failed rc=" + std::to_string(sRc));
             cleanupFf();
-            releaseAudioIfaces();
+            releaseAudioIfaces(true);
             maybeRestartHid();
             return;
         }
@@ -2204,7 +2224,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
             int pct = std::max(0, std::min(100, cachedVolPct));
             uint8_t muteByte = cachedVolMuted ? 1 : 0;
             UsbControl(fd, 0x21, 0x01, 0x0100, fuIdx, &muteByte, 1, 80);
-            int16_t dbVal = static_cast<int16_t>(0x8000);
+            int16_t dbVal = (g_st.vendorId == 0x2fc6 || qMin < 0) ? qMin : static_cast<int16_t>(0x8000);
             if (pct > 0 && qMax > qMin) {
                 int32_t span = static_cast<int32_t>(qMax) - static_cast<int32_t>(qMin);
                 int32_t raw = static_cast<int32_t>(qMin) + (span * pct) / 100;
@@ -2282,7 +2302,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
         if (!pkt || !frame) {
             SetDirectDiag("failed", "av_packet_alloc/av_frame_alloc failed");
             cleanupFf();
-            releaseAudioIfaces();
+            releaseAudioIfaces(true);
             maybeRestartHid();
             return;
         }
@@ -2377,7 +2397,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
             g_direct.ring.Abort();
             if (decThread.joinable()) decThread.join();
             cleanupFf();
-            releaseAudioIfaces();
+            releaseAudioIfaces(false);
             maybeRestartHid();
             return;
         }
@@ -2645,7 +2665,12 @@ stream_done:
         g_direct.ring.Abort();
         if (decThread.joinable()) decThread.join();
         cleanupFf();
-        releaseAudioIfaces();
+        bool failedExit = false;
+        {
+            std::lock_guard<std::mutex> lk(g_direct.mu);
+            failedExit = (g_direct.state == "failed");
+        }
+        releaseAudioIfaces(failedExit);
         {
             std::lock_guard<std::mutex> lk(g_direct.mu);
             if (g_direct.state == "playing" || g_direct.state == "starting") {
@@ -2685,6 +2710,9 @@ void CloseExclusiveLocked() {
     g_st.acClaimed.store(false);
     g_st.asClaimed.store(false);
     g_st.acKernelBusy.store(false);
+    g_st.acClaimErrno.store(0);
+    g_st.lastSetVolRc.store(-999);
+    g_st.lastSetVolErrno.store(0);
     g_st.hidCandidates.clear();
     g_st.hidInterface = -1;
     g_st.hidEp = 0;
@@ -3196,13 +3224,13 @@ std::string FinishOpenExclusiveLocked(napi_env env, napi_value jsHidCb, const st
         g_st.hidMappings = std::move(chosenMappings);
         g_st.hidClaimed.store(true);
         SetHidMode("starting");
+        // Best-effort SET_IDLE(0,0) AFTER GET_DESCRIPTOR(0x2200), then proven-working non-fatal GET_REPORT warm-up
         int idleRc = UsbControl(fd, 0x21, 0x0A, 0x0000, static_cast<uint16_t>(g_st.hidInterface), nullptr, 0, 100);
         g_st.hidSetIdleRc.store(idleRc);
-        {
-            unsigned int epArg = g_st.hidEp;
-            ioctl(fd, USBDEVFS_CLEAR_HALT, &epArg);
-        }
-        g_st.hidGetReportRc.store(0);
+        uint8_t probeBuf[16] = {0};
+        uint16_t probeLen = static_cast<uint16_t>(std::min<uint16_t>(g_st.hidMaxPacket > 0 ? g_st.hidMaxPacket : 8, sizeof(probeBuf)));
+        int grRc = UsbControl(fd, 0xA1, 0x01, 0x0100, static_cast<uint16_t>(g_st.hidInterface), probeBuf, probeLen, 100);
+        g_st.hidGetReportRc.store(grRc);
 
         if (jsHidCb) {
             napi_valuetype vt = napi_undefined;
@@ -3644,6 +3672,7 @@ napi_value ClaimAudioControl(napi_env env, napi_callback_info info) {
     std::ostringstream o;
     o << "{\"ok\":" << (ok ? "true" : "false")
       << ",\"acClaimed\":" << (g_st.acClaimed.load() ? "true" : "false")
+      << ",\"acClaimErrno\":" << g_st.acClaimErrno.load()
       << ",\"volMinDb\":" << static_cast<int>(g_st.volMinDb)
       << ",\"volMaxDb\":" << static_cast<int>(g_st.volMaxDb)
       << ",\"volResDb\":" << static_cast<int>(g_st.volResDb)
@@ -3685,8 +3714,12 @@ napi_value SetHardwareVolume(napi_env env, napi_callback_info info) {
         g_st.cachedVolPercent = static_cast<int>(percent);
         g_st.cachedVolMuted = muted;
         g_st.hasCachedVol = true;
+        int ce = g_st.acClaimErrno.load();
+        g_st.lastSetVolRc.store(-1);
+        g_st.lastSetVolErrno.store(ce != 0 ? ce : EBUSY);
         std::ostringstream o;
-        o << "{\"ok\":false,\"supported\":true,\"acClaimed\":false,\"reason\":\"ac_owned_by_kernel\",\"percent\":"
+        o << "{\"ok\":false,\"supported\":true,\"acClaimed\":false,\"acClaimErrno\":" << ce
+          << ",\"reason\":\"ac_owned_by_kernel\",\"percent\":"
           << percent << ",\"muted\":" << (muted ? "true" : "false") << "}";
         return MakeString(env, o.str());
     }
@@ -3694,6 +3727,8 @@ napi_value SetHardwareVolume(napi_env env, napi_callback_info info) {
     int rcMaster = -1, errnoMaster = 0, rcMute = 0, errnoMute = 0;
     int16_t dbVal = 0;
     bool ok = ApplyHwVolumeLocked(static_cast<int>(percent), hasMutedArg || prevMuted, muted, rcMaster, errnoMaster, rcMute, errnoMute, dbVal);
+    g_st.lastSetVolRc.store(rcMaster);
+    g_st.lastSetVolErrno.store(errnoMaster);
     g_st.cachedVolPercent = static_cast<int>(percent);
     g_st.cachedVolMuted = muted;
     g_st.hasCachedVol = true;
@@ -3701,6 +3736,7 @@ napi_value SetHardwareVolume(napi_env env, napi_callback_info info) {
     o << "{\"ok\":" << (ok ? "true" : "false")
       << ",\"supported\":true"
       << ",\"acClaimed\":" << (g_st.acClaimed.load() ? "true" : "false")
+      << ",\"acClaimErrno\":" << g_st.acClaimErrno.load()
       << ",\"keepAcClaimed\":" << (g_st.keepAcClaimed.load() ? "true" : "false")
       << ",\"reason\":\"" << ((!ok && !g_st.acClaimed.load()) ? "ac_owned_by_kernel" : "") << "\""
       << ",\"dbVal\":" << static_cast<int>(dbVal)
@@ -3883,6 +3919,9 @@ napi_value GetStatus(napi_env env, napi_callback_info) {
       << ",\"hasFeatureUnit\":" << (g_st.featureUnitId != 0 ? "true" : "false")
       << ",\"featureUnitId\":" << static_cast<int>(g_st.featureUnitId)
       << ",\"acClaimed\":" << (g_st.acClaimed.load() ? "true" : "false")
+      << ",\"acClaimErrno\":" << g_st.acClaimErrno.load()
+      << ",\"lastSetVolRc\":" << g_st.lastSetVolRc.load()
+      << ",\"lastSetVolErrno\":" << g_st.lastSetVolErrno.load()
       << ",\"keepAcClaimed\":" << (g_st.keepAcClaimed.load() ? "true" : "false")
       << ",\"volMinDb\":" << static_cast<int>(g_st.volMinDb)
       << ",\"volMaxDb\":" << static_cast<int>(g_st.volMaxDb)

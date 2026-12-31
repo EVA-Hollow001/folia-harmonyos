@@ -349,12 +349,17 @@ async function handleAction(action, payload) {
       const dac = global.__ohosUsbDac || require('./ohos-usb-dac.cjs');
       return dac.release();
     }
+    case 'usbDacClaimAudioControl': {
+      const dac = global.__ohosUsbDac || require('./ohos-usb-dac.cjs');
+      return dac.claimAudioControl(Boolean(p.claim), { forWeb: Boolean(p.forWeb) });
+    }
     case 'usbDacSetHardwareVolume': {
       const dac = global.__ohosUsbDac || require('./ohos-usb-dac.cjs');
       const pct = Number(p.percent !== undefined ? p.percent : 100);
       const muted = typeof p.muted === 'boolean' ? p.muted : pct <= 0;
       const hw = typeof dac.setHardwareVolume === 'function' ? dac.setHardwareVolume(pct, muted) : { ok: false };
       if (!hw || !hw.ok) {
+        console.warn('[ohos-usb-dac] setHardwareVolume(' + pct + ', muted=' + muted + ') -> ' + JSON.stringify(hw));
         if (typeof global.__ohosHifiSetLiveVolume === 'function') {
           return { ok: true, via: 'mpv-live', hw, mpv: global.__ohosHifiSetLiveVolume(pct, muted) };
         }

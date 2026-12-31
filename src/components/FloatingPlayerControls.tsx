@@ -771,7 +771,7 @@ const FloatingPlayerControls: React.FC<FloatingPlayerControlsProps> = ({
             >
                 <div
                     ref={hoverAreaRef}
-                    className="pointer-events-auto relative w-full flex justify-center"
+                    className={`${isHidden || isMorphedIntoPalette ? 'pointer-events-none' : 'pointer-events-auto'} relative w-full flex justify-center`}
                     onMouseEnter={handleMouseEnter}
                     onMouseLeave={handleMouseLeave}
                     onPointerEnter={noteHoverPointer}

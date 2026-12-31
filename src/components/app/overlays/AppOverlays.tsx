@@ -148,7 +148,18 @@ const AppOverlays: React.FC<AppOverlaysProps> = ({ model }) => {
             set: (enable: boolean) => setAutoHideHomeProgressBar(Boolean(enable)),
             isHidden: () => isHomeBarHidden,
         };
+        const onToggleEvent = (ev: Event) => {
+            const detail = (ev as CustomEvent<{ enable?: boolean }>).detail;
+            const next = typeof detail?.enable === 'boolean'
+                ? detail.enable
+                : !usePlayerChromeSettingsStore.getState().autoHideHomeProgressBar;
+            setAutoHideHomeProgressBar(next);
+        };
+        window.addEventListener('folia:toggle-home-bar-autohide', onToggleEvent);
         window.dispatchEvent(new CustomEvent('folia:home-bar-state'));
+        return () => {
+            window.removeEventListener('folia:toggle-home-bar-autohide', onToggleEvent);
+        };
     }, [autoHideHomeProgressBar, barActiveOnHome, isCompact, isHomeBarHidden, playerBottomBarOffset, setAutoHideHomeProgressBar]);
 
     // 紧凑档里卡片在胶囊左端；胶囊不在（播放页关掉了进度条、Lattice 上当前歌海报盖着）时卡片退回宽屏的样子，

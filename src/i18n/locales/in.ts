@@ -3523,6 +3523,8 @@ export default {
     "nativeBlurBackgroundNotice": "Blur glassmorphism asli diaktifkan; pengaturan latar belakang animasi lirik saat ini ditimpa.",
     "autoHidePlayerChrome": "Sembunyikan otomatis kontrol pemutar",
     "autoHidePlayerChromeDesc": "Saat diaktifkan, bilah progres pemutar dan tombol sisi kanan akan otomatis tersembunyi saat mouse meninggalkan jendela lebih dari 3 detik.",
+    "autoHideHomeProgressBar": "Sembunyikan otomatis bilah bawah di Beranda & Mod",
+    "autoHideHomeProgressBarDesc": "Otomatis menyembunyikan bilah pemutar bawah mengambang saat diam di Beranda dan tab mod seperti Cover Flow 3D; arahkan ke tepi bawah atau ketuk indikator bawah untuk menampilkannya.",
     "autoHideCursorWithPlayerChrome": "Sembunyikan kursor juga",
     "autoHideCursorWithPlayerChromeDesc": "Setelah kontrol tersembunyi, penunjuk tetikus ikut menghilang dan muncul lagi begitu tetikus digerakkan. Matikan untuk tetap menampilkan penunjuk.",
     "hideCursorWhenIdle": "Sembunyikan kursor saat diam",

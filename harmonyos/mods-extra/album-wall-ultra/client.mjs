@@ -884,6 +884,7 @@ function mountCoverFlow(folium, container) {
       <div class="awu-tools">
         <button class="awu-ico" id="awu-btn-search" title="搜索专辑 / 艺人">⌕</button>
         <button class="awu-ico" id="awu-btn-rand" title="随机跳转">⚄</button>
+        <button class="awu-ico" id="awu-btn-autohide-bar" title="自动隐藏底部播放条">⇳</button>
         <button class="awu-ico" id="awu-btn-cfg" title="Cover Flow 设置">⚙</button>
         <button class="awu-ico" id="awu-btn-fs" title="全屏 (F3)">⛶</button>
       </div>
@@ -1063,13 +1064,36 @@ function mountCoverFlow(folium, container) {
     toastTimer = setTimeout(() => toastEl.classList.remove('show'), 1800);
   }
 
-  function syncAutoHideBarUi() {
+  function readAutoHideBarEnabled() {
     const api = window.__foliaHomeBarAutoHide;
+    if (api && typeof api.get === 'function') {
+      return Boolean(api.get());
+    }
+    try { return localStorage.getItem('auto_hide_home_progress_bar') === 'true'; } catch { return false; }
+  }
+
+  function toggleAutoHideBar() {
+    const next = !readAutoHideBarEnabled();
+    const api = window.__foliaHomeBarAutoHide;
+    if (api && typeof api.set === 'function') {
+      api.set(next);
+    } else {
+      try { localStorage.setItem('auto_hide_home_progress_bar', next ? 'true' : 'false'); } catch {}
+      window.dispatchEvent(new CustomEvent('folia:toggle-home-bar-autohide', { detail: { enable: next } }));
+    }
+    syncAutoHideBarUi();
+    showToast(next ? '已开启底部进度条自动隐藏' : '已关闭底部进度条自动隐藏');
+    measure();
+  }
+
+  function syncAutoHideBarUi() {
+    const on = readAutoHideBarEnabled();
     const row = $('#awu-row-autohide-bar');
     const sw = $('#awu-sw-autohide-bar');
-    if (!row || !sw) return;
-    row.style.display = api ? 'flex' : 'none';
-    sw.classList.toggle('on', Boolean(api && typeof api.get === 'function' && api.get()));
+    const btn = $('#awu-btn-autohide-bar');
+    if (row) row.style.display = 'flex';
+    if (sw) sw.classList.toggle('on', on);
+    if (btn) btn.classList.toggle('on', on);
   }
 
   function syncUiControls() {
@@ -1603,12 +1627,13 @@ function mountCoverFlow(folium, container) {
   });
   const autoHideRow = $('#awu-row-autohide-bar');
   if (autoHideRow) {
-    autoHideRow.addEventListener('click', () => {
-      const api = window.__foliaHomeBarAutoHide;
-      if (!api || typeof api.get !== 'function' || typeof api.set !== 'function') return;
-      api.set(!api.get());
-      syncAutoHideBarUi();
-      measure();
+    autoHideRow.addEventListener('click', toggleAutoHideBar);
+  }
+  const autoHideBtn = $('#awu-btn-autohide-bar');
+  if (autoHideBtn) {
+    autoHideBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      toggleAutoHideBar();
     });
   }
   const onHomeBarState = () => {

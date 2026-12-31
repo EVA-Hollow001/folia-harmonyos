@@ -3527,6 +3527,8 @@ export default {
     "nativeBlurBackgroundNotice": "当前已开启原生毛玻璃背景，背景设置无效",
     "autoHidePlayerChrome": "自动隐藏控制栏",
     "autoHidePlayerChromeDesc": "开启后，自动隐藏播放页的进度条和右侧按钮。",
+    "autoHideHomeProgressBar": "首页与模组页自动隐藏底部进度条",
+    "autoHideHomeProgressBarDesc": "在首页及 Cover Flow 3D 专辑墙等模组页空闲时自动收起底部悬浮播放条；移至屏幕底部或轻触底部微条即可唤出。",
     "autoHideCursorWithPlayerChrome": "同时隐藏鼠标指针",
     "autoHideCursorWithPlayerChromeDesc": "控制栏收起后鼠标指针一起消失，移动鼠标即可唤回。关闭后只隐藏控制栏，保留指针。",
     "hideCursorWhenIdle": "空闲时隐藏鼠标指针",

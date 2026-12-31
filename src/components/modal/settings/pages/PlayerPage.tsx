@@ -272,8 +272,7 @@ const PlayerPage: React.FC = () => {
                 </Row>
                 <Row
                     option={O.autoHideHomeBar}
-                    label="首页与模组页自动隐藏底部进度条"
-                    hint="在首页及 Cover Flow 3D 专辑墙等模组页空闲时自动收起底部悬浮播放条；移至屏幕底部或轻触底部微条即可唤出。"
+                    hint={t('options.autoHideHomeProgressBarDesc')}
                 >
                     <Toggle checked={chrome.autoHideHomeBar} onChange={chrome.setAutoHideHomeBar} />
                 </Row>

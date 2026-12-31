@@ -109,6 +109,9 @@ interface RawNativeStatus {
   hasFeatureUnit?: boolean;
   featureUnitId?: number;
   acClaimed?: boolean;
+  acClaimErrno?: number;
+  lastSetVolRc?: number;
+  lastSetVolErrno?: number;
   volMinDb?: number;
   volMaxDb?: number;
   volResDb?: number;
@@ -178,6 +181,7 @@ export class MobileUsbDacService {
   private autoAttachInterval: number = -1;
   private autoPromptedDevices: Set<string> = new Set<string>();
   private autoPromptInFlight: boolean = false;
+  private acYieldedForWeb: boolean = false;
 
   constructor(emit: (event: string, dataJson: string) => void, onDebugLog?: (line: string) => void) {
     this.emit = emit;
@@ -533,6 +537,7 @@ export class MobileUsbDacService {
   }
 
   async setDirectMode(enabled: boolean, deviceName?: string): Promise<Record<string, Object | null>> {
+    this.acYieldedForWeb = false;
     if (!enabled) {
       this.directModeEnabled = false;
       this.savePrefs();
@@ -587,6 +592,7 @@ export class MobileUsbDacService {
   }
 
   release(keepDirectPref?: boolean): void {
+    this.acYieldedForWeb = false;
     if (keepDirectPref !== true) {
       this.directModeEnabled = false;
       this.savePrefs();
@@ -657,6 +663,9 @@ export class MobileUsbDacService {
       'productName': st.productName ?? '',
       'uacVersion': Number(st.uacVersion ?? 0),
       'acClaimed': st.acClaimed === true,
+      'acClaimErrno': Number(st.acClaimErrno ?? 0),
+      'lastSetVolRc': Number(st.lastSetVolRc ?? -999),
+      'lastSetVolErrno': Number(st.lastSetVolErrno ?? 0),
       'hasFeatureUnit': st.hasFeatureUnit === true,
       'volMinDb': Number(st.volMinDb ?? -15360),
       'volMaxDb': Number(st.volMaxDb ?? 0),
@@ -709,6 +718,27 @@ export class MobileUsbDacService {
       this.release();
       const res: Record<string, Object> = { 'ok': true };
       return res as Object;
+    }
+    if (action === 'usbDacClaimAudioControl') {
+      const claim = payload['claim'] === true;
+      const forWeb = payload['forWeb'] === true;
+      if (!claim && forWeb) {
+        this.acYieldedForWeb = true;
+      } else if (claim) {
+        this.acYieldedForWeb = false;
+      }
+      try {
+        const crRaw = foliaNative.usbClaimAudioControl(claim);
+        const cr = JSON.parse(crRaw) as Record<string, Object>;
+        this.log(`claimAudioControl(${String(claim)}, forWeb=${String(forWeb)}) -> ${crRaw}`);
+        if (claim && cr['acClaimed'] === true) {
+          this.emit('usb:acChanged', JSON.stringify({ acClaimed: true, directModeEnabled: this.directModeEnabled }));
+        }
+        return cr as Object;
+      } catch (err) {
+        const failRes: Record<string, Object> = { 'ok': false, 'error': String(err) };
+        return failRes as Object;
+      }
     }
     if (action === 'usbDacSetHardwareVolume') {
       const pct = typeof payload['percent'] === 'number' ? (payload['percent'] as number) : 100;
@@ -798,7 +828,7 @@ export class MobileUsbDacService {
         if (opened.ok === true && this.directModeEnabled && this.isAcClaimed()) {
           this.emit('usb:acChanged', JSON.stringify({ acClaimed: true, directModeEnabled: true }));
         }
-      } else if (this.directModeEnabled && st.open === true && st.acClaimed !== true) {
+      } else if (this.directModeEnabled && !this.acYieldedForWeb && st.open === true && st.acClaimed !== true) {
         try {
           const crRaw = foliaNative.usbClaimAudioControl(true);
           const cr = JSON.parse(crRaw) as Record<string, Object>;

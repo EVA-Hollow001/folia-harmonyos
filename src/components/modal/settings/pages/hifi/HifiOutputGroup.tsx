@@ -77,6 +77,9 @@ export const HifiOutputGroup: React.FC = () => {
         hidKernelRebound: boolean;
         hidLastRawHex: string;
         acClaimed: boolean;
+        acClaimErrno: number;
+        lastSetVolRc: number;
+        lastSetVolErrno: number;
         volCurDb: number | null;
         ffReady: boolean;
         ffError: string;
@@ -105,6 +108,9 @@ export const HifiOutputGroup: React.FC = () => {
         hidKernelRebound: false,
         hidLastRawHex: '',
         acClaimed: false,
+        acClaimErrno: 0,
+        lastSetVolRc: -999,
+        lastSetVolErrno: 0,
         volCurDb: null,
         ffReady: false,
         ffError: '',
@@ -151,6 +157,9 @@ export const HifiOutputGroup: React.FC = () => {
                 hidKernelRebound?: boolean;
                 hidLastRawHex?: string;
                 acClaimed?: boolean;
+                acClaimErrno?: number;
+                lastSetVolRc?: number;
+                lastSetVolErrno?: number;
                 hasFeatureUnit?: boolean;
                 deviceName?: string;
                 volCurDb?: number;
@@ -207,6 +216,9 @@ export const HifiOutputGroup: React.FC = () => {
             hidKernelRebound: Boolean(res.status?.hidKernelRebound),
             hidLastRawHex: String(res.status?.hidLastRawHex || ''),
             acClaimed: nextAcClaimed,
+            acClaimErrno: Number(res.status?.acClaimErrno || 0),
+            lastSetVolRc: typeof res.status?.lastSetVolRc === 'number' ? res.status.lastSetVolRc : -999,
+            lastSetVolErrno: Number(res.status?.lastSetVolErrno || 0),
             volCurDb: nextVolDb,
             ffReady: Boolean(res.status?.ffReady),
             ffError: String(res.status?.ffError || ''),
@@ -235,11 +247,32 @@ export const HifiOutputGroup: React.FC = () => {
         const firstDev = usbDacState.devices[0]?.deviceName;
         setUsbDacState(prev => ({ ...prev, busy: true, msg: next ? '正在申请 USB 硬件独占授权…' : '正在释放 USB 独占…' }));
         const res = await invokeHarmony<{ ok?: boolean; directModeEnabled?: boolean; error?: string }>('usbDacSetDirectMode', { enabled: next, deviceName: firstDev });
+        if (res?.ok && next && !settings.enabled) {
+            useHifiSettingsStore.getState().setEnabled(true);
+            useHifiSettingsStore.getState().setNavidrome(true);
+        }
         setUsbDacState(prev => ({
             ...prev,
             busy: false,
             directModeEnabled: Boolean(res?.directModeEnabled),
-            msg: res?.ok ? (next ? '已开启 USB 硬件直通与 HID 联动' : '已切回系统音频模式') : (res?.error || '切换失败'),
+            msg: res?.ok ? (next ? '已开启 USB 硬件直通与 HID 联动（已自动启用 HiFi 引擎）' : '已切回系统音频模式') : (res?.error || '切换失败'),
+        }));
+        await refreshUsbDac();
+    };
+
+    const testW2HardwareVolume = async () => {
+        const audioSt = useAudioSettingsStore.getState();
+        const curVol = Number.isFinite(audioSt.volume) ? audioSt.volume : 1;
+        const nextVol = Math.round(Math.max(0.05, Math.min(1, curVol > 0.1 ? curVol - 0.05 : curVol + 0.05)) * 100) / 100;
+        const pct = Math.round(nextVol * 100);
+        audioSt.handleSetVolume(nextVol);
+        const res = await invokeHarmony<Record<string, unknown>>('usbDacSetHardwareVolume', {
+            percent: pct,
+            muted: false,
+        });
+        setUsbDacState(prev => ({
+            ...prev,
+            msg: `音量测试 ${pct}% -> ${res ? JSON.stringify(res) : '无响应'}`,
         }));
         await refreshUsbDac();
     };
@@ -274,18 +307,18 @@ export const HifiOutputGroup: React.FC = () => {
         if (IS_OHOS && settings.enabled && !noMpv && listState === 'idle') {
             void refresh();
         }
-        if (IS_OHOS && settings.enabled && !usbDacState.loaded) {
+        if (IS_OHOS && !usbDacState.loaded) {
             void refreshUsbDac();
         }
     }, [listState, noMpv, settings.enabled, usbDacState.loaded]);
 
     useEffect(() => {
-        if (!IS_OHOS || !settings.enabled) return;
+        if (!IS_OHOS) return;
         const timer = window.setInterval(() => {
             void refreshUsbDac();
         }, 2000);
         return () => window.clearInterval(timer);
-    }, [settings.enabled]);
+    }, []);
 
     // mpv lists 'auto' itself; it is drawn once, first, under the app's own name.
     const listed = devices.filter(device => device.name !== AUTO_DEVICE);
@@ -357,8 +390,119 @@ export const HifiOutputGroup: React.FC = () => {
             ? '检测到外置 USB 声卡时会以稳定标识记住设备；系统层跨设备强切依赖机型支持（不支持时插上 USB 声卡由系统自动优先输出至该声卡）。'
             : undefined);
 
-    // The search asks the same (OUTPUT.available).
-    if (!settings.enabled) return null;
+    // On HarmonyOS keep USB DAC / HID controls visible even when HiFi engine is toggled off.
+    if (!settings.enabled && !IS_OHOS) return null;
+
+    const renderOhosUsbDacRows = () => {
+        if (!IS_OHOS) return null;
+        const dev = usbDacState.devices[0];
+        let usbHint = '未检测到可枚举的 USB Audio 设备（仍可通过系统默认音频播放）';
+        if (usbDacState.msg) {
+            usbHint = usbDacState.msg;
+        } else if (dev) {
+            const vidHex = String((dev.vendorId || 0).toString(16)).padStart(4, '0');
+            const pidHex = String((dev.productId || 0).toString(16)).padStart(4, '0');
+            const parts: string[] = [
+                `${dev.productName || dev.deviceName} (${vidHex}:${pidHex})`,
+                dev.hasPermission ? '已授权' : '未授权',
+            ];
+            if (dev.hasHid) {
+                if (usbDacState.hidDisconnected) {
+                    parts.push('已断开，等待重连');
+                } else if (usbDacState.hidClaimed) {
+                    parts.push(`HID 监听中(${usbDacState.hidMode || 'init'})`);
+                } else if (usbDacState.hidKernelRebound) {
+                    parts.push('HID 系统兜底中');
+                } else {
+                    parts.push('含 HID 按键');
+                }
+            }
+            if (usbDacState.open) {
+                parts.push(`轮询 ${usbDacState.hidReadCalls}`);
+                parts.push(`收包 ${usbDacState.hidPacketCount}`);
+                parts.push(`触发 ${usbDacState.hidEventCount} 键`);
+                parts.push(usbDacState.acClaimed ? '硬件控音已接管' : '当前走系统音频');
+                if (!usbDacState.acClaimed && usbDacState.acClaimErrno !== 0) {
+                    parts.push(`acErr=${usbDacState.acClaimErrno}`);
+                }
+                if (usbDacState.lastSetVolRc !== -999 && (usbDacState.lastSetVolRc < 0 || usbDacState.lastSetVolErrno !== 0)) {
+                    parts.push(`volRc=${usbDacState.lastSetVolRc}/e=${usbDacState.lastSetVolErrno}`);
+                }
+                if (usbDacState.volCurDb !== null) {
+                    parts.push(`硬件 ${(usbDacState.volCurDb / 256).toFixed(1)}dB`);
+                }
+                if (usbDacState.lastHidEvent?.action) {
+                    const hexSuffix = usbDacState.lastHidEvent.rawHex ? `(${usbDacState.lastHidEvent.rawHex})` : '';
+                    parts.push(`最近 ${usbDacState.lastHidEvent.action}${hexSuffix}`);
+                }
+                if (usbDacState.hidLastErrno !== 0 && usbDacState.hidLastErrno !== 110 && usbDacState.hidLastErrno !== 11) {
+                    parts.push(`errno=${usbDacState.hidLastErrno}`);
+                }
+            }
+            usbHint = parts.join(' · ');
+            if (dev.vendorId === 0x2fc6) {
+                if (usbDacState.acClaimed) {
+                    usbHint += '。已接管 W2 UAC2 硬件音量（确保 W2 机身菜单 HIDKEY=ON，Folia 音量条与 W2 按键/屏幕 0~100 实时双向同步，且保持比特完美）';
+                } else {
+                    usbHint += '。当前为鸿蒙共享音频，系统不向 USB 声卡下发硬件音量（W2 屏幕固定 100）；开启下方「USB 硬件直通」即可接管 W2 硬件音量并同步屏幕 0~100';
+                }
+            }
+        }
+        return (
+            <>
+                {dev && !dev.hasPermission && (
+                    <Row
+                        sub
+                        notice={`检测到外置声卡（${dev.productName || dev.deviceName}），但尚未获得系统 USB 独占授权（重装或重新插拔后鸿蒙会重置权限）。请点击下方「申请 USB 独占授权」并在系统弹窗中点允许，即可接管小尾巴 HID 按键并启用 UAC2 硬件直通。`}
+                    />
+                )}
+                <Row
+                    label="外置 USB DAC 独占授权与 HID 联动"
+                    hint={usbHint}
+                >
+                    <Button onClick={() => void requestUsbAuth(dev?.deviceName)} disabled={usbDacState.busy || usbDacState.devices.length === 0}>
+                        申请 USB 独占授权
+                    </Button>
+                    {usbDacState.open && (
+                        <Button variant="quiet" onClick={() => void testW2HardwareVolume()} disabled={usbDacState.busy}>
+                            测试 W2 音量
+                        </Button>
+                    )}
+                    {usbDacState.open && (
+                        <Button variant="quiet" onClick={() => void releaseUsb()} disabled={usbDacState.busy}>
+                            释放 USB
+                        </Button>
+                    )}
+                </Row>
+                <Row
+                    sub
+                    label="USB 硬件直通（真·比特完美 UAC2 + HID 按键）"
+                    hint={(() => {
+                        const dParts: string[] = [
+                            usbDacState.ffReady ? '解码器就绪' : `解码器未就绪${usbDacState.ffError ? `(${usbDacState.ffError})` : ''}`,
+                            `状态: ${usbDacState.directState}`,
+                        ];
+                        if (usbDacState.directLockedRate > 0) dParts.push(`实锁 ${(usbDacState.directLockedRate / 1000).toFixed(1)}kHz`);
+                        if (usbDacState.directFbRateHz > 0) dParts.push(`异步反馈 ${usbDacState.directFbRateHz.toFixed(1)}Hz`);
+                        if (usbDacState.directIsoPackets > 0) dParts.push(`ISO ${usbDacState.directIsoPackets}包/欠载${usbDacState.directUnderruns}`);
+                        if (usbDacState.directHwDb !== null) dParts.push(`硬件音量 ${usbDacState.directHwDb.toFixed(1)}dB`);
+                        if (usbDacState.directLastError) dParts.push(`错误: ${usbDacState.directLastError}`);
+                        return dParts.join(' · ') + '。开启后绕过系统混音器直驱 USB 声卡锁频输出，失败自动回退 ohaudio。';
+                    })()}
+                >
+                    <Toggle checked={usbDacState.directModeEnabled} onChange={v => void toggleUsbDirect(v)} disabled={usbDacState.busy || usbDacState.devices.length === 0} />
+                </Row>
+            </>
+        );
+    };
+
+    if (!settings.enabled && IS_OHOS) {
+        return (
+            <Group def={{ id: 'ohosUsbDacStandalone', titleKey: 'hifi.settings.groupOutput' }}>
+                {renderOhosUsbDacRows()}
+            </Group>
+        );
+    }
 
     return (
         <Group def={OUTPUT}>
@@ -383,96 +527,7 @@ export const HifiOutputGroup: React.FC = () => {
                     <Toggle checked={settings.exclusive} onChange={handleToggleExclusive} />
                 </Row>
             )}
-            {IS_OHOS && (() => {
-                const dev = usbDacState.devices[0];
-                let usbHint = '未检测到可枚举的 USB Audio 设备（仍可通过系统默认音频播放）';
-                if (usbDacState.msg) {
-                    usbHint = usbDacState.msg;
-                } else if (dev) {
-                    const vidHex = String((dev.vendorId || 0).toString(16)).padStart(4, '0');
-                    const pidHex = String((dev.productId || 0).toString(16)).padStart(4, '0');
-                    const parts: string[] = [
-                        `${dev.productName || dev.deviceName} (${vidHex}:${pidHex})`,
-                        dev.hasPermission ? '已授权' : '未授权',
-                    ];
-                    if (dev.hasHid) {
-                        if (usbDacState.hidDisconnected) {
-                            parts.push('已断开，等待重连');
-                        } else if (usbDacState.hidClaimed) {
-                            parts.push(`HID 监听中(${usbDacState.hidMode || 'init'})`);
-                        } else if (usbDacState.hidKernelRebound) {
-                            parts.push('HID 系统兜底中');
-                        } else {
-                            parts.push('含 HID 按键');
-                        }
-                    }
-                    if (usbDacState.open) {
-                        parts.push(`轮询 ${usbDacState.hidReadCalls}`);
-                        parts.push(`收包 ${usbDacState.hidPacketCount}`);
-                        parts.push(`触发 ${usbDacState.hidEventCount} 键`);
-                        parts.push(usbDacState.acClaimed ? '硬件控音已接管' : '当前走系统音频');
-                        if (usbDacState.volCurDb !== null) {
-                            parts.push(`硬件 ${(usbDacState.volCurDb / 256).toFixed(1)}dB`);
-                        }
-                        if (usbDacState.lastHidEvent?.action) {
-                            const hexSuffix = usbDacState.lastHidEvent.rawHex ? `(${usbDacState.lastHidEvent.rawHex})` : '';
-                            parts.push(`最近 ${usbDacState.lastHidEvent.action}${hexSuffix}`);
-                        }
-                        if (usbDacState.hidLastErrno !== 0 && usbDacState.hidLastErrno !== 110 && usbDacState.hidLastErrno !== 11) {
-                            parts.push(`errno=${usbDacState.hidLastErrno}`);
-                        }
-                    }
-                    usbHint = parts.join(' · ');
-                    if (dev.vendorId === 0x2fc6) {
-                        if (usbDacState.acClaimed) {
-                            usbHint += '。已接管 W2 UAC2 硬件音量（确保 W2 机身菜单 HIDKEY=ON，Folia 音量条与 W2 按键/屏幕 0~100 实时双向同步，且保持比特完美）';
-                        } else {
-                            usbHint += '。当前为鸿蒙共享音频，系统不向 USB 声卡下发硬件音量（W2 屏幕固定 100）；开启下方「USB 硬件直通」即可接管 W2 硬件音量并同步屏幕 0~100';
-                        }
-                    }
-                }
-                return (
-                <>
-                    {dev && !dev.hasPermission && (
-                        <Row
-                            sub
-                            notice={`检测到外置声卡（${dev.productName || dev.deviceName}），但尚未获得系统 USB 独占授权（重装或重新插拔后鸿蒙会重置权限）。请点击下方「申请 USB 独占授权」并在系统弹窗中点允许，即可接管小尾巴 HID 按键并启用 UAC2 硬件直通。`}
-                        />
-                    )}
-                    <Row
-                        label="外置 USB DAC 独占授权与 HID 联动"
-                        hint={usbHint}
-                    >
-                        <Button onClick={() => void requestUsbAuth(dev?.deviceName)} disabled={usbDacState.busy || usbDacState.devices.length === 0}>
-                            申请 USB 独占授权
-                        </Button>
-                        {usbDacState.open && (
-                            <Button variant="quiet" onClick={() => void releaseUsb()} disabled={usbDacState.busy}>
-                                释放 USB
-                            </Button>
-                        )}
-                    </Row>
-                    <Row
-                        sub
-                        label="USB 硬件直通（真·比特完美 UAC2 + HID 按键）"
-                        hint={(() => {
-                            const dParts: string[] = [
-                                usbDacState.ffReady ? '解码器就绪' : `解码器未就绪${usbDacState.ffError ? `(${usbDacState.ffError})` : ''}`,
-                                `状态: ${usbDacState.directState}`,
-                            ];
-                            if (usbDacState.directLockedRate > 0) dParts.push(`实锁 ${(usbDacState.directLockedRate / 1000).toFixed(1)}kHz`);
-                            if (usbDacState.directFbRateHz > 0) dParts.push(`异步反馈 ${usbDacState.directFbRateHz.toFixed(1)}Hz`);
-                            if (usbDacState.directIsoPackets > 0) dParts.push(`ISO ${usbDacState.directIsoPackets}包/欠载${usbDacState.directUnderruns}`);
-                            if (usbDacState.directHwDb !== null) dParts.push(`硬件音量 ${usbDacState.directHwDb.toFixed(1)}dB`);
-                            if (usbDacState.directLastError) dParts.push(`错误: ${usbDacState.directLastError}`);
-                            return dParts.join(' · ') + '。开启后绕过系统混音器直驱 USB 声卡锁频输出，失败自动回退 ohaudio。';
-                        })()}
-                    >
-                        <Toggle checked={usbDacState.directModeEnabled} onChange={v => void toggleUsbDirect(v)} disabled={usbDacState.busy || usbDacState.devices.length === 0} />
-                    </Row>
-                </>
-                );
-            })()}
+            {renderOhosUsbDacRows()}
             <Row option={O.softwareVolume} hint={t('hifi.settings.softwareVolumeDesc')} disabled={!supported}>
                 <Toggle checked={settings.softwareVolume} onChange={settings.setSoftwareVolume} />
             </Row>

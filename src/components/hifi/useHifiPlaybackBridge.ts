@@ -99,7 +99,9 @@ export function useHifiPlaybackBridge({
     const bypassReplayGain = useHifiSettingsStore(state => state.bypassReplayGain);
     const replayGainMode = usePlaybackStore(state => state.replayGainMode);
     const replayGainAppliedDb = usePlaybackStore(state => state.replayGainAppliedDb);
+    const playerState = usePlaybackStore(state => state.playerState);
     const usbHwActive = useUsbHwVolumeStore(state => state.active);
+    const usbDirectModeEnabled = useUsbHwVolumeStore(state => state.directModeEnabled);
     const loopFile = effectiveLoopMode === 'one';
 
     // 鸿蒙 USB DAC 状态轮询：实时感知 AudioControl 独占接管状态（acClaimed），驱动比特完美硬件音量解锁。
@@ -139,6 +141,25 @@ export function useHifiPlaybackBridge({
             window.clearInterval(timer);
         };
     }, []);
+
+    // 鸿蒙 USB 独占与在线 Web Audio 路由共存：
+    // 在线音源（QQ/LX/B站/网易云等）走 playbackRoute === 'web' (ohaudio)。若此时仍占着 AC 接口，
+    // 内核驱动无法挂载 W2-ACG 会导致声音从扬声器外放；播放 Web 曲目期间临时释放 AC，切回 HiFi 或停止后重新接管。
+    const acYieldedForWebRef = useRef(false);
+    useEffect(() => {
+        if (!isOhosUsbDacHost() || !usbDirectModeEnabled) {
+            acYieldedForWebRef.current = false;
+            return;
+        }
+        const isWebPlaying = playbackRoute === 'web' && playerState === PlayerState.PLAYING;
+        if (isWebPlaying && !acYieldedForWebRef.current) {
+            acYieldedForWebRef.current = true;
+            void invokeOhosUsbDac('usbDacClaimAudioControl', { claim: false, forWeb: true });
+        } else if (!isWebPlaying && acYieldedForWebRef.current) {
+            acYieldedForWebRef.current = false;
+            void invokeOhosUsbDac('usbDacClaimAudioControl', { claim: true, forWeb: false });
+        }
+    }, [playbackRoute, playerState, usbDirectModeEnabled]);
 
     // USB 硬件音量直控同步（线性 0..100 -> UAC2 Feature Unit SET_CUR -> W2 屏幕 0..100）。
     // 刚接管或切换静音时立即下发防 100% 炸耳，快速拖动滑杆时 40ms 轻防抖。

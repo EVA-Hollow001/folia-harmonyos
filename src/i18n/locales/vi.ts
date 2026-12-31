@@ -3523,6 +3523,8 @@ export default {
     "nativeBlurBackgroundNotice": "Đã bật hiệu ứng kính mờ hệ thống; cài đặt nền động lời bài hát hiện bị ghi đè.",
     "autoHidePlayerChrome": "Tự ẩn thanh điều khiển",
     "autoHidePlayerChromeDesc": "Khi bật, thanh tiến trình và các nút bên phải sẽ tự động ẩn sau 3 giây khi chuột rời khỏi cửa sổ.",
+    "autoHideHomeProgressBar": "Tự ẩn thanh dưới ở Trang chủ & Mod",
+    "autoHideHomeProgressBarDesc": "Tự động ẩn thanh phát nổi phía dưới khi rảnh trên Trang chủ và các thẻ mod như Cover Flow 3D; di chuột xuống cạnh dưới hoặc chạm thanh nhỏ phía dưới để hiện lại.",
     "autoHideCursorWithPlayerChrome": "Ẩn cả con trỏ chuột",
     "autoHideCursorWithPlayerChromeDesc": "Khi thanh điều khiển ẩn, con trỏ chuột cũng ẩn theo và hiện lại khi di chuột. Tắt mục này để chỉ ẩn thanh điều khiển và giữ lại con trỏ.",
     "hideCursorWhenIdle": "Ẩn con trỏ chuột khi không hoạt động",
