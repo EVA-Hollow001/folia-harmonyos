@@ -6,6 +6,8 @@ import { Tooltip } from '../../modal/settings/kit/Tooltip';
 import { SettingsKitThemeContext } from '../../modal/settings/kit/kitTheme';
 import { useElementWidth } from '../../../hooks/useElementWidth';
 import { usePlayerOverlayObstacle } from '../../../hooks/usePlayerOverlayLayout';
+import { isHarmonyMobile } from '../../../services/mobile/harmonyMobileHost';
+import { useIsDockCompactWithCapsule } from '../../../stores/useBottomDockStore';
 import { DEFAULT_MONET_TUNING } from '../../../types';
 import { colorWithAlpha } from '../../../utils/colorMix';
 import { type VisualizerSharedProps } from '../definition';
@@ -55,6 +57,7 @@ const VisualizerMonet: React.FC<VisualizerMonetProps> = (props) => {
         songHandoff = null,
     } = props;
     const { t } = useTranslation();
+    const isDockCompactWithCapsule = useIsDockCompactWithCapsule();
     const tooltipTheme = useMemo(() => ({ isDaylight: props.isDaylight ?? false }), [props.isDaylight]);
     // 底部音频条的分辨率倍数（#929）：全局挡位叠上这个样式的覆盖；预览不跟。
     const renderQuality = useLyricRenderQuality(monetTuning.render);
@@ -303,6 +306,7 @@ const VisualizerMonet: React.FC<VisualizerMonetProps> = (props) => {
                         <div
                             className={`flex min-h-0 min-w-0 flex-1 flex-col justify-center px-5 py-5 sm:px-8 sm:py-6 lg:px-14 lg:py-8 2xl:px-20 ${mirrored ? 'items-end text-right' : ''}`}
                             data-monet-mirrored={mirrored ? '' : undefined}
+                            style={isHarmonyMobile() ? { paddingTop: 'calc(20px + var(--safe-area-top, 0px))', paddingBottom: 'calc(84px + var(--safe-area-bottom, 0px))' } : undefined}
                         >
                             <div className={`mb-3 space-y-1.5 ${mirrored ? 'flex w-full flex-col items-end' : ''}`} style={{ maxWidth: headerMaxWidth }}>
                                 <motion.div
@@ -663,7 +667,7 @@ const VisualizerMonet: React.FC<VisualizerMonetProps> = (props) => {
                 </div>
             </div>
 
-            {showText && monetTuning.showAudioVisualization && (
+            {showText && monetTuning.showAudioVisualization && !isDockCompactWithCapsule && (
                 <motion.div
                     key={`audio-${introKey}`}
                     initial={{ opacity: 0, y: 15 }}

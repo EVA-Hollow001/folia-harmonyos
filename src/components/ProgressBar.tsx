@@ -26,6 +26,8 @@ interface ProgressBarProps {
     edgeStyle?: 'rounded' | 'square';
     /** The collapsed floating capsule: mod buttons with hideWhenCollapsed stay out. */
     collapsed?: boolean;
+    /** Hide all mod buttons (e.g. compact collapsed capsule) to prevent narrow-screen clipping. */
+    hideModButtons?: boolean;
     /**
      * 'line': the thin bar under the song in the compact capsule (progress-bar v3): no time labels,
      * a 3px track, and a taller invisible hit area so it can still be dragged.
@@ -55,10 +57,12 @@ const ProgressBar: React.FC<ProgressBarProps> = ({
     disabled = false,
     edgeStyle = 'rounded',
     collapsed = false,
+    hideModButtons = false,
     variant = 'default',
     chorusMarker = true,
 }) => {
     const isLine = variant === 'line';
+    const showModButtons = !isLine && !hideModButtons;
     const progressRef = useRef<HTMLDivElement>(null);
     const thumbRef = useRef<HTMLDivElement>(null);
     const timeRef = useRef<HTMLSpanElement>(null);
@@ -198,7 +202,7 @@ const ProgressBar: React.FC<ProgressBarProps> = ({
 
     return (
         <div
-            className={`flex items-center w-full min-w-0 overflow-hidden select-none ${isLine ? 'gap-2' : 'gap-3'}`}
+            className={`flex items-center w-full min-w-0 select-none ${isLine ? 'gap-2 overflow-hidden' : (hideModButtons ? 'gap-2 overflow-hidden' : 'gap-1.5 sm:gap-3 overflow-x-auto sm:overflow-hidden hide-scrollbar')}`}
             data-folium-part="progress.root"
             style={{
                 '--folium-progress-fill': primaryColor,
@@ -206,7 +210,7 @@ const ProgressBar: React.FC<ProgressBarProps> = ({
                 '--folium-progress-text': secondaryColor,
             } as React.CSSProperties}
         >
-            <FoliumProgressButtons slot="progress.leading" ctx={foliumCtx} collapsed={collapsed} />
+            {showModButtons && <FoliumProgressButtons slot="progress.leading" ctx={foliumCtx} collapsed={collapsed} />}
 
             <span
                 ref={timeRef}
@@ -293,7 +297,7 @@ const ProgressBar: React.FC<ProgressBarProps> = ({
                 {formatTime(duration)}
             </span>
 
-            <FoliumProgressButtons slot="progress.trailing" ctx={foliumCtx} collapsed={collapsed} />
+            {showModButtons && <FoliumProgressButtons slot="progress.trailing" ctx={foliumCtx} collapsed={collapsed} />}
         </div>
     );
 };

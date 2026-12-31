@@ -160,6 +160,12 @@ export const StudioWindow: React.FC<StudioWindowProps> = ({
     return (
         <div
             className="fixed inset-0 z-[140] flex items-center justify-center p-3 sm:p-5"
+            style={{
+                paddingTop: 'calc(var(--safe-area-top, 0px) + 12px)',
+                paddingBottom: 'calc(var(--safe-area-bottom, 0px) + 12px)',
+                paddingLeft: 'calc(var(--safe-area-left, 0px) + 12px)',
+                paddingRight: 'calc(var(--safe-area-right, 0px) + 12px)',
+            }}
             // Only a press that began on the dim layer closes: a slider let go outside the window does not.
             onMouseDown={(event) => {
                 pressedOutside.current = event.target === event.currentTarget;

@@ -165,6 +165,7 @@ export function FoliumHomePage({ entry, extraTabs, account, surfaceProps }: Foli
             backgroundColor: theme.backgroundColor,
             color: theme.primaryColor,
             paddingTop: isHarmonyMobile() ? 'calc(var(--safe-area-top, 0px) + 4px)' : undefined,
+            paddingBottom: !isScene && isHarmonyMobile() ? 'var(--safe-area-bottom, 0px)' : undefined,
         }}
         onKeyDown={event => {
             // Keep the host's explicit global palette entry reachable, including from a ShadowRoot input.
@@ -194,7 +195,8 @@ export function FoliumHomePage({ entry, extraTabs, account, surfaceProps }: Foli
             </button>
             <div ref={bindNavGlowHost} className="ohos-immersive-strip ohos-immersive-clip flex min-w-0 flex-1 rounded-full p-0.5">
                 <nav ref={navSwipeRef} {...navSwipeHandlers}
-                    className="relative z-10 flex min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto [scrollbar-width:none]"
+                    className="relative z-10 flex min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto pr-3 [scrollbar-width:none]"
+                    style={isHarmonyMobile() ? { maskImage: 'linear-gradient(to right, #000 calc(100% - 16px), transparent)', WebkitMaskImage: 'linear-gradient(to right, #000 calc(100% - 16px), transparent)' } : undefined}
                     aria-label={t('mods.homePageNavigation')}>
                     {twoLevel ? nativeSources.groups.map(group => <button key={group.key} type="button" data-folium-nav-item="1"
                         disabled={group.target === null}

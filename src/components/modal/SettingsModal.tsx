@@ -1241,7 +1241,15 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
             data-folia-keyboard-window="true"
             data-ponder-page-scope={activeTab === 'help' ? 'help-page' : 'settings-page'}
             className="fixed inset-0 z-[100] flex items-center justify-center px-4 py-8 sm:px-5 sm:py-12"
-            style={{ backgroundColor: overlayBackground }}
+            style={{
+                backgroundColor: overlayBackground,
+                ...(isMobileHost ? {
+                    paddingTop: 'calc(var(--safe-area-top, 0px) + 10px)',
+                    paddingBottom: 'calc(var(--safe-area-bottom, 0px) + 10px)',
+                    paddingLeft: 'calc(var(--safe-area-left, 0px) + 10px)',
+                    paddingRight: 'calc(var(--safe-area-right, 0px) + 10px)',
+                } : null),
+            }}
             onMouseDown={handleOverlayMouseDown}
             onClick={(event) => handleBackdropClose(event, onClose)}
         >
@@ -1251,7 +1259,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                 role="dialog"
                 aria-modal="true"
                 aria-label={t('options.settingsWindowName')}
-                className="st-window relative flex h-[90vh] w-full flex-col overflow-hidden rounded-2xl bg-[var(--st-win)] text-[color:var(--st-t1)] shadow-[0_36px_90px_rgba(0,0,0,0.5),0_0_0_1px_var(--st-line2)] md:grid md:h-[86vh] md:w-[960px] md:grid-cols-[212px_minmax(0,1fr)] md:grid-rows-[minmax(0,1fr)]"
+                className={`st-window relative flex ${isMobileHost ? 'h-full max-h-full' : 'h-[90vh]'} w-full flex-col overflow-hidden rounded-2xl bg-[var(--st-win)] text-[color:var(--st-t1)] shadow-[0_36px_90px_rgba(0,0,0,0.5),0_0_0_1px_var(--st-line2)] md:grid md:h-[86vh] md:w-[960px] md:grid-cols-[212px_minmax(0,1fr)] md:grid-rows-[minmax(0,1fr)]`}
                 style={{ ...settingsTokens(isDaylight, theme), ...kitMotionTokens(reducedKitMotion) }}
                 onClick={(event) => event.stopPropagation()}
             >

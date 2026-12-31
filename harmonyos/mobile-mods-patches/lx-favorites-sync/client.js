@@ -1,4 +1,6 @@
 const DB_NAME = 'KineticPlayerDB';
+const FOLIA_PLAYLISTS_DB_NAME = 'FoliaPlaylistsDB';
+const FOLIA_PLAYLISTS_CHANNEL = 'folia-playlists-changed';
 const LOCAL_MUSIC_STORE = 'local_music';
 const CACHE_STORE = 'api_cache';
 const LOCAL_PLAYLISTS_KEY = 'local_playlists';
@@ -11,6 +13,9 @@ const OPEN_MISSING_COMMAND_ID = 'open-missing-songs';
 const MISSING_PANEL_TAB_ID = 'local-missing';
 const SYNC_MODE_MIRROR = 'mirror';
 const SYNC_MODE_MERGE = 'merge';
+const DEFAULT_SOURCE_TYPE = 'auto';
+const DEFAULT_PLAYLIST_NAME = '03';
+const VALID_SOURCE_TYPES = new Set(['auto', 'navidrome', 'lx-db', 'imported']);
 const STARTUP_DELAY_MS = 4500;
 const DB_WAIT_TIMEOUT_MS = 20000;
 const MAX_CHANGE_DETAILS = 300;
@@ -22,10 +27,289 @@ const MAX_STATUS_ROOTS = 12;
 // 手动「完全同步」确认会移除收藏后，再次点击生效的时间窗。
 const MIRROR_CONFIRM_WINDOW_MS = 10000;
 
-// 同步模式（完全同步 / 只增加）现在由模组面板的「同步设置」分区维护；
-// 用模块级变量保存，供模块级的 syncOnce 跨 activate 边界读取。
+// 同步模式（完全同步 / 只增加）、数据来源与源歌单名（默认 Navidrome 03 歌单）
+// 由模组面板的「同步设置」分区维护；模块级变量供 syncOnce 跨 activate 边界读取。
 let currentSyncMode = SYNC_MODE_MERGE;
+let currentSourceType = DEFAULT_SOURCE_TYPE;
+let currentPlaylistName = DEFAULT_PLAYLIST_NAME;
 let syncModeReady = Promise.resolve();
+
+const readNavidromeConfigFromStorage = () => {
+  try {
+    const raw = localStorage.getItem('navidrome_config');
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || !parsed.serverUrl || !parsed.username) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+};
+
+const normalizeSourceType = (value) => VALID_SOURCE_TYPES.has(value) ? value : DEFAULT_SOURCE_TYPE;
+const normalizePlaylistName = (value) => {
+  const s = String(value == null ? '' : value).trim();
+  return s || DEFAULT_PLAYLIST_NAME;
+};
+
+const buildLocalFoliaEntry = (song, addedAt) => {
+  const artistsRaw = song?.importedMetadata?.artistNames;
+  const artistNames = Array.isArray(artistsRaw) ? artistsRaw.filter(Boolean) : [];
+  const albumName = song?.importedMetadata?.albumName || '';
+  return {
+    key: `local:${song.id}`,
+    localSongId: String(song.id),
+    addedAt,
+    song: {
+      id: song.id,
+      name: song.title || song.fileName || '',
+      artists: artistNames.map((name) => ({ id: 0, name: String(name) })),
+      album: { id: 0, name: String(albumName) },
+      durationMs: typeof song.duration === 'number' ? song.duration : 0,
+      isLocal: true,
+      localRef: { songId: String(song.id) },
+      sourceRef: { kind: 'local', mediaId: String(song.id) },
+    },
+  };
+};
+
+const buildNavidromeFoliaEntry = (track, addedAt) => {
+  const trackId = String(track.id || '');
+  const numericSeed = Math.abs(parseInt(trackId.replace(/\D/g, ''), 10) || Date.now());
+  const coverArtUrl = track.coverArtUrl || undefined;
+  const navidromeSong = {
+    id: -numericSeed,
+    name: String(track.title || ''),
+    artists: [{ id: 0, name: String(track.artist || '') }],
+    album: {
+      id: 0,
+      name: String(track.album || ''),
+      ...(coverArtUrl ? { coverUrl: coverArtUrl } : {}),
+    },
+    durationMs: (Number(track.duration) || 0) * 1000,
+    isNavidrome: true,
+    sourceRef: { kind: 'navidrome', mediaId: trackId },
+    navidromeData: {
+      id: trackId,
+      streamUrl: track.streamUrl || '',
+      ...(coverArtUrl ? { coverArtUrl } : {}),
+      albumId: track.albumId,
+      artistId: track.artistId,
+      path: track.path,
+      bitRate: track.bitRate,
+      suffix: track.suffix,
+      contentType: track.contentType,
+      bitDepth: track.bitDepth,
+      samplingRate: track.samplingRate,
+      channelCount: track.channelCount,
+      starred: track.starred,
+    },
+  };
+  return {
+    key: `navidrome:${trackId}`,
+    addedAt,
+    song: {
+      id: navidromeSong.id,
+      name: navidromeSong.name,
+      artists: navidromeSong.artists,
+      album: navidromeSong.album,
+      durationMs: navidromeSong.durationMs,
+      isPureMusic: false,
+      isNavidrome: true,
+      navidromeData: navidromeSong,
+      sourceRef: { kind: 'navidrome', mediaId: trackId },
+    },
+  };
+};
+
+const openFoliaPlaylistsDb = () => new Promise((resolve, reject) => {
+  if (typeof indexedDB === 'undefined') {
+    reject(new Error('IndexedDB unavailable'));
+    return;
+  }
+  const req = indexedDB.open(FOLIA_PLAYLISTS_DB_NAME);
+  req.onsuccess = () => {
+    const db = req.result;
+    if (!db.objectStoreNames.contains('playlists') || !db.objectStoreNames.contains('entries')) {
+      db.close();
+      reject(new Error('FoliaPlaylistsDB schema missing'));
+      return;
+    }
+    resolve(db);
+  };
+  req.onerror = () => reject(req.error || new Error('无法打开 FoliaPlaylistsDB'));
+  req.onblocked = () => reject(new Error('FoliaPlaylistsDB 正被占用'));
+});
+
+const announceFoliaPlaylistsChanged = (playlistIds, listChanged = false) => {
+  try {
+    if (typeof BroadcastChannel === 'function') {
+      const ch = new BroadcastChannel(FOLIA_PLAYLISTS_CHANNEL);
+      ch.postMessage({
+        v: 1,
+        from: `lx-fav-sync-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+        playlistIds,
+        list: listChanged,
+      });
+      ch.close();
+    }
+  } catch {
+    // Best-effort broadcast.
+  }
+};
+
+const computeCoverMetaForEntries = (entries) => {
+  const localSongIds = [];
+  let coverUrl;
+  let coverKey;
+  for (const entry of entries.slice(0, 500)) {
+    const localId = entry?.localSongId || entry?.song?.localRef?.songId;
+    if (localId) {
+      if (localSongIds.length < 200) localSongIds.push(String(localId));
+    } else if (!coverUrl) {
+      const url = entry?.song?.album?.coverUrl;
+      if (typeof url === 'string' && url) {
+        coverUrl = url;
+        coverKey = entry.key;
+      }
+    }
+  }
+  return {
+    ...(coverUrl ? { coverUrl, coverKey } : {}),
+    ...(localSongIds.length > 0 ? { coverLocalSongIds: localSongIds } : {}),
+  };
+};
+
+const readFoliaFavoriteEntries = async () => {
+  let db;
+  try {
+    db = await openFoliaPlaylistsDb();
+  } catch {
+    return null;
+  }
+  try {
+    const allPlaylists = await readAll(db, 'playlists');
+    const favorite = Array.isArray(allPlaylists) ? allPlaylists.find((p) => p && p.isFavorite) : null;
+    if (!favorite) {
+      return { playlistId: null, entries: [] };
+    }
+    const allEntries = await readAll(db, 'entries');
+    const rows = (Array.isArray(allEntries) ? allEntries : [])
+      .filter((r) => r && r.playlistId === favorite.id)
+      .sort((a, b) => (Number(a.pos) || 0) - (Number(b.pos) || 0));
+    return { playlistId: favorite.id, entries: rows };
+  } finally {
+    db.close();
+  }
+};
+
+const sameEntryKeys = (left, right) => Array.isArray(left)
+  && Array.isArray(right)
+  && left.length === right.length
+  && left.every((e, i) => e && right[i] && e.key === right[i].key);
+
+const dedupeEntries = (entries) => {
+  const seen = new Set();
+  const out = [];
+  for (const e of entries) {
+    if (!e || !e.key || seen.has(e.key)) continue;
+    seen.add(e.key);
+    out.push(e);
+  }
+  return out;
+};
+
+const applyFoliaFavoriteEntries = async (computeNextEntries) => {
+  const db = await openFoliaPlaylistsDb();
+  let broadcastInfo = null;
+  try {
+    const result = await new Promise((resolve, reject) => {
+      let settled = false;
+      const fail = (err) => {
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
+      };
+      const tx = db.transaction(['playlists', 'entries'], 'readwrite');
+      const pStore = tx.objectStore('playlists');
+      const eStore = tx.objectStore('entries');
+      let outcome = { previousEntries: [], nextEntries: [], changed: false, playlistId: null, listCreated: false };
+
+      const pReq = pStore.getAll();
+      pReq.onsuccess = () => {
+        const playlists = Array.isArray(pReq.result) ? pReq.result : [];
+        let favorite = playlists.find((p) => p && p.isFavorite) || null;
+        const listCreated = !favorite;
+        const now = Date.now();
+        if (!favorite) {
+          const minRank = playlists.reduce((m, p) => Math.min(m, Number.isFinite(p?.rank) ? p.rank : 0), 0);
+          favorite = {
+            id: `folia_playlist_${now}_${Math.random().toString(36).slice(2, 10)}`,
+            name: FAVORITE_NAME,
+            createdAt: now,
+            updatedAt: now,
+            isFavorite: true,
+            rank: minRank - 1,
+            entryCount: 0,
+          };
+        }
+        const eReq = eStore.getAll();
+        eReq.onsuccess = () => {
+          const allEntries = Array.isArray(eReq.result) ? eReq.result : [];
+          const previousEntries = allEntries
+            .filter((r) => r && r.playlistId === favorite.id)
+            .sort((a, b) => (Number(a.pos) || 0) - (Number(b.pos) || 0));
+          const nextEntries = dedupeEntries(computeNextEntries(previousEntries));
+          const changed = listCreated || !sameEntryKeys(previousEntries, nextEntries);
+          if (changed) {
+            for (const oldRow of previousEntries) {
+              eStore.delete([favorite.id, oldRow.key]);
+            }
+            nextEntries.forEach((entry, idx) => {
+              const { playlistId: _p, pos: _pos, localSongId: _lid, ...rest } = entry;
+              const lid = entry.localSongId || entry?.song?.localRef?.songId;
+              eStore.put({
+                ...rest,
+                playlistId: favorite.id,
+                pos: (idx + 1) * 1024,
+                ...(lid ? { localSongId: String(lid) } : {}),
+              });
+            });
+            const coverMeta = computeCoverMetaForEntries(nextEntries);
+            const { coverUrl: _cu, coverKey: _ck, coverLocalSongIds: _cl, ...baseFav } = favorite;
+            pStore.put({
+              ...baseFav,
+              name: baseFav.name || FAVORITE_NAME,
+              isFavorite: true,
+              updatedAt: now,
+              entryCount: nextEntries.length,
+              ...coverMeta,
+            });
+          }
+          outcome = { previousEntries, nextEntries, changed, playlistId: favorite.id, listCreated };
+        };
+      };
+      tx.oncomplete = () => {
+        if (!settled) {
+          settled = true;
+          resolve(outcome);
+        }
+      };
+      tx.onerror = () => fail(tx.error || new Error('FoliaPlaylistsDB 写入失败'));
+      tx.onabort = () => fail(tx.error || new Error('FoliaPlaylistsDB 写入已取消'));
+    });
+    if (result.changed && result.playlistId) {
+      broadcastInfo = { playlistId: result.playlistId, listCreated: result.listCreated };
+    }
+    return result;
+  } finally {
+    db.close();
+    if (broadcastInfo) {
+      announceFoliaPlaylistsChanged([broadcastInfo.playlistId], broadcastInfo.listCreated);
+    }
+  }
+};
 
 // Folia 在 activate 时注入；供跨作用域的 storage 读写小工具使用。
 let foliumRef = null;
@@ -515,28 +799,56 @@ const songDetailsForIds = (ids, songs) => {
 
 // 统一构造「变化前快照」备份载荷；同步与回退共用，「回退」也会先记一份，
 // 因此回退本身还能再回退。
-const buildBackupPayload = ({ beforeIds, afterIds, reason, mode, songs, extraCounts }) => {
+const buildBackupPayload = ({ beforeIds, afterIds, beforeEntries, afterEntries, reason, mode, songs, extraCounts }) => {
   const beforeSet = new Set(beforeIds);
   const afterSet = new Set(afterIds);
   const addedIds = afterIds.filter((id) => !beforeSet.has(id));
   const removedIds = beforeIds.filter((id) => !afterSet.has(id));
+  let addedDetails = songDetailsForIds(addedIds, songs);
+  let removedDetails = songDetailsForIds(removedIds, songs);
+  let countsAdded = addedIds.length;
+  let countsRemoved = removedIds.length;
+  let countsPrev = beforeIds.length;
+  let countsNext = afterIds.length;
+
+  if (Array.isArray(beforeEntries) && Array.isArray(afterEntries)) {
+    const bKeys = new Set(beforeEntries.map((e) => e.key));
+    const aKeys = new Set(afterEntries.map((e) => e.key));
+    const addedE = afterEntries.filter((e) => !bKeys.has(e.key));
+    const removedE = beforeEntries.filter((e) => !aKeys.has(e.key));
+    countsAdded = addedE.length;
+    countsRemoved = removedE.length;
+    countsPrev = beforeEntries.length;
+    countsNext = afterEntries.length;
+    const toDetail = (e) => ({
+      id: e.key,
+      title: String(e?.song?.name || e.key || ''),
+      artist: Array.isArray(e?.song?.artists) ? e.song.artists.map((a) => a?.name || '').filter(Boolean).join(', ') : '',
+    });
+    addedDetails = addedE.slice(0, MAX_CHANGE_DETAILS).map(toDetail);
+    removedDetails = removedE.slice(0, MAX_CHANGE_DETAILS).map(toDetail);
+  }
+
   return {
     at: new Date().toISOString(),
     reason,
     mode,
     counts: {
-      added: addedIds.length,
-      removed: removedIds.length,
-      previous: beforeIds.length,
-      next: afterIds.length,
+      added: countsAdded,
+      removed: countsRemoved,
+      previous: countsPrev,
+      next: countsNext,
       ...(extraCounts || {})
     },
-    before: { songIds: beforeIds },
+    before: {
+      songIds: beforeIds,
+      ...(Array.isArray(beforeEntries) ? { entries: beforeEntries } : {}),
+    },
     changes: {
-      added: songDetailsForIds(addedIds, songs),
-      removed: songDetailsForIds(removedIds, songs),
-      addedTruncated: addedIds.length > MAX_CHANGE_DETAILS,
-      removedTruncated: removedIds.length > MAX_CHANGE_DETAILS
+      added: addedDetails,
+      removed: removedDetails,
+      addedTruncated: countsAdded > MAX_CHANGE_DETAILS,
+      removedTruncated: countsRemoved > MAX_CHANGE_DETAILS
     }
   };
 };
@@ -613,21 +925,47 @@ const makeFavoriteRecord = (existing, songIds) => {
 // 等元数据保持原样（只有收藏歌单完全不存在时才新建）。
 const restoreFavoriteFromBackup = async (folium, entry, options = {}) => {
   const isCancelled = typeof options.isCancelled === 'function' ? options.isCancelled : () => false;
+  const targetEntries = Array.isArray(entry?.before?.entries) ? entry.before.entries : null;
   const targetIds = Array.isArray(entry?.before?.songIds) ? entry.before.songIds : null;
-  if (!targetIds) {
+  if (!targetEntries && !targetIds) {
     throw new Error('这份备份里没有可用的收藏快照');
   }
   const database = await openDatabase();
   try {
+    const localSongs = await readAll(database, LOCAL_MUSIC_STORE);
     const currentIds = await readFavoriteSongIds(database);
+    const currentFolia = await readFoliaFavoriteEntries();
+    const currentEntries = currentFolia ? currentFolia.entries : [];
+
+    if (targetEntries) {
+      if (sameEntryKeys(currentEntries, targetEntries)) {
+        return { restoredCount: targetEntries.length, changed: false };
+      }
+      if (isCancelled()) throw syncCancelledError();
+      await folium.rpc.call('lx.write-backup', buildBackupPayload({
+        beforeIds: currentIds,
+        afterIds: targetIds || currentIds,
+        beforeEntries: currentEntries,
+        afterEntries: targetEntries,
+        reason: 'restore',
+        mode: currentSyncMode,
+        songs: localSongs.map(songRecord),
+      }));
+      if (isCancelled()) throw syncCancelledError();
+      const applied = await applyFoliaFavoriteEntries(() => targetEntries);
+      if (targetIds) {
+        await applyFavoriteUpdate(database, () => targetIds);
+      }
+      window.dispatchEvent(new CustomEvent('folia-local-music-updated'));
+      return { restoredCount: applied.nextEntries.length, changed: applied.changed };
+    }
+
     if (sameIds(currentIds, targetIds)) {
       return { restoredCount: targetIds.length, changed: false };
     }
     if (isCancelled()) {
       throw syncCancelledError();
     }
-    // 先备份「回退前」的状态，再执行回退。
-    const localSongs = await readAll(database, LOCAL_MUSIC_STORE);
     await folium.rpc.call('lx.write-backup', buildBackupPayload({
       beforeIds: currentIds,
       afterIds: targetIds,
@@ -689,7 +1027,7 @@ const formatLocalTimestamp = (value) => {
 };
 
 // 解析用户手动导出的 LX Music 歌单/备份 JSON 或 .lxmc（仅取「我喜欢」或列表条目）
-const parseLxExportText = (rawText) => {
+const parseLxExportText = (rawText, targetPlaylistName = DEFAULT_PLAYLIST_NAME) => {
   const cleaned = String(rawText || '').replace(/^\uFEFF/, '').trim();
   if (!cleaned) return [];
   let data;
@@ -698,9 +1036,19 @@ const parseLxExportText = (rawText) => {
   } catch {
     throw new Error('文件不是有效的 JSON / 未加密 LXMC 歌单格式');
   }
+  const targetQuery = String(targetPlaylistName || '').trim().toLowerCase();
   const pickList = (obj) => {
     if (Array.isArray(obj)) return obj;
     if (!obj || typeof obj !== 'object') return [];
+    if (Array.isArray(obj.userList)) {
+      const targetHit = targetQuery
+        ? obj.userList.find((pl) => pl && String(pl.name || '').trim().toLowerCase() === targetQuery)
+          || obj.userList.find((pl) => pl && String(pl.name || '').trim().toLowerCase().includes(targetQuery))
+        : null;
+      if (targetHit && Array.isArray(targetHit.list)) return targetHit.list;
+      const loveHit = obj.userList.find((pl) => pl && (pl.id === 'love' || pl.name === '我喜欢' || pl.name === 'love'));
+      if (loveHit && Array.isArray(loveHit.list)) return loveHit.list;
+    }
     if (Array.isArray(obj.list)) return obj.list;
     if (obj.data && typeof obj.data === 'object') {
       if (Array.isArray(obj.data.list)) return obj.data.list;
@@ -712,10 +1060,6 @@ const parseLxExportText = (rawText) => {
     if (Array.isArray(obj.songs)) return obj.songs;
     if (Array.isArray(obj.items)) return obj.items;
     if (obj.playList && Array.isArray(obj.playList.love)) return obj.playList.love;
-    if (Array.isArray(obj.userList)) {
-      const hit = obj.userList.find((pl) => pl && (pl.id === 'love' || pl.name === '我喜欢' || pl.name === 'love'));
-      if (hit && Array.isArray(hit.list)) return hit.list;
-    }
     if (obj.defaultList && Array.isArray(obj.defaultList.list)) return obj.defaultList.list;
     if (Array.isArray(obj.defaultList)) return obj.defaultList;
     return [];
@@ -1091,10 +1435,111 @@ const mountSyncSettingsPanel = (folium, container, ctx, hooks = {}) => {
   renderHistory();
   historyWrap.append(historyHeader, historyBody);
 
+  // 数据来源与源歌单选择（默认 Navidrome 03 歌单）
+  const sourceRow = document.createElement('div');
+  sourceRow.style.cssText = 'display:flex;flex-wrap:wrap;align-items:center;gap:8px 10px;font-size:13px;';
+  const sourceLabel = document.createElement('span');
+  sourceLabel.textContent = text('数据来源', 'Source');
+  sourceLabel.style.cssText = 'min-width:64px;opacity:.85;';
+  const sourceSelect = document.createElement('select');
+  sourceSelect.style.cssText = 'border:1px solid color-mix(in srgb, currentColor 35%, transparent);border-radius:8px;padding:4px 8px;background:color-mix(in srgb, currentColor 6%, transparent);color:inherit;font:inherit;font-size:12.5px;';
+  [
+    ['auto', text('自动（优先 Navidrome 歌单）', 'Auto (Navidrome first)')],
+    ['navidrome', text('Navidrome 歌单', 'Navidrome playlist')],
+    ['lx-db', text('本地 LX 数据库', 'Local LX DB')],
+    ['imported', text('手动导入文件', 'Imported file')],
+  ].forEach(([val, lbl]) => {
+    const opt = document.createElement('option');
+    opt.value = val;
+    opt.textContent = lbl;
+    opt.style.color = '#111';
+    sourceSelect.append(opt);
+  });
+  sourceSelect.value = normalizeSourceType(currentSourceType);
+  sourceSelect.addEventListener('change', () => {
+    currentSourceType = normalizeSourceType(sourceSelect.value);
+    void folium.rpc.call('lx.write-settings', { sourceType: currentSourceType, playlistName: currentPlaylistName }).catch(() => undefined);
+  });
+  sourceRow.append(sourceLabel, sourceSelect);
+
+  const plRow = document.createElement('div');
+  plRow.style.cssText = 'display:flex;flex-wrap:wrap;align-items:center;gap:8px 10px;font-size:13px;';
+  const plLabel = document.createElement('span');
+  plLabel.textContent = text('源歌单', 'Playlist');
+  plLabel.style.cssText = 'min-width:64px;opacity:.85;';
+  const plInput = document.createElement('input');
+  plInput.type = 'text';
+  plInput.value = currentPlaylistName;
+  plInput.placeholder = '03';
+  plInput.style.cssText = 'width:110px;border:1px solid color-mix(in srgb, currentColor 35%, transparent);border-radius:8px;padding:4px 8px;background:color-mix(in srgb, currentColor 6%, transparent);color:inherit;font:inherit;font-size:12.5px;';
+  plInput.addEventListener('change', () => {
+    currentPlaylistName = normalizePlaylistName(plInput.value);
+    plInput.value = currentPlaylistName;
+    void folium.rpc.call('lx.write-settings', { sourceType: currentSourceType, playlistName: currentPlaylistName }).catch(() => undefined);
+  });
+  const loadPlBtn = document.createElement('button');
+  loadPlBtn.type = 'button';
+  loadPlBtn.textContent = text('读取歌单', 'Load playlists');
+  loadPlBtn.style.cssText = 'border:1px solid color-mix(in srgb, currentColor 35%, transparent);border-radius:8px;padding:4px 9px;background:color-mix(in srgb, currentColor 6%, transparent);color:inherit;font:inherit;font-size:12px;cursor:pointer;';
+  const plPills = document.createElement('div');
+  plPills.style.cssText = 'display:flex;flex-wrap:wrap;gap:6px;';
+  loadPlBtn.addEventListener('click', async () => {
+    loadPlBtn.disabled = true;
+    loadPlBtn.style.opacity = '0.55';
+    plPills.replaceChildren();
+    try {
+      const res = await folium.rpc.call('lx.list-navidrome-playlists', { navidromeConfig: readNavidromeConfigFromStorage() });
+      const list = Array.isArray(res?.playlists) ? res.playlists : [];
+      if (!res?.configured) {
+        plPills.textContent = text('请先在设置中连接 Navidrome 服务器', 'Connect Navidrome server in Settings first');
+        plPills.style.fontSize = '11.5px';
+        plPills.style.opacity = '.7';
+      } else if (list.length === 0) {
+        plPills.textContent = res?.error || text('Navidrome 中暂无歌单', 'No playlists found in Navidrome');
+        plPills.style.fontSize = '11.5px';
+        plPills.style.opacity = '.7';
+      } else {
+        list.forEach((pl) => {
+          const pill = document.createElement('button');
+          pill.type = 'button';
+          pill.textContent = `${pl.name} (${pl.songCount || 0}首)`;
+          const active = String(pl.name || '').trim().toLowerCase() === currentPlaylistName.toLowerCase();
+          pill.style.cssText = `border:1px solid color-mix(in srgb, currentColor ${active ? 65 : 30}%, transparent);border-radius:999px;padding:2px 9px;background:color-mix(in srgb, currentColor ${active ? 18 : 6}%, transparent);color:inherit;font:inherit;font-size:11.5px;cursor:pointer;`;
+          pill.addEventListener('click', () => {
+            currentPlaylistName = normalizePlaylistName(pl.name);
+            plInput.value = currentPlaylistName;
+            void folium.rpc.call('lx.write-settings', { sourceType: 'navidrome', playlistName: currentPlaylistName }).catch(() => undefined);
+            sourceSelect.value = 'navidrome';
+            currentSourceType = 'navidrome';
+            plPills.querySelectorAll('button').forEach((b) => { b.style.fontWeight = b === pill ? '700' : '400'; });
+          });
+          plPills.append(pill);
+        });
+      }
+    } catch (err) {
+      plPills.textContent = String(err?.message || err);
+      plPills.style.fontSize = '11.5px';
+      plPills.style.opacity = '.7';
+    } finally {
+      loadPlBtn.disabled = false;
+      loadPlBtn.style.opacity = '1';
+    }
+  });
+  plRow.append(plLabel, plInput, loadPlBtn);
+
   const importInput = document.createElement('input');
   importInput.type = 'file';
   importInput.accept = '.json,.lxmc,application/json';
   importInput.style.display = 'none';
+  const syncNowButton = document.createElement('button');
+  syncNowButton.type = 'button';
+  syncNowButton.textContent = text('立即同步', 'Sync now');
+  syncNowButton.style.cssText = 'border:1px solid color-mix(in srgb, currentColor 52%, transparent);border-radius:8px;padding:4px 12px;background:color-mix(in srgb, currentColor 14%, transparent);color:inherit;font:inherit;font-size:12px;font-weight:600;line-height:1.4;cursor:pointer;';
+  syncNowButton.addEventListener('click', () => {
+    currentPlaylistName = normalizePlaylistName(plInput.value);
+    void folium.rpc.call('lx.write-settings', { sourceType: currentSourceType, playlistName: currentPlaylistName }).catch(() => undefined);
+    window.dispatchEvent(new CustomEvent('lx-favorites-sync-request'));
+  });
   const importButton = document.createElement('button');
   importButton.type = 'button';
   importButton.textContent = text('导入 LX 收藏 (.json/.lxmc)', 'Import LX favorites (.json/.lxmc)');
@@ -1110,7 +1555,7 @@ const mountSyncSettingsPanel = (folium, container, ctx, hooks = {}) => {
     importButton.style.opacity = '0.55';
     try {
       const rawText = await file.text();
-      const items = parseLxExportText(rawText);
+      const items = parseLxExportText(rawText, currentPlaylistName);
       if (items.length === 0) {
         throw new Error(text('未在文件中找到 LX 收藏歌曲条目', 'No LX favorite entries found in file'));
       }
@@ -1119,7 +1564,7 @@ const mountSyncSettingsPanel = (folium, container, ctx, hooks = {}) => {
         throw new Error(res.error || text('保存导入文件失败', 'Failed to save imported list'));
       }
       folium.ui.toast(
-        text(`已导入 ${items.length} 首 LX 收藏，正在尝试匹配本地曲库…`, `Imported ${items.length} LX favorites, syncing…`),
+        text(`已导入 ${items.length} 首 LX 收藏，正在尝试同步…`, `Imported ${items.length} LX favorites, syncing…`),
         { type: 'success', durationMs: 6000 }
       );
       window.dispatchEvent(new CustomEvent('lx-favorites-sync-request'));
@@ -1135,15 +1580,15 @@ const mountSyncSettingsPanel = (folium, container, ctx, hooks = {}) => {
   });
   const importRow = document.createElement('div');
   importRow.style.cssText = 'display:flex;flex-wrap:wrap;align-items:center;gap:8px;';
-  importRow.append(importButton, importInput);
+  importRow.append(syncNowButton, importButton, importInput);
   const importHint = document.createElement('div');
   importHint.textContent = text(
-    '手机 / 平板等无桌面版 LX 数据库的设备，可在此手动导入从 LX Music 导出的 JSON / 未加密 .lxmc 文件。',
-    'On devices without a desktop LX Music DB, import an exported JSON / unencrypted .lxmc playlist here.'
+    '默认直接同步 Navidrome「03」歌单（可直接写入「我喜欢的音乐」）；也可切换本地 lx.data.db 或手动导入 JSON / 未加密 .lxmc。',
+    'Defaults to Navidrome playlist "03" (synced into Liked Songs). Switch to local lx.data.db or import JSON / unencrypted .lxmc anytime.'
   );
   importHint.style.cssText = 'font-size:11.5px;line-height:1.45;opacity:.58;';
 
-  root.append(row, hint, importRow, importHint, historyWrap, statusLine);
+  root.append(row, hint, sourceRow, plRow, plPills, importRow, importHint, historyWrap, statusLine);
 
   return () => {
     document.removeEventListener('pointerdown', onDocumentPointerDown, true);
@@ -1182,30 +1627,100 @@ const syncOnce = async (folium, reason, options = {}) => {
   await waitForDatabase();
   const database = await openDatabase();
   try {
-    const favoriteResponse = await folium.rpc.call('lx.read-favorites');
+    const navidromeConfig = readNavidromeConfigFromStorage();
+    const favoriteResponse = await folium.rpc.call('lx.read-favorites', {
+      navidromeConfig,
+      sourceType: currentSourceType,
+      playlistName: currentPlaylistName,
+    });
     if (favoriteResponse && favoriteResponse.found === false) {
       if (reason === 'startup') {
         return { skipped: true, reason: favoriteResponse.reason || 'no-db' };
       }
-      const noDbErr = new Error('未检测到本机 LX Music 数据库；请在本模组「同步设置」中点击「导入 LX 收藏 (.json/.lxmc)」手动导入，或设置 LX_MUSIC_DATA_DIR');
+      const noDbErr = new Error(
+        favoriteResponse.reason === 'playlist-not-found'
+          ? `Navidrome 中未找到名为「${favoriteResponse.playlistName || currentPlaylistName}」的歌单`
+          : favoriteResponse.reason === 'no-navidrome'
+            ? '未连接 Navidrome 服务器；请先在设置中登录 Navidrome，或改用手动导入文件'
+            : '未检测到本机 LX Music 数据库或 Navidrome「03」歌单；请连接 Navidrome 或在「同步设置」中导入 .json/.lxmc'
+      );
       noDbErr.isNoDb = true;
       throw noDbErr;
     }
 
+    const isNavidromeSource = favoriteResponse?.source === 'navidrome';
+    const resolvedPlaylistName = String(favoriteResponse?.playlistName || currentPlaylistName || '03');
     const localSongs = await readAll(database, LOCAL_MUSIC_STORE);
+    const localSongList = Array.isArray(localSongs) ? localSongs : [];
+    const localSongById = new Map(localSongList.map((s) => [String(s.id), s]));
 
     const favorites = Array.isArray(favoriteResponse?.items) ? favoriteResponse.items : [];
     if (favorites.length === 0) {
-      throw new Error('LX Music 的“我喜欢”列表为空，已停止同步以避免清空 Folia 收藏');
+      throw new Error(`歌单「${resolvedPlaylistName}」为空，已停止同步以避免清空 Folia 收藏`);
     }
-    if (!Array.isArray(localSongs) || localSongs.length === 0) {
-      throw new Error('Folia 本地曲库为空，请先导入本地音乐后再同步');
+    if (!isNavidromeSource && localSongList.length === 0) {
+      throw new Error('Folia 本地曲库为空，请先导入本地音乐或切换数据来源为 Navidrome 歌单');
     }
 
-    const songs = localSongs.map(songRecord);
-    const { matchedIds, unmatched, shared } = matchFavorites(favorites, songs, favoriteResponse);
-    if (matchedIds.length === 0) {
-      throw new Error('LX 收藏没有匹配到 Folia 本地曲库，已停止同步');
+    const songs = localSongList.map(songRecord);
+    const { matchedIds, unmatched: rawUnmatched, shared } = localSongList.length > 0
+      ? matchFavorites(favorites, songs, favoriteResponse)
+      : { matchedIds: [], unmatched: favorites.map((f) => ({ id: String(f.id || ''), name: String(f.name || ''), singer: String(f.singer || '') })), shared: [] };
+
+    const nowTs = Date.now();
+    const matchedEntries = [];
+    const finalUnmatched = [];
+    const seenEntryKeys = new Set();
+    const localIndex = buildSongIndex(songs);
+    const hints = buildMissingHints(favoriteResponse);
+    const usedLocalIds = new Set();
+
+    if (isNavidromeSource) {
+      favorites.forEach((favorite) => {
+        const lxItem = lxRecord(favorite);
+        const candidates = localSongList.length > 0 ? rankCandidates(lxItem, localIndex) : [];
+        const picked = candidates.find((c) => !usedLocalIds.has(c.song.id)) || null;
+        if (picked) {
+          usedLocalIds.add(picked.song.id);
+          const rawSong = localSongById.get(picked.song.id);
+          if (rawSong) {
+            const entry = buildLocalFoliaEntry(rawSong, nowTs);
+            if (!seenEntryKeys.has(entry.key)) {
+              seenEntryKeys.add(entry.key);
+              matchedEntries.push(entry);
+            }
+            return;
+          }
+        }
+        if (favorite.navidromeTrack && favorite.navidromeTrack.id) {
+          const entry = buildNavidromeFoliaEntry(favorite.navidromeTrack, nowTs);
+          if (!seenEntryKeys.has(entry.key)) {
+            seenEntryKeys.add(entry.key);
+            matchedEntries.push(entry);
+          }
+          return;
+        }
+        const missItem = { id: lxItem.id, name: lxItem.title, singer: lxItem.artist };
+        const hint = classifyMissing(lxItem, hints);
+        if (hint) missItem.hint = hint;
+        finalUnmatched.push(missItem);
+      });
+    } else {
+      matchedIds.forEach((songId) => {
+        const rawSong = localSongById.get(String(songId));
+        if (!rawSong) return;
+        const entry = buildLocalFoliaEntry(rawSong, nowTs);
+        if (!seenEntryKeys.has(entry.key)) {
+          seenEntryKeys.add(entry.key);
+          matchedEntries.push(entry);
+        }
+      });
+      finalUnmatched.push(...rawUnmatched);
+    }
+
+    const effectiveMatchedCount = isNavidromeSource ? matchedEntries.length : matchedIds.length;
+    if (effectiveMatchedCount === 0) {
+      throw new Error('没有匹配到可同步的歌曲，已停止同步');
     }
     if (isCancelled()) {
       throw syncCancelledError();
@@ -1218,43 +1733,55 @@ const syncOnce = async (folium, reason, options = {}) => {
       syncMode === SYNC_MODE_MIRROR
       && reason === 'startup'
       && lastMatchedCount >= 60
-      && matchedIds.length < lastMatchedCount * 0.6
+      && effectiveMatchedCount < lastMatchedCount * 0.6
     ) {
-      throw new Error(`匹配结果异常下降（上次 ${lastMatchedCount} 首、本次 ${matchedIds.length} 首），已中止自动完全同步以免误删收藏；如确认无误，请手动执行“同步 LX Music 收藏”。`);
+      throw new Error(`匹配结果异常下降（上次 ${lastMatchedCount} 首、本次 ${effectiveMatchedCount} 首），已中止自动完全同步以免误删收藏；如确认无误，请手动执行同步。`);
     }
 
-    // 变化预估：手动「完全同步」会移除收藏时，先要求再点一次确认。
+    const currentFolia = await readFoliaFavoriteEntries();
+    const plannedPreviousEntries = currentFolia ? currentFolia.entries : [];
+    const plannedNextEntries = syncMode === SYNC_MODE_MERGE
+      ? dedupeEntries([...plannedPreviousEntries, ...matchedEntries])
+      : matchedEntries;
+    const plannedAfterEntryKeys = new Set(plannedNextEntries.map((e) => e.key));
+    const plannedRemovedEntries = plannedPreviousEntries.filter((e) => !plannedAfterEntryKeys.has(e.key));
+
     const plannedPreviousIds = await readFavoriteSongIds(database);
     const plannedNextIds = syncMode === SYNC_MODE_MERGE
       ? dedupeIds([...plannedPreviousIds, ...matchedIds])
       : matchedIds;
     const plannedAfterSet = new Set(plannedNextIds);
     const plannedRemovedIds = plannedPreviousIds.filter((id) => !plannedAfterSet.has(id));
+    const plannedRemovedCount = currentFolia ? plannedRemovedEntries.length : plannedRemovedIds.length;
+
     if (
       syncMode === SYNC_MODE_MIRROR
       && reason !== 'startup'
-      && plannedRemovedIds.length > 0
+      && plannedRemovedCount > 0
       && !allowMirrorRemoval()
     ) {
-      const confirmError = new Error(`本次「完全同步」会移除 ${plannedRemovedIds.length} 首 LX 里没有的收藏`);
+      const confirmError = new Error(`本次「完全同步」会移除 ${plannedRemovedCount} 首源歌单里没有的收藏`);
       confirmError.needsMirrorConfirm = true;
-      confirmError.removedCount = plannedRemovedIds.length;
+      confirmError.removedCount = plannedRemovedCount;
       throw confirmError;
     }
 
-    // 备份先于写入，且只在收藏真的会发生变化时写：备份失败时不会改动收藏，
-    // 宁可不改，也不留下「改了却没有恢复点」的状态。
-    if (!sameIds(plannedPreviousIds, plannedNextIds)) {
+    const foliaChanged = currentFolia ? !sameEntryKeys(plannedPreviousEntries, plannedNextEntries) : false;
+    const legacyChanged = matchedIds.length > 0 ? !sameIds(plannedPreviousIds, plannedNextIds) : false;
+
+    if (foliaChanged || legacyChanged) {
       await folium.rpc.call('lx.write-backup', buildBackupPayload({
         beforeIds: plannedPreviousIds,
         afterIds: plannedNextIds,
+        beforeEntries: currentFolia ? plannedPreviousEntries : undefined,
+        afterEntries: currentFolia ? plannedNextEntries : undefined,
         reason,
         mode: syncMode,
         songs,
         extraCounts: {
           source: favorites.length,
-          matched: matchedIds.length,
-          unmatched: unmatched.length
+          matched: effectiveMatchedCount,
+          unmatched: finalUnmatched.length
         }
       }));
     }
@@ -1262,55 +1789,74 @@ const syncOnce = async (folium, reason, options = {}) => {
       throw syncCancelledError();
     }
 
-    // 在同一事务里按最新数据重算并写回；合并模式下与最新 songIds 取并集，
-    // 用户在这一期间新建/修改其它歌单也不会被旧数组覆盖。
-    const applied = await applyFavoriteUpdate(database, (previousIds) => (
-      syncMode === SYNC_MODE_MERGE
-        ? dedupeIds([...previousIds, ...matchedIds])
-        : matchedIds
-    ));
-    if (applied.changed) {
+    let foliaResult = null;
+    try {
+      foliaResult = await applyFoliaFavoriteEntries((prevEntries) => (
+        syncMode === SYNC_MODE_MERGE
+          ? dedupeEntries([...prevEntries, ...matchedEntries])
+          : matchedEntries
+      ));
+    } catch (foliaErr) {
+      folium.log.warn('写入 FoliaPlaylistsDB 失败，尝试仅更新本地收藏', foliaErr);
+    }
+
+    const appliedLegacy = matchedIds.length > 0
+      ? await applyFavoriteUpdate(database, (previousIds) => (
+        syncMode === SYNC_MODE_MERGE
+          ? dedupeIds([...previousIds, ...matchedIds])
+          : matchedIds
+      ))
+      : { previousIds: plannedPreviousIds, nextIds: plannedPreviousIds, changed: false };
+
+    const changed = Boolean(foliaResult?.changed || appliedLegacy.changed);
+    if (changed) {
       window.dispatchEvent(new CustomEvent('folia-local-music-updated'));
     }
 
-    const beforeSet = new Set(applied.previousIds);
-    const afterSet = new Set(applied.nextIds);
-    const addedIds = applied.nextIds.filter((id) => !beforeSet.has(id));
-    const removedIds = applied.previousIds.filter((id) => !afterSet.has(id));
-    const hintCounts = countMissingHints(unmatched);
+    const beforeKeys = new Set((foliaResult?.previousEntries || []).map((e) => e.key));
+    const afterKeys = new Set((foliaResult?.nextEntries || []).map((e) => e.key));
+    const addedCount = foliaResult
+      ? foliaResult.nextEntries.filter((e) => !beforeKeys.has(e.key)).length
+      : appliedLegacy.nextIds.filter((id) => !new Set(appliedLegacy.previousIds).has(id)).length;
+    const removedCount = foliaResult
+      ? foliaResult.previousEntries.filter((e) => !afterKeys.has(e.key)).length
+      : appliedLegacy.previousIds.filter((id) => !new Set(appliedLegacy.nextIds).has(id)).length;
+
+    const hintCounts = countMissingHints(finalUnmatched);
     const roots = Array.isArray(favoriteResponse?.downloadRoots) ? favoriteResponse.downloadRoots : [];
     const summary = {
       reason,
       mode: syncMode,
+      source: favoriteResponse?.source || 'lx-db',
+      playlistName: resolvedPlaylistName,
       sourceCount: favorites.length,
-      localSongCount: localSongs.length,
-      matchedCount: matchedIds.length,
-      unmatchedCount: unmatched.length,
+      localSongCount: localSongList.length,
+      matchedCount: effectiveMatchedCount,
+      unmatchedCount: finalUnmatched.length,
       sharedCount: shared.length,
-      previousCount: applied.previousIds.length,
-      nextCount: applied.nextIds.length,
-      addedCount: addedIds.length,
-      removedCount: removedIds.length,
-      changed: applied.changed,
+      previousCount: foliaResult ? foliaResult.previousEntries.length : appliedLegacy.previousIds.length,
+      nextCount: foliaResult ? foliaResult.nextEntries.length : appliedLegacy.nextIds.length,
+      addedCount,
+      removedCount,
+      changed,
       downloadedMissingCount: hintCounts.downloaded,
       scanMaybeMissingCount: hintCounts.maybe,
-      unmatched: unmatched.slice(0, 30),
+      unmatched: finalUnmatched.slice(0, 30),
       shared: shared.slice(0, 30),
       databasePath: favoriteResponse?.databasePath || '',
       downloadRoots: roots.slice(0, MAX_STATUS_ROOTS)
     };
 
-    // 缺失快照有上限；截断时保留总数（missingCount），面板据此显示。
     try {
       await writePersistedState(MISSING_SNAPSHOT_KEY, {
         at: new Date().toISOString(),
         mode: syncMode,
         sourceCount: favorites.length,
-        matchedCount: matchedIds.length,
-        missingCount: unmatched.length,
+        matchedCount: effectiveMatchedCount,
+        missingCount: finalUnmatched.length,
         sharedCount: shared.length,
-        itemsTruncated: unmatched.length > MAX_SNAPSHOT_ITEMS,
-        items: unmatched.slice(0, MAX_SNAPSHOT_ITEMS)
+        itemsTruncated: finalUnmatched.length > MAX_SNAPSHOT_ITEMS,
+        items: finalUnmatched.slice(0, MAX_SNAPSHOT_ITEMS)
       });
     } catch (error) {
       folium.log.warn('写入缺失快照失败', error);
@@ -1325,8 +1871,10 @@ const syncOnce = async (folium, reason, options = {}) => {
     }
     try {
       await writePersistedState(SYNC_STATE_KEY, {
-        lastMatchedCount: matchedIds.length,
-        lastSyncAt: Date.now()
+        lastMatchedCount: effectiveMatchedCount,
+        lastSyncAt: Date.now(),
+        lastPlaylistName: resolvedPlaylistName,
+        lastSource: summary.source,
       });
     } catch (error) {
       await folium.rpc.call('lx.append-log', {
@@ -1729,9 +2277,10 @@ export default function activate(folium) {
         if (disposed || summary?.skipped) {
           return summary || null;
         }
+        const srcLabel = summary.playlistName ? `「${summary.playlistName}」歌单` : 'LX 收藏';
         const text = summary.changed
-          ? `【${syncModeLabel(summary.mode)}】LX 收藏已同步：匹配 ${summary.matchedCount}/${summary.sourceCount} 首`
-          : `【${syncModeLabel(summary.mode)}】LX 收藏已检查：${summary.matchedCount}/${summary.sourceCount} 首，无需改动`;
+          ? `【${syncModeLabel(summary.mode)}】已从${srcLabel}同步：${summary.matchedCount}/${summary.sourceCount} 首`
+          : `【${syncModeLabel(summary.mode)}】${srcLabel}已检查：${summary.matchedCount}/${summary.sourceCount} 首，无需改动`;
         folium.ui.toast(text, { type: summary.unmatchedCount > 0 ? 'info' : 'success', durationMs: 6000 });
         if (summary.downloadedMissingCount > 0) {
           folium.ui.toast(
@@ -1934,11 +2483,15 @@ export default function activate(folium) {
         }
         try {
           const fileSettings = await folium.rpc.call('lx.read-settings');
-          if (fileSettings && fileSettings.mode) {
-            const fileMode = normalizeSyncMode(fileSettings.mode);
-            if (fileMode !== currentSyncMode) {
-              currentSyncMode = fileMode;
-              modeSection.settings.set({ mode: fileMode });
+          if (fileSettings) {
+            if (fileSettings.sourceType) currentSourceType = normalizeSourceType(fileSettings.sourceType);
+            if (fileSettings.playlistName) currentPlaylistName = normalizePlaylistName(fileSettings.playlistName);
+            if (fileSettings.mode) {
+              const fileMode = normalizeSyncMode(fileSettings.mode);
+              if (fileMode !== currentSyncMode) {
+                currentSyncMode = fileMode;
+                modeSection.settings.set({ mode: fileMode });
+              }
             }
           }
         } catch {
@@ -1951,6 +2504,8 @@ export default function activate(folium) {
         try {
           const fileSettings = await folium.rpc.call('lx.read-settings');
           currentSyncMode = normalizeSyncMode(fileSettings?.mode);
+          currentSourceType = normalizeSourceType(fileSettings?.sourceType);
+          currentPlaylistName = normalizePlaylistName(fileSettings?.playlistName);
         } catch {
           // 保持默认的“只增加”
         }

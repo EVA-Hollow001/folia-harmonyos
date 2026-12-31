@@ -116,7 +116,7 @@ export const FoliumProgressButtons: React.FC<{ slot: FoliumProgressButtonSlot; c
         .sort(byOrder);
     if (buttons.length === 0) return null;
     return (
-        <div className="flex items-center gap-1 shrink-0" data-folium-slot={slot} onClick={keepClickInside}>
+        <div className="flex items-center gap-0.5 sm:gap-1 shrink-0" data-folium-slot={slot} onClick={keepClickInside}>
             {buttons.map((entry) => (
                 <FoliumMountHost
                     key={entry.id}

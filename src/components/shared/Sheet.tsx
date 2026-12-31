@@ -280,8 +280,16 @@ const SheetFrame: React.FC<SheetFrameProps> = ({
             inert={!isPresent}
             className={`fixed inset-0 z-[200] flex justify-center p-4 ${restHeight ? 'items-start' : 'items-center'}`}
             style={restHeight
-                ? { ...overlayTokens(isDaylight, theme), paddingTop: `max(16px, calc(50vh - ${restHeight / 2}px))` }
-                : overlayTokens(isDaylight, theme)}
+                ? {
+                    ...overlayTokens(isDaylight, theme),
+                    paddingTop: `max(calc(var(--safe-area-top, 0px) + 16px), calc(50vh - ${restHeight / 2}px))`,
+                    paddingBottom: 'calc(var(--safe-area-bottom, 0px) + 16px)',
+                }
+                : {
+                    ...overlayTokens(isDaylight, theme),
+                    paddingTop: 'calc(var(--safe-area-top, 0px) + 16px)',
+                    paddingBottom: 'calc(var(--safe-area-bottom, 0px) + 16px)',
+                }}
             onMouseDown={(event) => {
                 isMouseDownOnOverlayRef.current = event.target === event.currentTarget;
             }}

@@ -34,7 +34,7 @@
 /* 天头与地脚：各一道淡细线。 */
 .bravais-wide-spine-head {
     position: absolute;
-    top: 10px;
+    top: calc(10px + var(--safe-area-top, 0px));
     right: 14px;
     left: 14px;
     height: 1px;
@@ -52,7 +52,7 @@
     gap: 12px;
 }
 
-.bravais-wide-rail { grid-row: 1; padding-top: 28px; overflow-y: auto; scrollbar-width: none; }
+.bravais-wide-rail { grid-row: 1; padding-top: calc(28px + var(--safe-area-top, 0px)); overflow-y: auto; scrollbar-width: none; }
 /* 书背底部比右栏页脚高一层：「⋯」菜单从这里往右栏伸，不能被本页工具盖住、点穿。 */
 .bravais-wide-rail-foot { z-index: 2; grid-row: 2; justify-content: flex-end; padding: 14px 0 18px; }
 
@@ -86,7 +86,7 @@
     padding: 0 14px 0 12px;
 }
 
-.bravais-wide-page { grid-row: 1; padding-top: 24px; overflow-y: auto; scrollbar-width: none; }
+.bravais-wide-page { grid-row: 1; padding-top: calc(24px + var(--safe-area-top, 0px)); overflow-y: auto; scrollbar-width: none; }
 .bravais-wide-page-foot { grid-row: 2; justify-content: flex-end; padding-top: 14px; padding-bottom: 18px; }
 
 /* 章名：页名大字，下面一道淡细线。 */
@@ -228,7 +228,7 @@
     .bravais-seam-home-wide .bravais-seam-tools .bravais-seam-icon.is-wide { width: 32px; height: 32px; padding: 0; }
     /* 舞台那一格横跨两列，32px 宽要在两列里居中。 */
     .bravais-seam-home-wide .bravais-seam-tools .bravais-seam-icon.is-wide { justify-self: center; }
-    .bravais-seam-home-wide .bravais-wide-rail { padding-top: 24px; gap: 8px; }
+    .bravais-seam-home-wide .bravais-wide-rail { padding-top: calc(24px + var(--safe-area-top, 0px)); gap: 8px; }
     .bravais-seam-home.bravais-seam-home-wide .bravais-seam-tabs .bravais-seam-home-tab { padding: 9px 5px; }
     .bravais-seam .bravais-wide-account-button { width: 34px; height: 34px; padding: 2px; }
     .bravais-wide-account-button > * { width: 28px; height: 28px; }
@@ -240,7 +240,7 @@
 }
 .bravais-seam-home-mod .bravais-mod-page {
     grid-row: 1 / -1;
-    padding: 20px 18px 0 18px;
+    padding: calc(20px + var(--safe-area-top, 0px)) 18px 0 18px;
     gap: 12px;
     overflow: hidden;
 }

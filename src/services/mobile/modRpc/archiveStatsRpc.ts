@@ -3,6 +3,8 @@
 
 import { makeId, readModState, writeModState } from './rpcBus';
 import { mobileGetSettings } from '../harmonyMobileHost';
+import { getNavidromeConfig, navidromeApi } from '../../navidromeService';
+import type { NavidromeConfig, SubsonicSong } from '../../../types/navidrome';
 
 function triggerDownloadText(filename: string, content: string, mime = 'application/json;charset=utf-8'): void {
     try {
@@ -494,26 +496,181 @@ export async function handleListeningStatsRpc(name: string, args: unknown[]): Pr
     return null;
 }
 
+function formatMmSs(durationSec: number): string {
+    const sec = Math.max(0, Math.round(Number(durationSec) || 0));
+    if (!sec) return '';
+    const m = Math.floor(sec / 60);
+    const s = sec % 60;
+    return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+function buildNavidromeTrackSnapshot(config: NavidromeConfig, track: SubsonicSong) {
+    const coverArtUrl = track.coverArt ? navidromeApi.getCoverArtUrl(config, track.coverArt, 600) : undefined;
+    return {
+        id: track.id,
+        title: track.title || '',
+        artist: track.artist || '',
+        album: track.album || '',
+        albumId: track.albumId,
+        artistId: track.artistId,
+        duration: Number(track.duration) || 0,
+        coverArt: track.coverArt,
+        coverArtUrl,
+        streamUrl: navidromeApi.getStreamUrl(config, track.id),
+        path: track.path,
+        suffix: track.suffix,
+        bitRate: track.bitRate,
+        contentType: track.contentType,
+        size: track.size,
+        track: track.track,
+        year: track.year,
+        bitDepth: track.bitDepth,
+        samplingRate: track.samplingRate,
+        channelCount: track.channelCount,
+        starred: track.starred,
+    };
+}
+
+async function readNavidromePlaylistFavoritesMobile(targetName: string) {
+    const config = getNavidromeConfig();
+    if (!config?.serverUrl || !config.username) return null;
+    const playlists = await navidromeApi.getPlaylists(config);
+    const availablePlaylists = playlists.map((p) => ({
+        id: p.id,
+        name: p.name,
+        songCount: Number(p.songCount) || 0,
+    }));
+    const query = String(targetName || '').trim().toLowerCase();
+    let matched = query
+        ? playlists.find((p) => p.name.trim().toLowerCase() === query || p.id.trim().toLowerCase() === query)
+        : undefined;
+    if (!matched && query) {
+        matched = playlists.find((p) => p.name.trim().toLowerCase().includes(query));
+    }
+    if (!matched && !query && playlists.length > 0) {
+        matched = playlists[0];
+    }
+    if (!matched) {
+        return {
+            found: false,
+            reason: 'playlist-not-found',
+            playlistName: targetName || '03',
+            availablePlaylists,
+            databasePath: '',
+            items: [],
+            downloadIndex: {},
+            scannedFiles: [],
+            downloadRoots: [],
+        };
+    }
+    const detail = await navidromeApi.getPlaylist(config, matched.id);
+    const entries = Array.isArray(detail?.entry) ? detail.entry : [];
+    const items = entries.map((track) => {
+        const navidromeTrack = buildNavidromeTrackSnapshot(config, track);
+        return {
+            id: String(track.id),
+            name: String(track.title || '').trim(),
+            singer: String(track.artist || '').trim(),
+            source: 'navidrome',
+            interval: formatMmSs(track.duration),
+            albumName: String(track.album || ''),
+            durationSec: Math.round(Number(track.duration) || 0),
+            coverUrl: track.coverArt ? navidromeApi.getCoverArtUrl(config, track.coverArt, 300) : '',
+            navidromeTrack,
+        };
+    }).filter((item) => item.name.length > 0);
+    return {
+        found: true,
+        source: 'navidrome',
+        playlistId: matched.id,
+        playlistName: matched.name,
+        databasePath: `navidrome://playlist/${matched.name}`,
+        availablePlaylists,
+        items,
+        downloadIndex: {},
+        scannedFiles: [],
+        downloadRoots: [],
+    };
+}
+
+const LX_VALID_SOURCE_TYPES = new Set(['auto', 'navidrome', 'lx-db', 'imported']);
+const LX_SETTINGS_DEFAULT = { mode: 'merge', sourceType: 'auto', playlistName: '03' };
+
 export async function handleLxFavoritesSyncRpc(name: string, args: unknown[]): Promise<unknown> {
     const modId = 'lx-favorites-sync';
-    if (name === 'lx.read-settings') return readModState(modId, 'settings', { mode: 'merge' });
+    const readLxSettings = async () => {
+        const stored = await readModState<Record<string, unknown> | null>(modId, 'settings', null);
+        const mode = stored?.mode === 'mirror' ? 'mirror' : 'merge';
+        const rawSource = String(stored?.sourceType ?? 'auto');
+        const sourceType = LX_VALID_SOURCE_TYPES.has(rawSource) ? rawSource : 'auto';
+        const playlistName = typeof stored?.playlistName === 'string' && stored.playlistName.trim()
+            ? stored.playlistName.trim()
+            : '03';
+        return { mode, sourceType, playlistName };
+    };
+    if (name === 'lx.read-settings') return readLxSettings();
     if (name === 'lx.write-settings') {
-        await writeModState(modId, 'settings', args[0] ?? { mode: 'merge' });
-        return { ok: true };
+        const cur = await readLxSettings();
+        const patch = (args[0] && typeof args[0] === 'object') ? (args[0] as Record<string, unknown>) : {};
+        const next = {
+            mode: patch.mode === 'mirror' || patch.mode === 'merge' ? patch.mode : cur.mode,
+            sourceType: typeof patch.sourceType === 'string' && LX_VALID_SOURCE_TYPES.has(patch.sourceType)
+                ? patch.sourceType
+                : cur.sourceType,
+            playlistName: typeof patch.playlistName === 'string' && patch.playlistName.trim()
+                ? patch.playlistName.trim()
+                : (patch.playlistName === '' ? '03' : cur.playlistName),
+        };
+        await writeModState(modId, 'settings', next);
+        return next;
+    }
+    if (name === 'lx.list-navidrome-playlists') {
+        const config = getNavidromeConfig();
+        if (!config?.serverUrl || !config.username) {
+            return { ok: false, configured: false, playlists: [] };
+        }
+        try {
+            const list = await navidromeApi.getPlaylists(config);
+            return {
+                ok: true,
+                configured: true,
+                playlists: list.map((p) => ({
+                    id: p.id,
+                    name: p.name,
+                    songCount: Number(p.songCount) || 0,
+                })),
+            };
+        } catch (err) {
+            return {
+                ok: false,
+                configured: true,
+                error: err instanceof Error ? err.message : String(err),
+                playlists: [],
+            };
+        }
     }
     if (name === 'lx.read-status') return readModState(modId, 'status', null);
     if (name === 'lx.write-status') {
         await writeModState(modId, 'status', args[0] ?? null);
         return { ok: true };
     }
-    if (name === 'lx.read-backup-list') return readModState(modId, '__mobile_backups', []);
-    if (name === 'lx.write-backup') {
+    if (name === 'lx.read-backup-list') {
         const list = await readModState<Array<Record<string, unknown>>>(modId, '__mobile_backups', []);
-        const entry = { id: makeId('bak'), createdAt: Date.now(), data: args[0] ?? null };
+        return Array.isArray(list) ? list : [];
+    }
+    if (name === 'lx.write-backup') {
+        const payload = (args[0] && typeof args[0] === 'object') ? (args[0] as Record<string, unknown>) : {};
+        const list = await readModState<Array<Record<string, unknown>>>(modId, '__mobile_backups', []);
+        const id = `${makeId('bak')}.json`;
+        const entry = {
+            ...payload,
+            file: id,
+            at: typeof payload.at === 'string' && payload.at ? payload.at : new Date().toISOString(),
+        };
         list.unshift(entry);
-        if (list.length > 10) list.length = 10;
+        if (list.length > 30) list.length = 30;
         await writeModState(modId, '__mobile_backups', list);
-        return { ok: true, id: entry.id };
+        return { ok: true, file: id };
     }
     if (name === 'lx.append-log') return { ok: true };
     if (name === 'lx.import-favorites') {
@@ -535,12 +692,53 @@ export async function handleLxFavoritesSyncRpc(name: string, args: unknown[]): P
         return { ok: true, count: items.length };
     }
     if (name === 'lx.read-favorites') {
-        const imported = await readModState<{ items?: unknown[] } | null>(modId, '__mobile_imported_favorites_v1', null);
-        const items = Array.isArray(imported?.items) ? imported.items : [];
-        if (items.length > 0) {
-            return { found: true, source: 'imported', databasePath: 'mobile://lx-imported', items, downloadIndex: {}, scannedFiles: [], downloadRoots: [] };
+        const settings = await readLxSettings();
+        const payload = (args[0] && typeof args[0] === 'object') ? (args[0] as Record<string, unknown>) : {};
+        const rawSource = typeof payload.sourceType === 'string' && LX_VALID_SOURCE_TYPES.has(payload.sourceType)
+            ? payload.sourceType
+            : settings.sourceType;
+        const playlistName = typeof payload.playlistName === 'string' && payload.playlistName.trim()
+            ? payload.playlistName.trim()
+            : settings.playlistName || LX_SETTINGS_DEFAULT.playlistName;
+
+        const readImported = async () => {
+            const imported = await readModState<{ items?: unknown[] } | null>(modId, '__mobile_imported_favorites_v1', null);
+            const items = Array.isArray(imported?.items) ? imported.items : [];
+            if (items.length > 0) {
+                return {
+                    found: true,
+                    source: 'imported',
+                    playlistName: '已导入文件',
+                    databasePath: 'mobile://lx-imported',
+                    items,
+                    downloadIndex: {},
+                    scannedFiles: [],
+                    downloadRoots: [],
+                };
+            }
+            return null;
+        };
+
+        if (rawSource === 'navidrome') {
+            const res = await readNavidromePlaylistFavoritesMobile(playlistName);
+            if (res) return res;
+            return { found: false, reason: 'no-navidrome', playlistName, databasePath: '', items: [], downloadIndex: {}, scannedFiles: [], downloadRoots: [] };
         }
-        return { found: false, reason: 'no-db', databasePath: '', items: [], downloadIndex: {}, scannedFiles: [], downloadRoots: [] };
+        if (rawSource === 'imported') {
+            const imported = await readImported();
+            if (imported) return imported;
+            return { found: false, reason: 'no-imported', playlistName, databasePath: '', items: [], downloadIndex: {}, scannedFiles: [], downloadRoots: [] };
+        }
+        if (rawSource === 'lx-db') {
+            return { found: false, reason: 'no-db', playlistName, databasePath: '', items: [], downloadIndex: {}, scannedFiles: [], downloadRoots: [] };
+        }
+        // auto: 优先 Navidrome 指定歌单（默认 03），其次已导入 JSON/.lxmc
+        const navi = await readNavidromePlaylistFavoritesMobile(playlistName);
+        if (navi && navi.found) return navi;
+        const imported = await readImported();
+        if (imported) return imported;
+        if (navi) return navi;
+        return { found: false, reason: 'no-db', playlistName, databasePath: '', items: [], downloadIndex: {}, scannedFiles: [], downloadRoots: [] };
     }
     return { ok: true };
 }

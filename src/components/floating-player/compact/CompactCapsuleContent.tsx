@@ -120,6 +120,7 @@ const CompactCapsuleContent: React.FC<CompactCapsuleContentProps> = ({
             trackColor={trackColor}
             disabled={controlsDisabled}
             collapsed={collapsed}
+            hideModButtons={collapsed}
             variant={variant === 'line' ? 'line' : 'default'}
         />
     );

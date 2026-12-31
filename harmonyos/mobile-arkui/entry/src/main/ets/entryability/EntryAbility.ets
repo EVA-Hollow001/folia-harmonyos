@@ -21,8 +21,8 @@ export default class EntryAbility extends UIAbility {
     AppStorage.setOrCreate<number>('safeAreaBottom', 0);
     AppStorage.setOrCreate<number>('safeAreaLeft', 0);
     AppStorage.setOrCreate<number>('safeAreaRight', 0);
-    AppStorage.setOrCreate<string>('mobileGlassMode', 'ambient');
-    AppStorage.setOrCreate<boolean>('mobileImmersiveLight', true);
+    AppStorage.setOrCreate<string>('mobileGlassMode', 'off');
+    AppStorage.setOrCreate<boolean>('mobileImmersiveLight', false);
     AppStorage.setOrCreate<string>('mobileThemeBg', '#FF09090B');
     this.syncColorMode(this.context.config?.colorMode);
     if (want.parameters) {
@@ -73,7 +73,7 @@ export default class EntryAbility extends UIAbility {
 
   private applyImmersive(mainWin: window.Window): void {
     try {
-      const mode = AppStorage.get<string>('mobileGlassMode') ?? 'ambient';
+      const mode = AppStorage.get<string>('mobileGlassMode') ?? 'off';
       const themeBg = AppStorage.get<string>('mobileThemeBg') ?? '#FF09090B';
       mainWin.setWindowBackgroundColor(mode === 'desktop' ? '#00000000' : themeBg);
     } catch (bgErr) {
@@ -110,10 +110,13 @@ export default class EntryAbility extends UIAbility {
           try {
             const cutoutArea = mainWin.getWindowAvoidArea(window.AvoidAreaType.TYPE_CUTOUT);
             const navArea = mainWin.getWindowAvoidArea(window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR);
-            const topPx = cutoutArea.topRect.height;
-            const bottomPx = navArea.bottomRect.height;
-            const leftPx = cutoutArea.leftRect.width;
-            const rightPx = cutoutArea.rightRect.width;
+            const sysArea = mainWin.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM);
+            const cutoutTopPx = cutoutArea.topRect.height > 0 ? (cutoutArea.topRect.top + cutoutArea.topRect.height) : 0;
+            const topPx = Math.max(cutoutTopPx, sysArea.topRect.height);
+            const bottomPx = Math.max(navArea.bottomRect.height, sysArea.bottomRect.height);
+            const cutoutLeftPx = cutoutArea.leftRect.width > 0 ? (cutoutArea.leftRect.left + cutoutArea.leftRect.width) : 0;
+            const leftPx = Math.max(cutoutLeftPx, sysArea.leftRect.width);
+            const rightPx = Math.max(cutoutArea.rightRect.width, sysArea.rightRect.width);
             const uiCtx = mainWin.getUIContext();
             const topVp = Math.round(uiCtx.px2vp(topPx));
             const bottomVp = Math.round(uiCtx.px2vp(bottomPx));
@@ -123,6 +126,7 @@ export default class EntryAbility extends UIAbility {
             AppStorage.setOrCreate<number>('safeAreaBottom', bottomVp);
             AppStorage.setOrCreate<number>('safeAreaLeft', leftVp);
             AppStorage.setOrCreate<number>('safeAreaRight', rightVp);
+            console.info(`[FoliaSafeArea] top=${topVp} bottom=${bottomVp} left=${leftVp} right=${rightVp}`);
           } catch (ae) {
             const abe = ae as BusinessError;
             console.warn(`[FoliaMobile] updateSafeArea warn: ${abe?.code} ${abe?.message}`);

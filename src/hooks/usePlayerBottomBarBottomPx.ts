@@ -12,6 +12,7 @@ import {
     resolvePlayerSubtitleBottomFromPresence,
 } from '../utils/playerBottomBarLayout';
 import { useBottomDockStore } from '../stores/useBottomDockStore';
+import { useSafeAreaBottomPx } from '../services/mobile/harmonyMobileHost';
 
 // src/hooks/usePlayerBottomBarBottomPx.ts
 // 所有贴在底部基线上的组件从这里取自己的 bottom：把全局抬升量叠加到各自原有的底距上。
@@ -22,12 +23,13 @@ import { useBottomDockStore } from '../stores/useBottomDockStore';
  */
 export const usePlayerBottomBarBottomPx = (
     componentBaseBottomPx = PLAYER_BOTTOM_BAR_BASE_OFFSET_PX,
-): MotionValue<number> => (
-    useTransform(
+): MotionValue<number> => {
+    const safeBottomPx = useSafeAreaBottomPx();
+    return useTransform(
         playerBottomBarLiveOffset,
-        value => resolvePlayerBottomComponentBottomPx(value, componentBaseBottomPx),
-    )
-);
+        value => resolvePlayerBottomComponentBottomPx(value, componentBaseBottomPx) + safeBottomPx,
+    );
+};
 
 /** 原来的 `bottom-28 sm:bottom-6`，即 sm 断点上下各自的底距。 */
 const SIDE_PANEL_BASE_BOTTOM_PX = { wide: 24, narrow: 112 } as const;
@@ -61,6 +63,7 @@ const SUBTITLE_PRESENCE_SPRING = { stiffness: 280, damping: 28 } as const;
  * - 跟随基线抬高要跟手，直接读共享信号，不经过 spring，否则会落后于其他组件。
  */
 export const usePlayerSubtitleBottomPx = (isPlayerChromeHidden: boolean): MotionValue<number> => {
+    const safeBottomPx = useSafeAreaBottomPx();
     const isBottomBarHost = useIsPlayerBottomBarHost();
     const previewOffset = usePreviewBottomBarOffset();
     const isControlBarHidden = usePlayerChromeSettingsStore(state => state.hidePlayerProgressBar);
@@ -81,7 +84,7 @@ export const usePlayerSubtitleBottomPx = (isPlayerChromeHidden: boolean): Motion
             isBottomBarHost ? offset : previewOffset,
             presence,
             isCompact ? COMPACT_SUBTITLE_GEOMETRY : undefined,
-        ),
+        ) + (isBottomBarHost ? safeBottomPx : 0),
     );
 };
 

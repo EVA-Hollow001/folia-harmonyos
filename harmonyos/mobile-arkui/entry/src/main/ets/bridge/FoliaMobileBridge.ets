@@ -112,7 +112,7 @@ interface WindowGlassConfigPayload {
   themeBg?: string;
 }
 
-const WINDOW_GLASS_VAULT_KEY = '__folia_window_glass_v1';
+const WINDOW_GLASS_VAULT_KEY = '__folia_window_glass_v2';
 
 function normalizeArgbHex(input: string | undefined, fallback: string): string {
   const s = (input ?? '').trim();
@@ -735,8 +735,8 @@ export class FoliaMobileBridge {
       }
       if (action === 'getWindowGlassConfig') {
         await this.initPromise;
-        let mode = AppStorage.get<string>('mobileGlassMode') ?? 'ambient';
-        let immersiveLight = AppStorage.get<boolean>('mobileImmersiveLight') ?? true;
+        let mode = AppStorage.get<string>('mobileGlassMode') ?? 'off';
+        let immersiveLight = AppStorage.get<boolean>('mobileImmersiveLight') ?? false;
         let themeBg = AppStorage.get<string>('mobileThemeBg') ?? '#FF09090B';
         try {
           const raw = await this.vault.get(WINDOW_GLASS_VAULT_KEY);
@@ -764,11 +764,11 @@ export class FoliaMobileBridge {
       if (action === 'setWindowGlassConfig') {
         await this.initPromise;
         const p = JSON.parse(payloadJson) as WindowGlassConfigPayload;
-        const prevMode = AppStorage.get<string>('mobileGlassMode') ?? 'ambient';
+        const prevMode = AppStorage.get<string>('mobileGlassMode') ?? 'off';
         const mode = (p.mode === 'off' || p.mode === 'ambient' || p.mode === 'desktop') ? p.mode : prevMode;
         const immersiveLight = typeof p.immersiveLight === 'boolean'
           ? p.immersiveLight
-          : (AppStorage.get<boolean>('mobileImmersiveLight') ?? true);
+          : (AppStorage.get<boolean>('mobileImmersiveLight') ?? false);
         const themeBg = p.themeBg
           ? normalizeArgbHex(p.themeBg, AppStorage.get<string>('mobileThemeBg') ?? '#FF09090B')
           : (AppStorage.get<string>('mobileThemeBg') ?? '#FF09090B');

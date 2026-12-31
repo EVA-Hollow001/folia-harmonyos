@@ -13,6 +13,7 @@ import { useLibraryHomeTabsRegistration } from '../../core/home/useLibraryHomeSu
 import { useNavidromeHomeSectionStore } from '../../core/home/navidrome/useNavidromeHomeSectionStore';
 import { useThemeSettingsStore } from '../../../stores/useThemeSettingsStore';
 import { PRIMARY_MODIFIER_LABEL } from '../../../utils/platform';
+import { isHarmonyMobile } from '../../../services/mobile/harmonyMobileHost';
 import { LibraryTuiLocalList, LibraryTuiNavidromeList, LibraryTuiOnlineList } from './LibraryTuiHomeLists';
 import type { LibraryTuiPromptRequest } from './LibraryTuiPrompt';
 import { useLibraryTuiHomePageKeys } from './useLibraryTuiHomeKeyboard';
@@ -179,8 +180,12 @@ const LibraryTuiHome: React.FC<LibraryHomeSurfaceProps> = (props) => {
         <div
             data-library-home="tui"
             data-ponder-page-scope="none"
-            className={`relative flex h-full w-full flex-col overflow-hidden pt-8 font-mono ${devSwitchGutter}`}
-            style={{ backgroundColor: 'var(--bg-color)', color: 'var(--text-primary)' }}
+            className={`relative flex h-full w-full flex-col overflow-hidden ${isHarmonyMobile() ? '' : 'pt-8'} font-mono ${devSwitchGutter}`}
+            style={{
+                backgroundColor: 'var(--bg-color)',
+                color: 'var(--text-primary)',
+                paddingTop: isHarmonyMobile() ? 'calc(var(--safe-area-top, 0px) + 8px)' : undefined,
+            }}
         >
             <header className="shrink-0 border-b border-current/15 px-4 py-2 text-[13px]">
                 <div className="flex flex-wrap items-center gap-x-3 gap-y-1" role="tablist" aria-label={t('libraryTui.homeSources')}>

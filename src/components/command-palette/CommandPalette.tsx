@@ -727,8 +727,12 @@ const CommandPalette: React.FC<CommandPaletteProps> = ({
             {isOpen && (
                 <motion.div
                     data-folia-keyboard-window="true"
-                    className={`fixed inset-0 z-[150] flex items-start justify-center px-4 pt-[18vh] ${hasClearBackdrop ? '' : 'backdrop-blur-md'}`}
-                    style={overlayBackdrop}
+                    className={`fixed inset-0 z-[150] flex items-start justify-center px-4 ${hasClearBackdrop ? '' : 'backdrop-blur-md'}`}
+                    style={{
+                        ...overlayBackdrop,
+                        paddingTop: 'max(18vh, calc(var(--safe-area-top, 0px) + 16px))',
+                        paddingBottom: 'calc(var(--safe-area-bottom, 0px) + 16px)',
+                    }}
                     initial={{ opacity: 0 }}
                     animate={{ opacity: 1 }}
                     exit={{ opacity: 0 }}

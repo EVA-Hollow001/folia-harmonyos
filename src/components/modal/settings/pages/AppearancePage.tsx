@@ -51,35 +51,25 @@ type MobileGlassMode = 'off' | 'ambient' | 'desktop';
 const MobileGlassSection: React.FC = () => {
     const [mode, setMode] = React.useState<MobileGlassMode>(() => {
         try {
-            const v = localStorage.getItem('folia_mobile_glass_mode');
-            return v === 'off' || v === 'desktop' ? v : 'ambient';
+            const v = localStorage.getItem('folia_mobile_glass_mode_v2');
+            return v === 'ambient' || v === 'desktop' ? v : 'off';
         } catch {
-            return 'ambient';
-        }
-    });
-    const [immersiveLight, setImmersiveLight] = React.useState<boolean>(() => {
-        try {
-            return localStorage.getItem('folia_mobile_immersive_light') !== '0';
-        } catch {
-            return true;
+            return 'off';
         }
     });
 
-    const apply = (nextMode: MobileGlassMode, nextLight: boolean) => {
+    const apply = (nextMode: MobileGlassMode) => {
         setMode(nextMode);
-        setImmersiveLight(nextLight);
         const w = window as unknown as {
             __foliaApplyGlassConfig?: (cfg: { mode: MobileGlassMode; immersiveLight: boolean }) => Promise<unknown>;
         };
         if (typeof w.__foliaApplyGlassConfig === 'function') {
-            void w.__foliaApplyGlassConfig({ mode: nextMode, immersiveLight: nextLight });
+            void w.__foliaApplyGlassConfig({ mode: nextMode, immersiveLight: false });
         } else {
             try {
-                localStorage.setItem('folia_mobile_glass_mode', nextMode);
-                localStorage.setItem('folia_mobile_immersive_light', nextLight ? '1' : '0');
+                localStorage.setItem('folia_mobile_glass_mode_v2', nextMode);
                 localStorage.setItem('enable_player_page_native_blur', nextMode === 'ambient' ? 'true' : 'false');
                 document.documentElement.dataset.ohosGlass = nextMode;
-                document.documentElement.dataset.ohosImmersiveLight = nextLight ? '1' : '0';
                 window.dispatchEvent(new Event('ohos-blur-changed'));
             } catch {
                 // ignore
@@ -89,8 +79,8 @@ const MobileGlassSection: React.FC = () => {
 
     return (
         <Group
-            def={{ ...GLASS_GROUP, titleKey: '毛玻璃与沉浸光感' }}
-            foot="悬浮窗 / 自由多窗模式下，ArkUI 原生模糊层可实时透出系统桌面；全屏模式下受鸿蒙窗口管理机制限制，系统不提供跨桌面背景穿透，将自动柔和混合当前封面/主题氛围光避免纯黑底。"
+            def={{ ...GLASS_GROUP, titleKey: '毛玻璃背景' }}
+            foot="悬浮窗 / 自由多窗模式下，ArkUI 原生模糊层可实时透出系统桌面；全屏模式下受鸿蒙窗口管理机制限制，系统不提供跨桌面背景穿透。默认关闭以保持主题原始色彩。"
         >
             <Row
                 label="毛玻璃模式"
@@ -103,16 +93,7 @@ const MobileGlassSection: React.FC = () => {
                         { value: 'ambient', label: '封面柔焦' },
                         { value: 'desktop', label: '透出桌面' },
                     ]}
-                    onChange={(next) => apply(next, immersiveLight)}
-                />
-            </Row>
-            <Row
-                label="沉浸光感材质"
-                hint="启用 ArkUI API 26 ImmersiveMaterial 与顶部镜面高光条"
-            >
-                <Toggle
-                    checked={immersiveLight}
-                    onChange={(next) => apply(mode, next)}
+                    onChange={(next) => apply(next)}
                 />
             </Row>
         </Group>

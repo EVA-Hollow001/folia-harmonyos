@@ -41,6 +41,7 @@ import { buildOnlineGridTabs, OnlineGridTabsRow } from './OnlineGridTabs';
 import { openSettings } from '../../../../stores/useSettingsModalStore';
 import { useUpdateIndicator } from '../../../../hooks/useUpdateIndicator';
 import { useIsBottomLayoutCompact } from '../../../../stores/useBottomDockStore';
+import { isHarmonyMobile } from '../../../../services/mobile/harmonyMobileHost';
 
 // src/library/suites/grid/home/Grid3D.tsx
 // Glassmorphic interactive desktop home view replacing the legacy 3D carousel.
@@ -413,7 +414,7 @@ export const Grid3D: React.FC<Grid3DProps> = (props) => {
         >
 
             {/* Main Header Container (Fades out when sliding/interacting) */}
-            <div className="transition-opacity duration-300 ease-in-out z-20 opacity-100 select-none">
+            <div className="transition-opacity duration-300 ease-in-out z-20 opacity-100 select-none" style={{ paddingTop: 'var(--safe-area-top, 0px)' }}>
                 {/* 页头是道推拉门：紧凑档点开搜索时，整排按钮向左滑出，搜索框从右边滑进来占满整条页头；
                     收起时两边各自滑回。进出都只做 transform——不给祖先加 opacity 或 filter，那会把
                     backdrop-filter 的取样根截断在容器里。这一层横着裁切：滑出去的两层由它收掉，
@@ -426,7 +427,7 @@ export const Grid3D: React.FC<Grid3DProps> = (props) => {
                     中间这一块是 auto 宽、不参与伸缩：窗口再窄也不压它，先让两边让出位置。
                     横向在窄窗口收窄到 16px；窗口很窄时只收每个页签的左右内边距。 */}
                 <div
-                    className="items-center w-full max-w-7xl mx-auto px-4 md:px-8 py-8 transition-transform duration-300 ease-out grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)]"
+                    className={`items-center w-full max-w-7xl mx-auto px-4 md:px-8 ${isHarmonyMobile() ? 'py-4' : 'py-8'} transition-transform duration-300 ease-out grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)]`}
                     style={{ transform: isCompact && isCompactSearchOpen ? 'translateX(-100%)' : 'translateX(0)' }}
                 >
                     {/* Left title and settings */}

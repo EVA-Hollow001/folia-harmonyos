@@ -90,8 +90,8 @@ export const Segments = <T extends string>({ value, options, onChange, size = 'm
                     const share = !fill
                         ? `shrink-0${option.iconOnly ? ' w-[30px]' : ''}`
                         : option.iconOnly
-                            ? 'min-w-[34px] flex-[1_0_34px]'
-                            : (hasIconOnly ? 'shrink-0' : 'min-w-0 flex-[1_1_auto]');
+                            ? 'min-w-[30px] flex-[1_0_30px]'
+                            : (hasIconOnly ? 'shrink-0 min-w-max' : 'min-w-0 flex-[1_1_auto]');
                     return (
                         <Tooltip key={option.value} text={option.tip ?? (option.iconOnly ? option.label : undefined)} className={`relative z-10 flex h-full ${share}`}>
                             <button

@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import type { DualTheme } from '../../types';
 import { openAIEndpointOf } from '../../utils/openAIEndpoint';
 
@@ -33,6 +34,7 @@ type FoliaMobileBridgeApi = {
     vaultGet?: (key: string) => Promise<string | null>;
     vaultSet?: (key: string, value: string) => Promise<boolean>;
     pickLocalAudio?: (maxSelect?: number) => Promise<unknown[]>;
+    on?: (name: string, fn: (data: unknown) => void) => () => void;
 };
 
 const getBridge = (): FoliaMobileBridgeApi | undefined => (
@@ -42,6 +44,41 @@ const getBridge = (): FoliaMobileBridgeApi | undefined => (
 );
 
 export const isHarmonyMobile = (): boolean => getBridge()?.platform === 'openharmony-mobile';
+
+export const getSafeAreaBottomPx = (): number => {
+    if (typeof window === 'undefined' || !isHarmonyMobile()) return 0;
+    try {
+        const raw = getComputedStyle(document.documentElement).getPropertyValue('--safe-area-bottom').trim();
+        const n = parseFloat(raw);
+        return Number.isFinite(n) && n > 0 ? n : 0;
+    } catch {
+        return 0;
+    }
+};
+
+export const useSafeAreaBottomPx = (): number => {
+    const [bottomPx, setBottomPx] = useState<number>(() => getSafeAreaBottomPx());
+    useEffect(() => {
+        if (!isHarmonyMobile()) return undefined;
+        const sync = () => setBottomPx(getSafeAreaBottomPx());
+        sync();
+        const bridge = getBridge();
+        const off = bridge?.on ? bridge.on('safeArea', (data) => {
+            if (data && typeof data === 'object' && typeof (data as { bottom?: unknown }).bottom === 'number') {
+                const next = (data as { bottom: number }).bottom;
+                setBottomPx(Number.isFinite(next) && next > 0 ? next : 0);
+            } else {
+                sync();
+            }
+        }) : undefined;
+        window.addEventListener('resize', sync);
+        return () => {
+            off?.();
+            window.removeEventListener('resize', sync);
+        };
+    }, []);
+    return bottomPx;
+};
 
 type StoredMobileAiSettings = {
     AI_PROVIDER: string;

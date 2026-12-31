@@ -14,14 +14,14 @@
    fb3：导航区里分上下两段——页头贴顶，中段（.bravais-seam-home-middle：扫描进度、二级切换、管理隐藏、状态、账户入口）
    撑满页头与工具格之间的剩余空间、内容竖直居中；放不下时中段回到自然高度，与页头一起在导航区里滚。工具格固定四格。
    fb4：账户入口移出中段，贴在工具格正上方（.bravais-seam-account），平台列表往上弹出、盖在导航区上。 */
-.bravais-seam-home {
+.bravais-seam-home:not(.bravais-seam-home-wide) {
     --bravais-home-pad-x: 10px;
     position: relative;
     gap: 10px;
-    padding: 16px var(--bravais-home-pad-x) 0;
+    padding: calc(16px + var(--safe-area-top, 0px)) var(--bravais-home-pad-x) 0;
 }
 
-.bravais-seam-home.is-compact { --bravais-home-pad-x: 8px; gap: 10px; padding: 14px var(--bravais-home-pad-x) 0; }
+.bravais-seam-home.is-compact:not(.bravais-seam-home-wide) { --bravais-home-pad-x: 8px; gap: 10px; padding: calc(14px + var(--safe-area-top, 0px)) var(--bravais-home-pad-x) 0; }
 
 /* fb3：段间距写成变量（中段的上内边距要与它相等，内容才在页签与工具格之间真正居中）。数值沿用此前实际生效的
    bravais.css（18 / 12；上面两条的 gap 被它盖住了）。 */
@@ -420,7 +420,7 @@
     height: 100%;
     flex-direction: column;
     gap: 16px;
-    padding: 22px 22px 0;
+    padding: calc(22px + var(--safe-area-top, 0px)) 22px 0;
     box-sizing: border-box;
 }
 

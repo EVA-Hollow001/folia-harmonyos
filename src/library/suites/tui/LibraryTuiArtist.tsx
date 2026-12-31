@@ -15,6 +15,7 @@ import { useGridCommandFilter } from '../../../hooks/useGridCommandFilter';
 import { setStatusMessage } from '../../../stores/useStatusMessageStore';
 import { colorWithAlpha } from '../../../utils/colorMix';
 import { PRIMARY_MODIFIER_LABEL } from '../../../utils/platform';
+import { isHarmonyMobile } from '../../../services/mobile/harmonyMobileHost';
 import LibraryTuiArtistHeader from './LibraryTuiArtistHeader';
 import {
     LIBRARY_TUI_ARTIST_ALBUM_COLUMNS,
@@ -215,8 +216,12 @@ const LibraryTuiArtist: React.FC<LibraryArtistSurfaceProps> = ({
             data-library-renderer="tui"
             data-ponder-page-scope="none"
             data-library-surface="artist"
-            className="fixed inset-0 z-[110] flex flex-col overflow-hidden pt-8 font-mono"
-            style={{ backgroundColor: 'var(--bg-color)', color: 'var(--text-primary)' }}
+            className={`fixed inset-0 z-[110] flex flex-col overflow-hidden ${isHarmonyMobile() ? '' : 'pt-8'} font-mono`}
+            style={{
+                backgroundColor: 'var(--bg-color)',
+                color: 'var(--text-primary)',
+                paddingTop: isHarmonyMobile() ? 'calc(var(--safe-area-top, 0px) + 8px)' : undefined,
+            }}
         >
             <LibraryTuiArtistHeader
                 collection={collection}

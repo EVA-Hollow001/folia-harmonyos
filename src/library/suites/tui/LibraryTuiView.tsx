@@ -20,6 +20,7 @@ import { useGridSurfaceRegistration } from '../../../hooks/useGridSurfaceRegistr
 import { useLocalTrackSortStore } from '../../core/directory/useLocalTrackSortStore';
 import { colorWithAlpha } from '../../../utils/colorMix';
 import { PRIMARY_MODIFIER_LABEL } from '../../../utils/platform';
+import { isHarmonyMobile } from '../../../services/mobile/harmonyMobileHost';
 import LibraryTuiHeader from './LibraryTuiHeader';
 import LibraryTuiRow, { LIBRARY_TUI_COLUMNS, LIBRARY_TUI_ROW_HEIGHT, type LibraryTuiRowProps } from './LibraryTuiRow';
 import LibraryTuiPrompt, { type LibraryTuiPromptRequest } from './LibraryTuiPrompt';
@@ -293,8 +294,12 @@ const LibraryTuiView: React.FC<LibraryCollectionSurfaceProps> = ({
             data-library-renderer="tui"
             data-ponder-page-scope="none"
             data-library-surface="collection"
-            className="fixed inset-0 z-[110] flex flex-col overflow-hidden pt-8 font-mono"
-            style={{ backgroundColor: 'var(--bg-color)', color: 'var(--text-primary)' }}
+            className={`fixed inset-0 z-[110] flex flex-col overflow-hidden ${isHarmonyMobile() ? '' : 'pt-8'} font-mono`}
+            style={{
+                backgroundColor: 'var(--bg-color)',
+                color: 'var(--text-primary)',
+                paddingTop: isHarmonyMobile() ? 'calc(var(--safe-area-top, 0px) + 8px)' : undefined,
+            }}
         >
             <LibraryTuiHeader
                 collection={collection}

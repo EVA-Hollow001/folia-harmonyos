@@ -65,7 +65,7 @@ const CommandPaletteCapsuleFrame: React.FC<CommandPaletteCapsuleFrameProps> = ({
                 data-folia-keyboard-window="true"
                 data-palette-frame="capsule"
                 className={`fixed inset-0 z-[150] flex items-end justify-center px-4 ${hasClearBackdrop ? '' : 'backdrop-blur-md'}`}
-                style={{ ...backdropStyle, paddingBottom: frame.bottomGap }}
+                style={{ ...backdropStyle, paddingBottom: `calc(${frame.bottomGap}px + var(--safe-area-bottom, 0px))` }}
                 initial={{ opacity: 0 }}
                 animate={{ opacity: 1, transition: { duration: 0.2 } }}
                 // The backdrop outlasts the panel folding back into the bar, or the fold plays out
