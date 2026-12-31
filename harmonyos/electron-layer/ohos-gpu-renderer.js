@@ -408,20 +408,32 @@
     return false;
   }
 
+  function deepElementFromPoint(x, y) {
+    let el = document.elementFromPoint(x, y);
+    let depth = 0;
+    while (el && el.shadowRoot && typeof el.shadowRoot.elementFromPoint === 'function' && depth < 8) {
+      const inner = el.shadowRoot.elementFromPoint(x, y);
+      if (!inner || inner === el) break;
+      el = inner;
+      depth++;
+    }
+    return el;
+  }
+
   function isGestureExcludedTarget(el) {
     let cur = el;
     let depth = 0;
-    while (cur && cur.nodeType === 1 && depth < 14) {
+    while (cur && cur.nodeType === 1 && depth < 18) {
       const tag = (cur.tagName || '').toLowerCase();
       if (tag === 'canvas' || tag === 'button' || tag === 'a' || tag === 'input' || tag === 'select' || tag === 'textarea' || tag === 'label') return true;
       if (cur.getAttribute) {
         const role = cur.getAttribute('role');
         if (role === 'slider' || role === 'button' || role === 'dialog') return true;
         if (cur.getAttribute('data-folium-part') === 'progress.track') return true;
-        if (cur.hasAttribute('data-compact-capsule') || cur.hasAttribute('data-ohos-remote-overlay') || cur.hasAttribute('data-folium-home-page')) return true;
+        if (cur.hasAttribute('data-compact-capsule') || cur.hasAttribute('data-ohos-remote-overlay') || cur.hasAttribute('data-folium-home-page') || cur.hasAttribute('data-sv-interactive')) return true;
       }
       if (cur.classList) {
-        if (cur.classList.contains('ohos-immersive-strip') || cur.classList.contains('lattice-field') || cur.classList.contains('bravais-field')) return true;
+        if (cur.classList.contains('sv-widget') || cur.classList.contains('ohos-immersive-strip') || cur.classList.contains('lattice-field') || cur.classList.contains('bravais-field')) return true;
         if (Array.from(cur.classList).some(c => /slider|progress|seek|volume-bar/i.test(c))) return true;
       }
       if (cur.isContentEditable) return true;
@@ -429,7 +441,7 @@
         const st = window.getComputedStyle(cur);
         if (cur.scrollWidth > cur.clientWidth + 24 && (st.overflowX === 'auto' || st.overflowX === 'scroll')) return true;
       } catch (e) {}
-      cur = cur.parentElement;
+      cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
       depth++;
     }
     return false;
@@ -512,7 +524,7 @@
     const t = e.touches[0];
     const vw = window.innerWidth;
     const inEdgeZone = t.clientX < 44 || t.clientX > vw - 44;
-    const startEl = document.elementFromPoint(t.clientX, t.clientY) || t.target;
+    const startEl = deepElementFromPoint(t.clientX, t.clientY) || t.target;
     const isLeftEdgeBack = t.clientX <= 22 && !isEdgeBackExcluded(startEl);
     const viewNow = (window.history.state && window.history.state.view) || 'home';
     // 单指横滑切歌与双击播放/暂停严格限定在无弹窗遮挡的播放页非交互空白区
