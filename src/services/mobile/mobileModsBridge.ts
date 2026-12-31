@@ -28,6 +28,8 @@ interface MobileModsNativeBridge {
     setMobileModEnabled?: (modId: string, enabled: boolean) => Promise<MobileModEntry[]>;
     installMobileModZip?: () => Promise<{ ok: boolean; id?: string; error?: string }>;
     uninstallMobileMod?: (modId: string) => Promise<MobileModEntry[]>;
+    restoreMobileBuiltinMods?: () => Promise<MobileModEntry[]>;
+    getNativeCapabilities?: () => Promise<{ mpvLoaded?: boolean; ffmpegLoaded?: boolean; ffmpegVersion?: string }>;
     vaultGet?: (key: string) => Promise<string | null>;
     vaultSet?: (key: string, value: string) => Promise<boolean>;
     httpFetch?: (req: {
@@ -74,6 +76,23 @@ const getBridge = (): MobileModsNativeBridge | undefined => (
         : undefined
 );
 
+const LEGACY_PERMISSION_MAP: Record<string, string> = {
+    'ui.stage': 'stageLayers',
+    'runtime.playback': 'playback.read',
+};
+
+function normalizeMobilePermissions(list: string[] | undefined): string[] {
+    if (!Array.isArray(list)) return [];
+    const out: string[] = [];
+    for (const raw of list) {
+        const mapped = Object.prototype.hasOwnProperty.call(LEGACY_PERMISSION_MAP, raw)
+            ? LEGACY_PERMISSION_MAP[raw]
+            : raw;
+        if (mapped && !out.includes(mapped)) out.push(mapped);
+    }
+    return out;
+}
+
 function toRuntimeInfo(m: MobileModEntry): ModRuntimeInfo {
     return {
         id: m.id,
@@ -81,10 +100,11 @@ function toRuntimeInfo(m: MobileModEntry): ModRuntimeInfo {
         version: m.version,
         author: m.author,
         description: m.description,
-        permissions: m.permissions,
+        permissions: normalizeMobilePermissions(m.permissions),
         status: m.status as ModRuntimeInfo['status'],
         error: m.error,
         enabled: m.enabled,
+        uninstallable: true,
         trustStale: false,
         signature: { status: 'unsigned', reason: null, keyId: null, keyLabel: null, signedAt: null },
         devSource: false,
@@ -112,17 +132,52 @@ function toRuntimeInfo(m: MobileModEntry): ModRuntimeInfo {
     };
 }
 
+let cachedMobileFfmpeg: { available: boolean; path: string | null; version: string | null; candidates: string[] } | null = null;
+
+export async function mobileGetFfmpegStatus(): Promise<{ available: boolean; path: string | null; version: string | null; candidates: string[] }> {
+    if (cachedMobileFfmpeg?.available) return cachedMobileFfmpeg;
+    if (!isHarmonyMobile()) {
+        return { available: false, path: null, version: null, candidates: [] };
+    }
+    try {
+        const caps = await getBridge()?.getNativeCapabilities?.();
+        const avail = Boolean(caps?.ffmpegLoaded || caps?.mpvLoaded);
+        const status = avail
+            ? {
+                available: true,
+                path: 'embedded://libffmpeg.so',
+                version: caps?.ffmpegVersion || 'embedded (libffmpeg.so)',
+                candidates: ['embedded://libffmpeg.so'],
+            }
+            : { available: false, path: null, version: null, candidates: [] };
+        if (avail) cachedMobileFfmpeg = status;
+        return status;
+    } catch {
+        return { available: false, path: null, version: null, candidates: [] };
+    }
+}
+
 export async function mobileListMods(): Promise<ModsListPayload> {
     if (!isHarmonyMobile()) {
         return { mods: [], ffmpeg: { available: false, path: null, version: null, candidates: [] }, directories: [], startSkipped: false };
     }
-    const list = (await getBridge()?.listMobileMods?.()) ?? [];
+    const [list, ffmpeg] = await Promise.all([
+        getBridge()?.listMobileMods?.().then((r) => r ?? []) ?? Promise.resolve([]),
+        mobileGetFfmpegStatus(),
+    ]);
     return {
         mods: list.map(toRuntimeInfo),
-        ffmpeg: { available: false, path: null, version: null, candidates: [] },
+        ffmpeg,
         directories: ['mobile-mods'],
         startSkipped: false,
     };
+}
+
+export async function mobileRestoreBuiltinMods(): Promise<{ ok: boolean; mods: ModRuntimeInfo[] }> {
+    const list = (await getBridge()?.restoreMobileBuiltinMods?.()) ?? [];
+    const mods = list.map(toRuntimeInfo);
+    notifyMobileModsChanged(mods);
+    return { ok: true, mods };
 }
 
 export async function mobileSetModEnabled(modId: string, enabled: boolean): Promise<{ ok: boolean; mods: ModRuntimeInfo[] }> {

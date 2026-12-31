@@ -161,7 +161,11 @@ export function FoliumHomePage({ entry, extraTabs, account, surfaceProps }: Foli
         exit={calm ? { opacity: 0 } : (isScene ? FOLIA_SCENE_FADE.exit : FOLIA_PANEL_ENTER.exit)}
         transition={{ duration: calm ? 0 : (isScene ? 0.18 : 0.28), ease: [0.4, 0, 0.2, 1] }}
         aria-label={label} className={`absolute inset-0 z-[60] flex min-h-0 flex-col overflow-hidden ${isHarmonyMobile() ? 'pt-1' : 'pt-8'} pointer-events-auto`}
-        style={{ backgroundColor: theme.backgroundColor, color: theme.primaryColor }}
+        style={{
+            backgroundColor: theme.backgroundColor,
+            color: theme.primaryColor,
+            paddingTop: isHarmonyMobile() ? 'calc(var(--safe-area-top, 0px) + 4px)' : undefined,
+        }}
         onKeyDown={event => {
             // Keep the host's explicit global palette entry reachable, including from a ShadowRoot input.
             if (isCommandPaletteShortcut(event.nativeEvent)) return;

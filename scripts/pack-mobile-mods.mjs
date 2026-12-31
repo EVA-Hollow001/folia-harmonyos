@@ -18,7 +18,22 @@ const TARGET_DIRS = [
   'e:\\folia oh\\folia-mobile-arkui\\entry\\src\\main\\resources\\rawfile\\mobile-mods',
 ];
 
-const BUNDLE_VERSION = '2026-12-31-build244-v2';
+const BUNDLE_VERSION = '2026-12-31-build245-v1';
+const LEGACY_PERMISSION_MAP = {
+  'ui.stage': 'stageLayers',
+  'runtime.playback': 'playback.read',
+};
+function normalizePermissions(list) {
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  for (const raw of list) {
+    const mapped = typeof raw === 'string' && Object.prototype.hasOwnProperty.call(LEGACY_PERMISSION_MAP, raw)
+      ? LEGACY_PERMISSION_MAP[raw]
+      : raw;
+    if (typeof mapped === 'string' && mapped && !out.includes(mapped)) out.push(mapped);
+  }
+  return out;
+}
 const DESKTOP_ONLY_DEFAULT_OFF = new Set([
   'remote-window-kit',
   'transparent-mov-export',
@@ -206,7 +221,7 @@ function packAll() {
       description: pickLocale(manifest.description, '') || null,
       client: clientEntry,
       hasMain: Boolean(manifest.main),
-      permissions: Array.isArray(manifest.permissions) ? manifest.permissions : [],
+      permissions: normalizePermissions(manifest.permissions),
       kind: isSource ? 'source' : 'standard',
       defaultEnabled,
       folium: typeof manifest.folium === 'number' ? manifest.folium : 1,

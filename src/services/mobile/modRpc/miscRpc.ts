@@ -62,7 +62,48 @@ export async function handleLxSourceRpc(name: string, args: unknown[]): Promise<
     return { ok: true };
 }
 
+export async function handleLxProRpc(name: string, args: unknown[]): Promise<unknown> {
+    if (name === 'state' || name === 'list') {
+        let scripts: Array<{ id: string; name: string; version?: string; author?: string; enabled?: boolean }> = [];
+        try {
+            const raw = localStorage.getItem('folia_mobile_lx_scripts_v2');
+            if (raw) {
+                const parsed = JSON.parse(raw) as unknown;
+                const list = Array.isArray(parsed) ? parsed : [];
+                scripts = list
+                    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+                    .map((item) => ({
+                        id: String(item.id ?? ''),
+                        name: String(item.name ?? item.id ?? 'LX Script'),
+                        version: item.version ? String(item.version) : undefined,
+                        author: item.author ? String(item.author) : undefined,
+                        enabled: item.enabled !== false,
+                    }));
+            }
+        } catch {
+            scripts = [];
+        }
+        const active = scripts.find((s) => s.enabled !== false)?.id ?? scripts[0]?.id ?? null;
+        return {
+            scripts,
+            activeId: active,
+            platform: 'kw',
+            platforms: ['kw', 'kg', 'tx', 'wy'],
+            searchPlatforms: ['kw', 'kg', 'tx', 'wy'],
+            dir: 'mobile://lx-scripts',
+        };
+    }
+    void args;
+    return { ok: true };
+}
+
 export async function handleDesktopOnlyFallbackRpc(modId: string, name: string): Promise<unknown> {
+    if (modId === 'folium-netease') {
+        if (name === 'status') {
+            return { ok: true, running: false, ready: false, port: 0, mobileBuiltin: true };
+        }
+        return { ok: true, mobileBuiltin: true };
+    }
     if (modId === 'remote-window-kit') {
         if (name === 'settings') return { enabled: false };
         if (name === 'status') return { available: false, reason: '桌面悬浮小窗仅适用于桌面端' };

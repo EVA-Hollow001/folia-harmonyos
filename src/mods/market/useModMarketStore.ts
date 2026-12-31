@@ -66,7 +66,7 @@ const countUpdates = (catalog: ModMarketCatalog | null, mods: readonly ModRuntim
 
 // A mod list that came back with an answer replaces the one shown.
 const takeMods = (answer: Answer) => {
-    if (Array.isArray(answer.mods) && answer.mods.length > 0) {
+    if (Array.isArray(answer.mods)) {
         useModsStore.setState({ mods: answer.mods });
     }
 };

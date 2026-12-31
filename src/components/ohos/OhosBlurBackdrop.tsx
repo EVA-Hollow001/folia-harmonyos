@@ -146,6 +146,7 @@ export const OhosBlurBackdrop: React.FC<OhosBlurBackdropProps> = ({ isDaylight }
     }, [enabled]);
 
     if (!enabled || !isOpenHarmonyRuntime()) return null;
+    if (typeof document !== 'undefined' && document.documentElement.dataset.ohosGlass === 'desktop') return null;
 
     const fallbackGradient = isDaylight
         ? 'radial-gradient(1100px circle at 18% 12%, rgba(56,189,248,0.34), transparent 62%), radial-gradient(900px circle at 84% 78%, rgba(168,85,247,0.28), transparent 60%), linear-gradient(145deg, #f3f6fc 0%, #e7eef8 52%, #f1f5fb 100%)'

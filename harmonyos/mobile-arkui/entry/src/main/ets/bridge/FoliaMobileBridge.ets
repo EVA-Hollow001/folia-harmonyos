@@ -4,6 +4,7 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { util } from '@kit.ArkTS';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { webview } from '@kit.ArkWeb';
+import { window } from '@kit.ArkUI';
 import { HttpProxyRequest, NetProxyService } from './NetProxyService';
 import { AvSessionManager, AvSessionPayload } from './AvSessionManager';
 import { BackgroundTaskManager } from './BackgroundTaskManager';
@@ -103,6 +104,25 @@ interface StageUploadChunkPayload {
 
 interface SyncModStatesPayload {
   enabledMap?: Record<string, boolean>;
+}
+
+interface WindowGlassConfigPayload {
+  mode?: string;
+  immersiveLight?: boolean;
+  themeBg?: string;
+}
+
+const WINDOW_GLASS_VAULT_KEY = '__folia_window_glass_v1';
+
+function normalizeArgbHex(input: string | undefined, fallback: string): string {
+  const s = (input ?? '').trim();
+  if (/^#[0-9a-fA-F]{8}$/.test(s)) return s.toUpperCase();
+  if (/^#[0-9a-fA-F]{6}$/.test(s)) return `#FF${s.substring(1).toUpperCase()}`;
+  const shortHex = /^#([0-9a-fA-F])([0-9a-fA-F])([0-9a-fA-F])$/.exec(s);
+  if (shortHex) {
+    return `#FF${shortHex[1]}${shortHex[1]}${shortHex[2]}${shortHex[2]}${shortHex[3]}${shortHex[3]}`.toUpperCase();
+  }
+  return fallback;
 }
 
 interface HttpBlobEntry {
@@ -708,6 +728,64 @@ export class FoliaMobileBridge {
         this.resolveCall(callId, { ok, data: res as Object });
         return;
       }
+      if (action === 'restoreMobileBuiltinMods') {
+        const list = this.mods.restoreBuiltinMods();
+        this.resolveCall(callId, { ok: true, data: list as Object });
+        return;
+      }
+      if (action === 'getWindowGlassConfig') {
+        await this.initPromise;
+        let mode = AppStorage.get<string>('mobileGlassMode') ?? 'ambient';
+        let immersiveLight = AppStorage.get<boolean>('mobileImmersiveLight') ?? true;
+        let themeBg = AppStorage.get<string>('mobileThemeBg') ?? '#FF09090B';
+        try {
+          const raw = await this.vault.get(WINDOW_GLASS_VAULT_KEY);
+          if (raw) {
+            const parsed = JSON.parse(raw) as WindowGlassConfigPayload;
+            if (parsed.mode === 'off' || parsed.mode === 'ambient' || parsed.mode === 'desktop') mode = parsed.mode;
+            if (typeof parsed.immersiveLight === 'boolean') immersiveLight = parsed.immersiveLight;
+            if (typeof parsed.themeBg === 'string' && parsed.themeBg) themeBg = normalizeArgbHex(parsed.themeBg, themeBg);
+          }
+        } catch {
+          // keep current AppStorage defaults
+        }
+        AppStorage.setOrCreate<string>('mobileGlassMode', mode);
+        AppStorage.setOrCreate<boolean>('mobileImmersiveLight', immersiveLight);
+        AppStorage.setOrCreate<string>('mobileThemeBg', themeBg);
+        this.applyWindowGlassBg(mode, themeBg);
+        const info: Record<string, Object> = {
+          'mode': mode,
+          'immersiveLight': immersiveLight,
+          'themeBg': themeBg,
+        };
+        this.resolveCall(callId, { ok: true, data: info as Object });
+        return;
+      }
+      if (action === 'setWindowGlassConfig') {
+        await this.initPromise;
+        const p = JSON.parse(payloadJson) as WindowGlassConfigPayload;
+        const prevMode = AppStorage.get<string>('mobileGlassMode') ?? 'ambient';
+        const mode = (p.mode === 'off' || p.mode === 'ambient' || p.mode === 'desktop') ? p.mode : prevMode;
+        const immersiveLight = typeof p.immersiveLight === 'boolean'
+          ? p.immersiveLight
+          : (AppStorage.get<boolean>('mobileImmersiveLight') ?? true);
+        const themeBg = p.themeBg
+          ? normalizeArgbHex(p.themeBg, AppStorage.get<string>('mobileThemeBg') ?? '#FF09090B')
+          : (AppStorage.get<string>('mobileThemeBg') ?? '#FF09090B');
+        AppStorage.setOrCreate<string>('mobileGlassMode', mode);
+        AppStorage.setOrCreate<boolean>('mobileImmersiveLight', immersiveLight);
+        AppStorage.setOrCreate<string>('mobileThemeBg', themeBg);
+        this.applyWindowGlassBg(mode, themeBg);
+        const persisted: WindowGlassConfigPayload = { mode, immersiveLight, themeBg };
+        await this.vault.set(WINDOW_GLASS_VAULT_KEY, JSON.stringify(persisted));
+        const info: Record<string, Object> = {
+          'mode': mode,
+          'immersiveLight': immersiveLight,
+          'themeBg': themeBg,
+        };
+        this.resolveCall(callId, { ok: true, data: info as Object });
+        return;
+      }
       if (action === 'uninstallMobileMod') {
         const p = JSON.parse(payloadJson) as Record<string, Object>;
         const list = this.mods.uninstallMod(String(p['modId'] ?? ''));
@@ -779,6 +857,17 @@ export class FoliaMobileBridge {
       const e = err as BusinessError;
       console.warn(`[FoliaExternal] open failed: ${e?.code} ${e?.message}`);
       return false;
+    }
+  }
+
+  private applyWindowGlassBg(mode: string, themeBg: string): void {
+    try {
+      const mainWin = AppStorage.get<window.Window>('foliaMainWindow');
+      if (mainWin) {
+        mainWin.setWindowBackgroundColor(mode === 'desktop' ? '#00000000' : themeBg);
+      }
+    } catch {
+      // ignore if window not yet ready
     }
   }
 

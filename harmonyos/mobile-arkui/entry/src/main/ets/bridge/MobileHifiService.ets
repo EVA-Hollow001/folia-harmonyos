@@ -194,6 +194,8 @@ export class MobileHifiService {
         mnnIsa: 'unavailable',
         mpvError: String(err),
         mnnError: String(err),
+        ffmpegLoaded: false,
+        ffmpegVersion: '',
       };
     }
   }

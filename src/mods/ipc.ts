@@ -22,6 +22,7 @@ import type {
 } from './types';
 import { isHarmonyMobile } from '../services/mobile/harmonyMobileHost';
 import {
+    mobileGetFfmpegStatus,
     mobileInstallModFromPickedZip,
     mobileInvokeModNetFetch,
     mobileInvokeModSecrets,
@@ -216,6 +217,7 @@ export const pushRuntimeSnapshot = async (snapshot: ModRuntimeSnapshot): Promise
 export const getFfmpegStatus = async (): Promise<ModFfmpegStatus> => {
     const api = bridge();
     if (!api) {
+        if (isHarmonyMobile()) return mobileGetFfmpegStatus();
         return EMPTY_PAYLOAD.ffmpeg;
     }
     try {

@@ -101,6 +101,27 @@ export interface MobileModBundleImportResult {
 
 interface StoredRegistry {
   enabled: Record<string, boolean>;
+  uninstalled?: string[];
+}
+
+function normalizePermissions(raw: string[] | undefined): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    let p = raw[i];
+    if (p === 'ui.stage') p = 'stageLayers';
+    else if (p === 'runtime.playback') p = 'playback.read';
+    if (p && out.indexOf(p) < 0) out.push(p);
+  }
+  return out;
+}
+
+function removeFromList(list: string[], target: string): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < list.length; i++) {
+    if (list[i] !== target) out.push(list[i]);
+  }
+  return out;
 }
 
 const REGISTRY_FILE = 'registry.json';
@@ -229,7 +250,7 @@ export class MobileModStore {
         nextEnabled[k] = reg.enabled[k];
       }
     }
-    this.writeRegistry({ enabled: nextEnabled });
+    this.writeRegistry({ enabled: nextEnabled, uninstalled: reg.uninstalled ?? [] });
     try {
       const f = fs.openSync(versionFile, fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.WRITE_ONLY);
       fs.writeSync(f.fd, idx.bundleVersion);
@@ -353,12 +374,13 @@ export class MobileModStore {
   private readRegistry(): StoredRegistry {
     const p = `${this.modsDir}/${REGISTRY_FILE}`;
     try {
-      if (!fs.accessSync(p)) return { enabled: {} };
+      if (!fs.accessSync(p)) return { enabled: {}, uninstalled: [] };
       const text = fs.readTextSync(p);
       const parsed = JSON.parse(text) as StoredRegistry;
-      return { enabled: parsed?.enabled ?? {} };
+      const uninstalled: string[] = Array.isArray(parsed?.uninstalled) ? parsed.uninstalled : [];
+      return { enabled: parsed?.enabled ?? {}, uninstalled };
     } catch {
-      return { enabled: {} };
+      return { enabled: {}, uninstalled: [] };
     }
   }
 
@@ -377,6 +399,7 @@ export class MobileModStore {
   listMods(): MobileModEntry[] {
     if (!this.modsDir) return [];
     const reg = this.readRegistry();
+    const uninstalledSet = new Set<string>(reg.uninstalled ?? []);
     const byId: Map<string, MobileModEntry> = new Map<string, MobileModEntry>();
 
     // 1. Seed with built-in mods packed inside HAP rawfile/mobile-mods
@@ -384,6 +407,7 @@ export class MobileModStore {
       for (let i = 0; i < this.builtinIndex.mods.length; i++) {
         const b = this.builtinIndex.mods[i];
         if (!b || !b.id) continue;
+        if (uninstalledSet.has(b.id)) continue;
         const explicit = reg.enabled[b.id];
         const enabled = explicit !== undefined
           ? explicit !== false
@@ -399,7 +423,7 @@ export class MobileModStore {
           description: b.description ?? null,
           enabled,
           clientUrl: clientFile ? `https://folia.local/mobile-mods/${b.id}/${clientFile}` : null,
-          permissions: Array.isArray(b.permissions) ? b.permissions : [],
+          permissions: normalizePermissions(b.permissions),
           hasMain,
           status: !clientFile ? 'error' : (enabled ? 'loaded' : 'disabled'),
           error: !clientFile ? '该模组缺少移动端入口文件' : null,
@@ -448,7 +472,7 @@ export class MobileModStore {
             description: pickLocaleText(m.description, '') || null,
             enabled,
             clientUrl: clientFile ? `https://folia.local/mobile-mods/${m.id}/${clientFile}` : null,
-            permissions: Array.isArray(m.permissions) ? m.permissions : [],
+            permissions: normalizePermissions(m.permissions),
             hasMain,
             status: !clientFile ? 'error' : (enabled ? 'loaded' : 'disabled'),
             error: !clientFile ? '该模组缺少移动端入口文件' : null,
@@ -517,6 +541,14 @@ export class MobileModStore {
     }
   }
 
+  private isBuiltinId(modId: string): boolean {
+    if (!this.builtinIndex || !Array.isArray(this.builtinIndex.mods)) return false;
+    for (let i = 0; i < this.builtinIndex.mods.length; i++) {
+      if (this.builtinIndex.mods[i].id === modId) return true;
+    }
+    return false;
+  }
+
   uninstallMod(modId: string): MobileModEntry[] {
     if (!modId || modId.indexOf('/') >= 0 || modId.indexOf('\\') >= 0 || modId.indexOf('..') >= 0) {
       return this.listMods();
@@ -533,7 +565,18 @@ export class MobileModStore {
         nextEnabled[k] = reg.enabled[k];
       }
     }
-    this.writeRegistry({ enabled: nextEnabled });
+    const nextUninstalled: string[] = reg.uninstalled ? reg.uninstalled.slice() : [];
+    if (this.isBuiltinId(modId) && nextUninstalled.indexOf(modId) < 0) {
+      nextUninstalled.push(modId);
+    }
+    this.writeRegistry({ enabled: nextEnabled, uninstalled: nextUninstalled });
+    return this.listMods();
+  }
+
+  restoreBuiltinMods(): MobileModEntry[] {
+    const reg = this.readRegistry();
+    this.writeRegistry({ enabled: reg.enabled, uninstalled: [] });
+    this.clearFileCache();
     return this.listMods();
   }
 
@@ -631,6 +674,7 @@ export class MobileModStore {
 
       const reg = this.readRegistry();
       reg.enabled[manifest.id] = true;
+      reg.uninstalled = removeFromList(reg.uninstalled ?? [], manifest.id);
       this.writeRegistry(reg);
       this.clearFileCache();
       const okRes: MobileModInstallResult = { ok: true, id: manifest.id };
@@ -743,6 +787,7 @@ export class MobileModStore {
         }
       }
       reg.enabled[mod.id] = mod.enabled !== false;
+      reg.uninstalled = removeFromList(reg.uninstalled ?? [], mod.id);
       imported += 1;
     }
     this.writeRegistry(reg);
@@ -877,6 +922,7 @@ export class MobileModStore {
       if (modRoot !== tmpOut) this.removeDirRecursive(tmpOut);
       const reg = this.readRegistry();
       reg.enabled[manifest.id] = true;
+      reg.uninstalled = removeFromList(reg.uninstalled ?? [], manifest.id);
       this.writeRegistry(reg);
       this.clearFileCache();
       return { ok: true, id: manifest.id };

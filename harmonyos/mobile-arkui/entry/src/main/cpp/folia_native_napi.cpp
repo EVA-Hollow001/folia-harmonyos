@@ -13,6 +13,7 @@
 #include <charconv>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -496,22 +497,54 @@ std::string GetString(napi_env env, napi_value v) {
 napi_value GetNativeCapabilities(napi_env env, napi_callback_info) {
     bool mpvOk = EnsureMpvLoaded();
     bool mnnOk = EnsureMnnLoaded();
+    bool ffmpegOk = false;
+    std::string ffmpegVer;
+    void* ffHandle = dlopen("libffmpeg.so", RTLD_LAZY | RTLD_NOLOAD);
+    bool shouldClose = false;
+    if (!ffHandle) {
+        ffHandle = dlopen("libffmpeg.so", RTLD_LAZY);
+        shouldClose = (ffHandle != nullptr);
+    }
+    if (ffHandle) {
+        ffmpegOk = true;
+        using VersionFn = unsigned (*)();
+        auto avcodecVersion = reinterpret_cast<VersionFn>(dlsym(ffHandle, "avcodec_version"));
+        if (avcodecVersion) {
+            unsigned v = avcodecVersion();
+            unsigned maj = (v >> 16) & 0xffu;
+            unsigned min = (v >> 8) & 0xffu;
+            unsigned mic = v & 0xffu;
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "embedded libffmpeg.so (lavc %u.%u.%u)", maj, min, mic);
+            ffmpegVer = buf;
+        } else {
+            ffmpegVer = "embedded libffmpeg.so";
+        }
+        if (shouldClose) {
+            dlclose(ffHandle);
+        }
+    }
     napi_value obj = nullptr;
     napi_create_object(env, &obj);
 
     napi_value vMpv = nullptr, vMnn = nullptr, vIsa = nullptr, vMpvErr = nullptr, vMnnErr = nullptr;
+    napi_value vFf = nullptr, vFfVer = nullptr;
     napi_get_boolean(env, mpvOk, &vMpv);
     napi_get_boolean(env, mnnOk, &vMnn);
+    napi_get_boolean(env, ffmpegOk, &vFf);
     const char* isaStr = (mnnOk && g_mnn.isa && g_mnn.isa()) ? g_mnn.isa() : "fallback";
     napi_create_string_utf8(env, isaStr, NAPI_AUTO_LENGTH, &vIsa);
     napi_create_string_utf8(env, g_mpv.err.c_str(), NAPI_AUTO_LENGTH, &vMpvErr);
     napi_create_string_utf8(env, g_mnn.err.c_str(), NAPI_AUTO_LENGTH, &vMnnErr);
+    napi_create_string_utf8(env, ffmpegVer.c_str(), NAPI_AUTO_LENGTH, &vFfVer);
 
     napi_set_named_property(env, obj, "mpvLoaded", vMpv);
     napi_set_named_property(env, obj, "mnnLoaded", vMnn);
     napi_set_named_property(env, obj, "mnnIsa", vIsa);
     napi_set_named_property(env, obj, "mpvError", vMpvErr);
     napi_set_named_property(env, obj, "mnnError", vMnnErr);
+    napi_set_named_property(env, obj, "ffmpegLoaded", vFf);
+    napi_set_named_property(env, obj, "ffmpegVersion", vFfVer);
     return obj;
 }
 

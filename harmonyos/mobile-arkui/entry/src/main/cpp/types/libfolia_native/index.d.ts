@@ -4,6 +4,8 @@ export interface NativeCapabilities {
   mnnIsa: string;
   mpvError: string;
   mnnError: string;
+  ffmpegLoaded?: boolean;
+  ffmpegVersion?: string;
 }
 
 export const getNativeCapabilities: () => NativeCapabilities;

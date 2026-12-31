@@ -17,11 +17,46 @@ import {
     handleLxmc2FoliaRpc,
 } from './modRpc/archiveStatsRpc';
 import { handleBiliMvRpc, handleKugouMvRpc } from './modRpc/mvRpc';
-import { handleDesktopOnlyFallbackRpc, handleLxSourceRpc, handleOhosHwCenterRpc } from './modRpc/miscRpc';
+import { handleDesktopOnlyFallbackRpc, handleLxProRpc, handleLxSourceRpc, handleOhosHwCenterRpc } from './modRpc/miscRpc';
+import { handleJesRemoteRpc } from './modRpc/jesRemoteRpc';
 
 export { subscribeMobileModRpcMessages };
 
 const MARKET_ORIGIN = 'https://folium-compound.cielaniska.top';
+
+function resolveMarketUrl(raw: unknown): string | undefined {
+    if (typeof raw !== 'string') return undefined;
+    const s = raw.trim();
+    if (!s) return undefined;
+    if (/^https?:\/\//i.test(s) || s.startsWith('data:')) return s;
+    try {
+        return new URL(s, MARKET_ORIGIN).toString();
+    } catch {
+        return undefined;
+    }
+}
+
+function normalizeMarketEntry(entry: unknown): Record<string, unknown> {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return {};
+    const out: Record<string, unknown> = { ...(entry as Record<string, unknown>) };
+    if (out.preview && typeof out.preview === 'object') {
+        const pv = out.preview as Record<string, unknown>;
+        const resolved = resolveMarketUrl(pv.url ?? pv.path ?? pv.src);
+        if (resolved) out.preview = { ...pv, url: resolved };
+    } else if (typeof out.preview === 'string') {
+        const resolved = resolveMarketUrl(out.preview);
+        if (resolved) out.preview = { url: resolved };
+    }
+    if (typeof out.readme === 'string') out.readme = resolveMarketUrl(out.readme) ?? out.readme;
+    if (typeof out.readmeUrl === 'string') out.readmeUrl = resolveMarketUrl(out.readmeUrl) ?? out.readmeUrl;
+    if (typeof out.page === 'string') out.page = resolveMarketUrl(out.page) ?? out.page;
+    if (typeof out.zipUrl === 'string') out.zipUrl = resolveMarketUrl(out.zipUrl) ?? out.zipUrl;
+    if (out.download && typeof out.download === 'object') {
+        const dl = out.download as Record<string, unknown>;
+        if (typeof dl.url === 'string') out.download = { ...dl, url: resolveMarketUrl(dl.url) ?? dl.url };
+    }
+    return out;
+}
 
 interface NativeMobileMediaBridge {
     pickLocalMedia?: (accept?: string, maxSelect?: number) => Promise<Array<{ id: string; name: string; mimeType: string; size: number; url: string }>>;
@@ -73,6 +108,10 @@ export async function mobileInvokeModRpc(
             result = await handleOhosHwCenterRpc(name, args);
         } else if (modId === 'lx-music-source') {
             result = await handleLxSourceRpc(name, args);
+        } else if (modId === 'lxpro-music') {
+            result = await handleLxProRpc(name, args);
+        } else if (modId === 'just-enough-setting' && name.startsWith('remote.')) {
+            result = await handleJesRemoteRpc(name, args);
         } else {
             result = await handleDesktopOnlyFallbackRpc(modId, name);
         }
@@ -172,8 +211,8 @@ export async function mobileGetMarketCatalog(options?: { force?: boolean }): Pro
                 commit: typeof raw.commit === 'string' ? raw.commit : null,
                 origin: MARKET_ORIGIN,
                 categories: Array.isArray(raw.categories) ? raw.categories : [],
-                mods: (Array.isArray(raw.mods) ? raw.mods : []) as Extract<ModMarketCatalogResult, { ok: true }>['catalog']['mods'],
-                awesome: (Array.isArray(raw.awesome) ? raw.awesome : []) as Extract<ModMarketCatalogResult, { ok: true }>['catalog']['awesome'],
+                mods: (Array.isArray(raw.mods) ? raw.mods.map(normalizeMarketEntry) : []) as unknown as Extract<ModMarketCatalogResult, { ok: true }>['catalog']['mods'],
+                awesome: (Array.isArray(raw.awesome) ? raw.awesome.map(normalizeMarketEntry) : []) as unknown as Extract<ModMarketCatalogResult, { ok: true }>['catalog']['awesome'],
             },
             fetchedAt: Date.now(),
             stale: false,
@@ -188,8 +227,10 @@ export async function mobileGetMarketCatalog(options?: { force?: boolean }): Pro
 export async function mobileGetMarketReadme(url: string): Promise<{ ok: boolean; text?: string; error?: string }> {
     const api = getBridge();
     if (!api?.httpFetch) return { ok: false, error: 'mobile httpFetch unavailable' };
+    const resolvedUrl = resolveMarketUrl(url);
+    if (!resolvedUrl) return { ok: false, error: '无效的 README 地址' };
     try {
-        const res = await api.httpFetch({ url, method: 'GET', timeoutMs: 15000 });
+        const res = await api.httpFetch({ url: resolvedUrl, method: 'GET', timeoutMs: 15000 });
         if (!res.ok) return { ok: false, error: res.error || `HTTP ${res.status}` };
         return { ok: true, text: res.body || '' };
     } catch (err) {
@@ -203,9 +244,11 @@ export async function mobileInstallFromMarket(modId: string) {
     const mods = Array.isArray(cat.catalog.mods) ? (cat.catalog.mods as unknown as Array<Record<string, unknown>>) : [];
     const hit = mods.find((m) => m.id === modId);
     const dl = hit?.download as { url?: string } | undefined;
-    const rawUrl = typeof dl?.url === 'string'
-        ? dl.url
-        : (typeof hit?.zipUrl === 'string' ? hit.zipUrl : '');
+    const rawUrl = resolveMarketUrl(
+        typeof dl?.url === 'string'
+            ? dl.url
+            : (typeof hit?.zipUrl === 'string' ? hit.zipUrl : ''),
+    ) ?? '';
     if (!rawUrl) {
         return { ok: false, error: '该模组在市场目录中没有提供直链安装包，请从本地 ZIP 导入' };
     }

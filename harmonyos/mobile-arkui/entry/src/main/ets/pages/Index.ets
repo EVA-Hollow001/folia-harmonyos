@@ -1,5 +1,6 @@
 import { common } from '@kit.AbilityKit';
 import { webview } from '@kit.ArkWeb';
+import { uiMaterial } from '@kit.ArkUI';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
 import { AVCastPicker, AVCastPickerColorMode, AVCastPickerState, AVCastPickerStyle } from '@kit.AVSessionKit';
@@ -82,6 +83,9 @@ struct Index {
   @StorageProp('safeAreaBottom') @Watch('onSafeAreaChanged') safeAreaBottom: number = 0;
   @StorageProp('safeAreaLeft') @Watch('onSafeAreaChanged') safeAreaLeft: number = 0;
   @StorageProp('safeAreaRight') @Watch('onSafeAreaChanged') safeAreaRight: number = 0;
+  @StorageProp('mobileGlassMode') mobileGlassMode: string = 'ambient';
+  @StorageProp('mobileImmersiveLight') mobileImmersiveLight: boolean = true;
+  @StorageProp('mobileThemeBg') mobileThemeBg: string = '#FF09090B';
   @StorageProp('systemColorMode') @Watch('onSystemColorModeChanged') systemColorMode: string = '';
   @StorageProp('foliaPendingContinuation') @Watch('onPendingContinuationChanged') pendingContinuation: string = '';
   @StorageProp('foliaPendingLanSyncUrl') @Watch('onPendingLanSyncChanged') pendingLanSyncUrl: string = '';
@@ -514,12 +518,33 @@ struct Index {
     return false;
   }
 
+  private supportsImmersiveMaterial(): boolean {
+    try {
+      return uiMaterial.isImmersiveMaterialSupported();
+    } catch {
+      return false;
+    }
+  }
+
+  private createImmersiveFrameMaterial(): uiMaterial.Material | undefined {
+    if (!this.mobileImmersiveLight || !this.supportsImmersiveMaterial()) return undefined;
+    try {
+      return new uiMaterial.ImmersiveMaterial({
+        style: uiMaterial.ImmersiveStyle.ULTRA_THIN,
+        applyShadow: false,
+        lightEffect: { color: Color.White },
+      });
+    } catch {
+      return undefined;
+    }
+  }
+
   build() {
     Stack({ alignContent: Alignment.TopStart }) {
       Web({ src: `${APP_ORIGIN}/index.html`, controller: this.webController })
         .width('100%')
         .height('100%')
-        .backgroundColor('#09090B')
+        .backgroundColor(this.mobileGlassMode === 'desktop' ? Color.Transparent : this.mobileThemeBg)
         .javaScriptAccess(true)
         .domStorageAccess(true)
         .databaseAccess(true)
@@ -706,6 +731,9 @@ struct Index {
                   installMobileModZip: function() { return call('installMobileModZip', {}); },
                   installMobileModFromUrl: function(url) { return call('installMobileModFromUrl', { url: url }); },
                   uninstallMobileMod: function(modId) { return call('uninstallMobileMod', { modId: modId }); },
+                  restoreMobileBuiltinMods: function() { return call('restoreMobileBuiltinMods', {}); },
+                  getWindowGlassConfig: function() { return call('getWindowGlassConfig', {}); },
+                  setWindowGlassConfig: function(cfg) { return call('setWindowGlassConfig', cfg || {}); },
                   exportMobileModsBundle: function() { return call('exportMobileModsBundle', {}); },
                   importMobileModsBundle: function(mods) { return call('importMobileModsBundle', { mods: mods || [] }); },
                   syncMobileModStates: function(enabledMap) { return call('syncMobileModStates', { enabledMap: enabledMap || {} }); },
@@ -1052,7 +1080,7 @@ struct Index {
                   };
                 })();
 
-                // Apply safe area via #root & AppShell root so fixed inset-0 stays inside cutout / gesture bounds
+                // Edge-to-edge layout + ArkUI glass & immersive lighting CSS variables (zero top black bar)
                 document.addEventListener('DOMContentLoaded', function() {
                   function applySafeArea(area) {
                     if (!area || typeof area !== 'object') return;
@@ -1061,6 +1089,66 @@ struct Index {
                     document.documentElement.style.setProperty('--safe-area-left', (area.left || 0) + 'px');
                     document.documentElement.style.setProperty('--safe-area-right', (area.right || 0) + 'px');
                   }
+                  function applyGlassDataset(cfg) {
+                    if (!cfg || typeof cfg !== 'object') return;
+                    var mode = (cfg.mode === 'off' || cfg.mode === 'ambient' || cfg.mode === 'desktop') ? cfg.mode : 'ambient';
+                    document.documentElement.dataset.ohosGlass = mode;
+                    document.documentElement.dataset.ohosImmersiveLight = cfg.immersiveLight === false ? '0' : '1';
+                    try { localStorage.setItem('folia_mobile_glass_mode', mode); } catch (e) {}
+                    try { localStorage.setItem('folia_mobile_immersive_light', cfg.immersiveLight === false ? '0' : '1'); } catch (e) {}
+                    try {
+                      if (mode === 'ambient') localStorage.setItem('enable_player_page_native_blur', 'true');
+                      else localStorage.setItem('enable_player_page_native_blur', 'false');
+                      window.dispatchEvent(new Event('ohos-blur-changed'));
+                    } catch (e) {}
+                  }
+                  try {
+                    var initMode = localStorage.getItem('folia_mobile_glass_mode') || 'ambient';
+                    var initLight = localStorage.getItem('folia_mobile_immersive_light') !== '0';
+                    document.documentElement.dataset.ohosGlass = initMode;
+                    document.documentElement.dataset.ohosImmersiveLight = initLight ? '1' : '0';
+                    if (window.foliaMobile && typeof window.foliaMobile.getWindowGlassConfig === 'function') {
+                      window.foliaMobile.getWindowGlassConfig().then(applyGlassDataset).catch(function() {});
+                    }
+                  } catch (e) {}
+                  window.__foliaApplyGlassConfig = function(cfg) {
+                    applyGlassDataset(cfg);
+                    if (window.foliaMobile && typeof window.foliaMobile.setWindowGlassConfig === 'function') {
+                      return window.foliaMobile.setWindowGlassConfig(cfg).catch(function() { return cfg; });
+                    }
+                    return Promise.resolve(cfg);
+                  };
+                  // Mirror active app shell background color into ArkUI window so cutout/edges always match theme
+                  var lastSyncedBg = '';
+                  var syncRootBg = function() {
+                    try {
+                      var shell = document.querySelector('#root > .fixed.inset-0');
+                      if (!shell) return;
+                      var bg = getComputedStyle(shell).getPropertyValue('--bg-color').trim() || getComputedStyle(shell).backgroundColor;
+                      if (bg && bg !== 'rgba(0, 0, 0, 0)' && bg !== 'transparent' && bg !== lastSyncedBg) {
+                        lastSyncedBg = bg;
+                        document.documentElement.style.setProperty('--folia-root-bg', bg);
+                        var isLightBg = false;
+                        var mHex = /^#([0-9a-fA-F]{6})/.exec(bg);
+                        var mRgb = /^rgba?\\(\\s*(\\d+)\\s*,\\s*(\\d+)\\s*,\\s*(\\d+)/i.exec(bg);
+                        if (mHex) {
+                          var rv = parseInt(mHex[1].slice(0, 2), 16);
+                          var gv = parseInt(mHex[1].slice(2, 4), 16);
+                          var bv = parseInt(mHex[1].slice(4, 6), 16);
+                          isLightBg = (rv * 299 + gv * 587 + bv * 114) / 1000 > 155;
+                        } else if (mRgb) {
+                          isLightBg = (Number(mRgb[1]) * 299 + Number(mRgb[2]) * 587 + Number(mRgb[3]) * 114) / 1000 > 155;
+                        }
+                        document.documentElement.style.setProperty('--folia-glass-tint', isLightBg ? 'rgba(248, 250, 254, 0.50)' : 'rgba(16, 18, 28, 0.44)');
+                        document.documentElement.style.setProperty('--folia-glass-page-tint', isLightBg ? 'rgba(248, 250, 254, 0.46)' : 'rgba(16, 18, 28, 0.42)');
+                        if (/^#[0-9a-fA-F]{3,8}$/.test(bg) && window.foliaMobile && typeof window.foliaMobile.setWindowGlassConfig === 'function') {
+                          window.foliaMobile.setWindowGlassConfig({ themeBg: bg }).catch(function() {});
+                        }
+                      }
+                    } catch (e) {}
+                  };
+                  setTimeout(syncRootBg, 600);
+                  setInterval(syncRootBg, 2500);
                   try {
                     var area = JSON.parse(window.__foliaMobileProxy.getSafeAreaJson() || '{}');
                     applySafeArea(area);
@@ -1072,10 +1160,18 @@ struct Index {
                   } catch (e) {}
                   var style = document.createElement('style');
                   style.textContent = [
-                    ':root { --safe-area-top: 0px; --safe-area-bottom: 0px; --safe-area-left: 0px; --safe-area-right: 0px; }',
-                    'html, body { background: #09090B; overscroll-behavior: none; -webkit-tap-highlight-color: transparent; overflow: hidden; height: 100%; }',
-                    '#root { position: fixed; inset: var(--safe-area-top) var(--safe-area-right) var(--safe-area-bottom) var(--safe-area-left); height: auto !important; min-height: 0 !important; }',
-                    '#root > .fixed.inset-0 { top: var(--safe-area-top) !important; bottom: var(--safe-area-bottom) !important; left: var(--safe-area-left) !important; right: var(--safe-area-right) !important; height: auto !important; }',
+                    ':root { --safe-area-top: 0px; --safe-area-bottom: 0px; --safe-area-left: 0px; --safe-area-right: 0px; --folia-root-bg: #09090B; }',
+                    'html, body { background: var(--folia-root-bg, transparent); overscroll-behavior: none; -webkit-tap-highlight-color: transparent; overflow: hidden; height: 100%; margin: 0; }',
+                    '#root { position: fixed; inset: 0 !important; width: 100% !important; height: 100% !important; min-height: 100% !important; }',
+                    '#root > .fixed.inset-0 { inset: 0 !important; width: 100% !important; height: 100% !important; }',
+                    /* Safe-area clearance inside themed top bars so no solid black strip appears above UI */
+                    '.bravais-seam-home { padding-top: calc(var(--safe-area-top, 0px) + 12px) !important; }',
+                    '.bravais-wide-rail { padding-top: calc(var(--safe-area-top, 0px) + 18px) !important; }',
+                    'html[data-ohos-glass="desktop"], html[data-ohos-glass="desktop"] body, html[data-ohos-glass="desktop"] #root { background: transparent !important; }',
+                    'html[data-ohos-glass="desktop"] #root > .fixed.inset-0 { background-color: var(--folia-glass-tint, rgba(16, 18, 28, 0.44)) !important; backdrop-filter: blur(22px) saturate(1.35); -webkit-backdrop-filter: blur(22px) saturate(1.35); }',
+                    'html[data-ohos-glass="desktop"] [data-folium-home-page] { background-color: var(--folia-glass-page-tint, rgba(16, 18, 28, 0.42)) !important; backdrop-filter: blur(24px) saturate(1.35); -webkit-backdrop-filter: blur(24px) saturate(1.35); }',
+                    'html[data-ohos-immersive-light="1"] .ohos-immersive-strip { box-shadow: inset 0 1px 0 rgba(255,255,255,0.28), inset 0 -1px 0 rgba(255,255,255,0.06), 0 8px 24px rgba(0,0,0,0.22); }',
+                    'html[data-ohos-immersive-light="1"] .ohos-immersive-pill { box-shadow: inset 0 1px 0 rgba(255,255,255,0.42), 0 2px 10px rgba(0,0,0,0.18); }',
                     '.scratchpad-edge.is-strip { display: none !important; }'
                   ].join('\\n');
                   document.head.appendChild(style);
@@ -1151,10 +1247,27 @@ struct Index {
           .height(this.castH)
           .position({ x: this.castX, y: this.castY })
       }
+      // Non-blocking ArkUI immersive specular glass rim overlay (API 26 ImmersiveMaterial)
+      if (this.mobileImmersiveLight && this.supportsImmersiveMaterial()) {
+        Column()
+          .width('100%')
+          .height(6)
+          .hitTestBehavior(HitTestMode.Transparent)
+          .systemMaterial(this.createImmersiveFrameMaterial())
+          .position({ x: 0, y: 0 })
+      }
     }
     .width('100%')
     .height('100%')
-    .backgroundColor('#09090B')
+    .backgroundColor(this.mobileGlassMode === 'desktop' ? Color.Transparent : this.mobileThemeBg)
+    .backgroundBlurStyle(
+      this.mobileGlassMode === 'desktop' ? BlurStyle.BACKGROUND_THIN : BlurStyle.NONE,
+      {
+        colorMode: ThemeColorMode.SYSTEM,
+        adaptiveColor: AdaptiveColor.DEFAULT,
+        policy: BlurStyleActivePolicy.ALWAYS_ACTIVE,
+      }
+    )
     .onKeyEvent((event: KeyEvent): boolean => {
       if (!event || event.type !== KeyType.Down || !this.bridge || !this.webReady) {
         return false;

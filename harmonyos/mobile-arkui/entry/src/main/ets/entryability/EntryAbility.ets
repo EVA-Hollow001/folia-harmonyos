@@ -21,6 +21,9 @@ export default class EntryAbility extends UIAbility {
     AppStorage.setOrCreate<number>('safeAreaBottom', 0);
     AppStorage.setOrCreate<number>('safeAreaLeft', 0);
     AppStorage.setOrCreate<number>('safeAreaRight', 0);
+    AppStorage.setOrCreate<string>('mobileGlassMode', 'ambient');
+    AppStorage.setOrCreate<boolean>('mobileImmersiveLight', true);
+    AppStorage.setOrCreate<string>('mobileThemeBg', '#FF09090B');
     this.syncColorMode(this.context.config?.colorMode);
     if (want.parameters) {
       const lanUrl = want.parameters['syncModsFromLan'];
@@ -69,6 +72,14 @@ export default class EntryAbility extends UIAbility {
   }
 
   private applyImmersive(mainWin: window.Window): void {
+    try {
+      const mode = AppStorage.get<string>('mobileGlassMode') ?? 'ambient';
+      const themeBg = AppStorage.get<string>('mobileThemeBg') ?? '#FF09090B';
+      mainWin.setWindowBackgroundColor(mode === 'desktop' ? '#00000000' : themeBg);
+    } catch (bgErr) {
+      const be = bgErr as BusinessError;
+      console.warn(`[FoliaMobile] setWindowBackgroundColor warn: ${be?.code} ${be?.message}`);
+    }
     void mainWin.setWindowLayoutFullScreen(true).catch((e: BusinessError) => {
       console.warn(`[FoliaMobile] setWindowLayoutFullScreen warn: ${e?.code} ${e?.message}`);
     });
@@ -92,6 +103,7 @@ export default class EntryAbility extends UIAbility {
       try {
         const mainWin = windowStage.getMainWindowSync();
         this.mainWin = mainWin;
+        AppStorage.setOrCreate<window.Window>('foliaMainWindow', mainWin);
         this.applyImmersive(mainWin);
 
         const updateSafeArea = (): void => {

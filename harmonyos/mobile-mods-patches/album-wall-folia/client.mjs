@@ -1880,8 +1880,8 @@ async function mountWall(folium, container, session) {
     restoreSingleTrackLoop();   // 退出单曲专辑：换回进入前的循环模式
     pageAlbumIdx = -1;
     albumScanGen++;   // 作废尚未返回的专辑曲目搜索，避免返回后又往旧列表里塞行
-    // 关键：清掉「已翻到正面」状态。否则返回后单击同一张专辑会被当成第二次点击，立刻又进详情页。
-    faceUp = -1;
+    // 关键：清掉「已翻到正面」状态（单张专辑时保持正面朝上，避免变成竖条）。否则返回后单击同一张专辑会被当成第二次点击。
+    faceUp = (typeof N === 'number' && N === 1) ? 0 : -1;
     tracksForHighlight = [];
     chain = null; chainLastKey = ''; chainLastState = ''; chainCooldown = 0; preEnqueuedFor = '';
     // 详情页所有东西淡出、墙的所有东西淡入；动画结束才真正隐藏详情页。
@@ -2461,7 +2461,7 @@ async function mountWall(folium, container, session) {
   }
   current = target;
   wallState.position = target;
-  let faceUp = -1;
+  let faceUp = N === 1 ? 0 : -1;
   const opens = new Array(N).fill(0);
   let hovered = -1;
   let dragging = false, moved = false, startX = 0, startTarget = 0, lastX = 0, lastTime = 0, velocity = 0;
@@ -2476,7 +2476,7 @@ async function mountWall(folium, container, session) {
     const d = modIdx(i - target + N / 2, N) - N / 2;
     return target + d;
   }
-  function closeFace() { faceUp = -1; }
+  function closeFace() { faceUp = N === 1 ? 0 : -1; }
   function goBack() {   // 侧滑返回：详情页→专辑墙 / 全屏→普通 / 拿起→放下
     if (page.style.display === 'flex') closeAlbumPage();
     else if (fsOn) toggleFs(false);

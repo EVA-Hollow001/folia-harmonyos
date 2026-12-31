@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, Bug, Code2, Download, ExternalLink, FlaskConical, MoreHorizontal, Package, RefreshCw, Store, TriangleAlert, type LucideIcon } from 'lucide-react';
+import { ArrowLeft, Bug, ChevronDown, ChevronUp, Code2, Download, ExternalLink, FlaskConical, MoreHorizontal, Package, RefreshCw, Store, TriangleAlert, type LucideIcon } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { Theme } from '@/types';
 import { Button, Menu, Tabs, type MenuItem } from '../../components/modal/settings/kit';
@@ -106,12 +106,14 @@ export const ModDetailPane: React.FC<ModDetailPaneProps> = ({ item, narrow, cost
     }, [awesome, market?.preview, mod, t]);
     // An installed mod opens on its own settings, the way the old list row did; anything else on its README.
     const [tab, setTab] = useState<Tab>(mod ? 'settings' : 'readme');
+    const [descExpanded, setDescExpanded] = useState(false);
     // On another mod, or when this one is installed or removed; not on every refresh of the list, which hands over
     // a new `installed` object each time and would throw the user back from the tab they are reading.
     const isInstalled = Boolean(item.installed);
     useEffect(() => {
         setTab(isInstalled ? 'settings' : 'readme');
         setMenuOpen(false);
+        setDescExpanded(false);
     }, [item.key, isInstalled]);
     const shownTab = tabs.some((entry) => entry.id === tab) ? tab : 'readme';
 
@@ -186,7 +188,26 @@ export const ModDetailPane: React.FC<ModDetailPaneProps> = ({ item, narrow, cost
                         {mod && item.updateVersion ? <span>→ v{item.updateVersion}</span> : null}
                         {categoryLabel ? <span>{categoryLabel}</span> : null}
                     </div>
-                    {item.description ? <p className="text-[12.5px] leading-[19px] text-[color:var(--st-t2)]">{item.description}</p> : null}
+                    {item.description ? (() => {
+                        const isLongDesc = item.description.length > 88 || item.description.includes('\n');
+                        return (
+                            <div className="flex flex-col items-start gap-0.5">
+                                <p className={`text-[12.5px] leading-[19px] text-[color:var(--st-t2)] ${isLongDesc && !descExpanded ? 'line-clamp-2' : ''}`}>
+                                    {item.description}
+                                </p>
+                                {isLongDesc ? (
+                                    <button
+                                        type="button"
+                                        onClick={() => setDescExpanded((v) => !v)}
+                                        className="inline-flex items-center gap-0.5 text-[11.5px] font-medium text-[color:var(--st-accent)] hover:underline"
+                                    >
+                                        {descExpanded ? '收起' : '展开'}
+                                        {descExpanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+                                    </button>
+                                ) : null}
+                            </div>
+                        );
+                    })() : null}
                     <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
                         {primary}
                         {action.kind === 'update' && mod ? (

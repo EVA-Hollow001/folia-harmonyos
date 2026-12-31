@@ -1,6 +1,6 @@
 import React from 'react';
 import { useTranslation } from 'react-i18next';
-import { Boxes, ChevronDown, ChevronUp, Cloud, FileArchive, SlidersHorizontal, Trash2 } from 'lucide-react';
+import { Boxes, ChevronDown, ChevronUp, Cloud, FileArchive, RotateCcw, SlidersHorizontal, Trash2 } from 'lucide-react';
 import { useModMarketStore } from '../../../../mods/market/useModMarketStore';
 import { useModsStore } from '../../../../mods/useModsStore';
 import { ModSurfaceRenderer } from '../../../../mods/manager/ModSurfaceRenderer';
@@ -14,6 +14,7 @@ import { isHarmonyMobile } from '../../../../services/mobile/harmonyMobileHost';
 import {
     mobileInstallModFromPickedZip,
     mobileListMods,
+    mobileRestoreBuiltinMods,
     mobileSetModEnabled,
     mobileUninstallMod,
 } from '../../../../services/mobile/mobileModsBridge';
@@ -36,6 +37,28 @@ const O = {
 };
 
 export const OPTIONS: SettingsOptionDef[] = Object.values(O);
+
+const CollapsibleModHint: React.FC<{ text: string }> = ({ text }) => {
+    const [open, setOpen] = React.useState(false);
+    const isLong = text.length > 68 || text.includes('\n');
+    if (!isLong) return <>{text}</>;
+    return (
+        <span className="flex flex-col items-start gap-0.5">
+            <span className={open ? '' : 'line-clamp-2'}>{text}</span>
+            <button
+                type="button"
+                onClick={(e) => {
+                    e.stopPropagation();
+                    setOpen((prev) => !prev);
+                }}
+                className="inline-flex items-center gap-0.5 text-[11px] font-medium text-[color:var(--st-accent)] hover:underline"
+            >
+                {open ? '收起' : '展开'}
+                {open ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
+            </button>
+        </span>
+    );
+};
 
 const MobileModsPage: React.FC = () => {
     const { onOpenModsWindow, theme, isDaylight } = useSettingsPage();
@@ -132,13 +155,24 @@ const MobileModsPage: React.FC = () => {
         setStatusMessage({ type: 'info', text: `已卸载模组 ${id}` });
     };
 
+    const handleRestoreBuiltins = async () => {
+        setBusy(true);
+        try {
+            const res = await mobileRestoreBuiltinMods();
+            syncStore(res.mods);
+            setStatusMessage({ type: 'success', text: '已恢复全部内置模组' });
+        } finally {
+            setBusy(false);
+        }
+    };
+
     const toggleExpand = (id: string) => {
         setExpandedId(prev => (prev === id ? null : id));
     };
 
     return (
         <>
-            <Group def={SYSTEM} foot="手机沙箱无 Node.js 运行时：仅支持纯前端 client.mjs 模组（如频谱扩展、AI EQ、主题视觉类）。依赖桌面 main.cjs 的模组将在导入时被自动拒绝。">
+            <Group def={SYSTEM} foot="鸿蒙移动端已内置轻量 Folium 运行时及常用模组 RPC 适配（如 3D 专辑墙、动态壁纸、一起听、听歌档案、JES 远程中继等）。仅依赖桌面本机进程或 CLI 的极少数模组仍需桌面端。">
                 <Row label="打开模组管理与详情工作台" hint="查看全部模组详情、搜索筛选与运行日志">
                     <Button icon={Boxes} onClick={onOpenModsWindow}>
                         打开工作台
@@ -152,6 +186,11 @@ const MobileModsPage: React.FC = () => {
                 <Row label="同步全部设置与模组（云同步 / 局域网快传）" hint="一键从平板局域网直传或 WebDAV / 华为云 OBS / 网盘同步">
                     <Button icon={Cloud} onClick={() => openSettings('options', 'storage')}>
                         前往同步中心
+                    </Button>
+                </Row>
+                <Row label="恢复已卸载内置模组" hint="手动卸载内置模组后，可随时在此一键恢复">
+                    <Button icon={RotateCcw} disabled={busy} onClick={() => void handleRestoreBuiltins()}>
+                        一键恢复
                     </Button>
                 </Row>
             </Group>
@@ -169,7 +208,7 @@ const MobileModsPage: React.FC = () => {
                         <React.Fragment key={mod.id}>
                             <Row
                                 label={`${mod.name} v${mod.version}`}
-                                hint={mod.error || mod.description || mod.id}
+                                hint={<CollapsibleModHint text={mod.error || mod.description || mod.id} />}
                                 tag={tagText}
                             >
                                 {hasSurface && (

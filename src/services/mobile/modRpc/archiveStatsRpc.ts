@@ -151,73 +151,226 @@ export async function handleListeningArchiveRpc(name: string, args: unknown[]): 
         return { accepted: true, revision: rec.revision };
     }
     if (name === 'archive.records') {
-        const q = (args[0] && typeof args[0] === 'object') ? (args[0] as { start?: number; end?: number }) : {};
+        const q = (args[0] && typeof args[0] === 'object') ? (args[0] as {
+            start?: number;
+            end?: number;
+            offset?: number;
+            limit?: number;
+            filter?: { songKey?: string; artistKey?: string; albumKey?: string; weekday?: number; hour?: number };
+        }) : {};
         const start = Number(q.start) || 0;
         const end = Number(q.end) || Date.now() + 86400000;
-        return Object.values(records).filter((r) => r.startedAt >= start && r.startedAt <= end && recordSeconds(r) > 0);
+        const offset = Math.max(0, Number(q.offset) || 0);
+        const limit = Math.max(1, Math.min(200, Number(q.limit) || 30));
+        const flt = q.filter || {};
+        const matched = Object.values(records)
+            .filter((r) => {
+                const sec = recordSeconds(r);
+                if (sec <= 0 || r.startedAt < start || r.startedAt > end) return false;
+                const songKey = JSON.stringify([r.song.title.trim().toLowerCase(), [String(r.song.artist || '').trim().toLowerCase()]]);
+                const artistKey = String(r.song.artist || '').trim().toLowerCase();
+                const albumKey = String(r.song.album || '').trim().toLowerCase();
+                if (flt.songKey && flt.songKey !== songKey && flt.songKey !== `${r.song.title}::${r.song.artist}`) return false;
+                if (flt.artistKey && flt.artistKey.toLowerCase() !== artistKey) return false;
+                if (flt.albumKey && flt.albumKey.toLowerCase() !== albumKey) return false;
+                if (typeof flt.weekday === 'number' || typeof flt.hour === 'number') {
+                    const dt = new Date(r.startedAt);
+                    const wd = (dt.getDay() + 6) % 7;
+                    if (typeof flt.weekday === 'number' && flt.weekday !== wd) return false;
+                    if (typeof flt.hour === 'number' && flt.hour !== dt.getHours()) return false;
+                }
+                return true;
+            })
+            .sort((a, b) => b.startedAt - a.startedAt)
+            .map((r) => {
+                const seconds = recordSeconds(r);
+                const dur = Number(r.duration) || 0;
+                return {
+                    ...r,
+                    seconds,
+                    counted: seconds >= 10,
+                    completed: dur > 0 ? seconds >= dur * 0.85 : seconds >= 120,
+                };
+            });
+        return { items: matched.slice(offset, offset + limit), total: matched.length };
     }
     if (name === 'archive.songs') {
         const list = Array.isArray(args[0]) ? new Set(args[0].map(String)) : new Set<string>();
         const out: Record<string, ArchiveRecord['song']> = {};
         for (const r of Object.values(records)) {
-            const k = JSON.stringify([r.song.title.trim().toLowerCase(), [r.song.artist.trim().toLowerCase()]]);
+            const k = JSON.stringify([r.song.title.trim().toLowerCase(), [String(r.song.artist || '').trim().toLowerCase()]]);
             if (list.has(k)) out[k] = r.song;
         }
         return out;
     }
     if (name === 'archive.query') {
-        const q = (args[0] && typeof args[0] === 'object') ? (args[0] as { start?: number; end?: number }) : {};
-        const start = Number(q.start) || 0;
-        const end = Number(q.end) || Date.now() + 86400000;
-        const filtered = Object.values(records).filter((r) => r.startedAt >= start && r.startedAt <= end && recordSeconds(r) > 0);
+        const q = (args[0] && typeof args[0] === 'object') ? (args[0] as {
+            start?: number;
+            end?: number;
+            period?: 'day' | 'week' | 'month' | 'year';
+            filter?: { songKey?: string; artistKey?: string; albumKey?: string; weekday?: number; hour?: number };
+        }) : {};
+        const period = q.period === 'day' || q.period === 'week' || q.period === 'month' ? q.period : 'year';
+        const start = Number(q.start) || new Date(new Date().getFullYear(), 0, 1).getTime();
+        const end = Number(q.end) || (start + (period === 'day' ? 86400000 : period === 'week' ? 7 * 86400000 : period === 'month' ? 31 * 86400000 : 365 * 86400000));
+        const flt = q.filter || {};
+        const allValid = Object.values(records).filter((r) => recordSeconds(r) > 0);
+        const firstRecorded = allValid.length > 0 ? Math.min(...allValid.map((r) => r.startedAt)) : null;
+        const firstSeenBySong = new Map<string, number>();
+        for (const r of allValid) {
+            const sk = JSON.stringify([r.song.title.trim().toLowerCase(), [String(r.song.artist || '').trim().toLowerCase()]]);
+            const prev = firstSeenBySong.get(sk);
+            if (prev === undefined || r.startedAt < prev) firstSeenBySong.set(sk, r.startedAt);
+        }
+        const filtered = allValid.filter((r) => {
+            if (r.startedAt < start || r.startedAt >= end) return false;
+            const sk = JSON.stringify([r.song.title.trim().toLowerCase(), [String(r.song.artist || '').trim().toLowerCase()]]);
+            const ak = String(r.song.artist || '').trim().toLowerCase();
+            const bk = String(r.song.album || '').trim().toLowerCase();
+            if (flt.songKey && flt.songKey !== sk) return false;
+            if (flt.artistKey && flt.artistKey.toLowerCase() !== ak) return false;
+            if (flt.albumKey && flt.albumKey.toLowerCase() !== bk) return false;
+            return true;
+        });
+
         let totalSeconds = 0;
-        const bySong = new Map<string, { title: string; artist: string; album: string; source: string; seconds: number; plays: number }>();
-        const byArtist = new Map<string, { name: string; seconds: number; plays: number }>();
-        const byHour = new Array<number>(24).fill(0);
-        const byWeekday = new Array<number>(7).fill(0);
-        const byDay: Record<string, number> = {};
+        const bySong = new Map<string, { key: string; name: string; subtitle: string; plays: number; seconds: number; songKeys: string[] }>();
+        const byArtist = new Map<string, { key: string; name: string; subtitle: string; plays: number; seconds: number; songKeys: Set<string> }>();
+        const byAlbum = new Map<string, { key: string; name: string; subtitle: string; plays: number; seconds: number; songKeys: Set<string> }>();
+        const habits = new Array<number>(168).fill(0);
+
         for (const r of filtered) {
             const sec = recordSeconds(r);
             totalSeconds += sec;
-            const sk = `${r.song.title}::${r.song.artist}`;
-            const curS = bySong.get(sk) || { title: r.song.title, artist: r.song.artist, album: r.song.album || '', source: r.song.source || '', seconds: 0, plays: 0 };
+            const title = r.song.title || '未知歌曲';
+            const artist = r.song.artist || '未知歌手';
+            const album = r.song.album || '未知专辑';
+            const sk = JSON.stringify([title.trim().toLowerCase(), [artist.trim().toLowerCase()]]);
+
+            const curS = bySong.get(sk) || { key: sk, name: title, subtitle: artist, plays: 0, seconds: 0, songKeys: [sk] };
             curS.seconds += sec;
             curS.plays += 1;
             bySong.set(sk, curS);
-            const ak = r.song.artist || '未知歌手';
-            const curA = byArtist.get(ak) || { name: ak, seconds: 0, plays: 0 };
+
+            const ak = artist.trim().toLowerCase();
+            const curA = byArtist.get(ak) || { key: ak, name: artist, subtitle: '歌手', plays: 0, seconds: 0, songKeys: new Set<string>() };
             curA.seconds += sec;
             curA.plays += 1;
+            curA.songKeys.add(sk);
             byArtist.set(ak, curA);
+
+            const bk = album.trim().toLowerCase();
+            const curB = byAlbum.get(bk) || { key: bk, name: album, subtitle: artist, plays: 0, seconds: 0, songKeys: new Set<string>() };
+            curB.seconds += sec;
+            curB.plays += 1;
+            curB.songKeys.add(sk);
+            byAlbum.set(bk, curB);
+
             const dt = new Date(r.startedAt);
-            byHour[dt.getHours()] += sec;
-            byWeekday[dt.getDay()] += sec;
-            const dayKey = dt.toISOString().slice(0, 10);
-            byDay[dayKey] = (byDay[dayKey] || 0) + sec;
+            const weekdayMon = (dt.getDay() + 6) % 7;
+            habits[weekdayMon * 24 + dt.getHours()] += sec;
         }
+
+        // Build heat & trend buckets matching listening-archive/client.mjs (year/month: daily, week/day: hourly)
+        const stepMs = (period === 'day' || period === 'week') ? 3600000 : 86400000;
+        const heat: Array<{ key: string; label: string; start: number; end: number; seconds: number; plays: number }> = [];
+        const bucketMap = new Map<number, { key: string; label: string; start: number; end: number; seconds: number; plays: number }>();
+        const cursor = new Date(start);
+        cursor.setMinutes(0, 0, 0);
+        if (stepMs === 86400000) cursor.setHours(0, 0, 0, 0);
+        let guard = 0;
+        while (cursor.getTime() < end && guard < 400) {
+            const bStart = cursor.getTime();
+            const next = new Date(bStart);
+            if (stepMs === 86400000) next.setDate(next.getDate() + 1);
+            else next.setHours(next.getHours() + 1);
+            const bEnd = next.getTime();
+            const label = period === 'day'
+                ? `${String(cursor.getHours()).padStart(2, '0')}:00`
+                : period === 'week'
+                    ? `${['一', '二', '三', '四', '五', '六', '日'][(cursor.getDay() + 6) % 7]} ${cursor.getHours()}h`
+                    : `${cursor.getMonth() + 1}/${cursor.getDate()}`;
+            const b = { key: `${period}:${bStart}`, label, start: bStart, end: bEnd, seconds: 0, plays: 0 };
+            heat.push(b);
+            bucketMap.set(heat.length - 1, b);
+            cursor.setTime(bEnd);
+            guard += 1;
+        }
+        for (const r of filtered) {
+            const sec = recordSeconds(r);
+            for (let i = 0; i < heat.length; i += 1) {
+                const b = heat[i];
+                if (r.startedAt >= b.start && r.startedAt < b.end) {
+                    b.seconds += sec;
+                    b.plays += 1;
+                    break;
+                }
+            }
+        }
+        void bucketMap;
+
+        const songsList = [...bySong.values()].sort((a, b) => b.seconds - a.seconds || b.plays - a.plays);
+        const artistsList = [...byArtist.values()]
+            .map((a) => ({ key: a.key, name: a.name, subtitle: `${a.songKeys.size} 首`, plays: a.plays, seconds: a.seconds, songKeys: [...a.songKeys] }))
+            .sort((a, b) => b.seconds - a.seconds || b.plays - a.plays);
+        const albumsList = [...byAlbum.values()]
+            .map((a) => ({ key: a.key, name: a.name, subtitle: a.subtitle, plays: a.plays, seconds: a.seconds, songKeys: [...a.songKeys] }))
+            .sort((a, b) => b.seconds - a.seconds || b.plays - a.plays);
+        let newSongs = 0;
+        for (const sk of bySong.keys()) {
+            const firstAt = firstSeenBySong.get(sk);
+            if (firstAt !== undefined && firstAt >= start && firstAt < end) newSongs += 1;
+        }
+        const topSeconds = songsList.slice(0, 5).reduce((sum, s) => sum + s.seconds, 0);
+
         return {
-            totalSeconds,
-            totalPlays: filtered.length,
-            uniqueSongs: bySong.size,
-            uniqueArtists: byArtist.size,
-            songs: [...bySong.values()].sort((a, b) => b.seconds - a.seconds).slice(0, 100),
-            artists: [...byArtist.values()].sort((a, b) => b.seconds - a.seconds).slice(0, 50),
-            byHour,
-            byWeekday,
-            byDay,
-            daily: Object.entries(byDay).map(([date, seconds]) => ({ date, seconds })).sort((a, b) => a.date.localeCompare(b.date)),
+            summary: {
+                seconds: totalSeconds,
+                plays: filtered.length,
+                songs: songsList.length,
+                artists: artistsList.length,
+                albums: albumsList.length,
+                newShare: songsList.length > 0 ? newSongs / songsList.length : 0,
+                topShare: totalSeconds > 0 ? topSeconds / totalSeconds : 0,
+            },
+            heat,
+            buckets: period === 'year'
+                ? Array.from({ length: 12 }, (_, m) => {
+                    const ms = new Date(new Date(start).getFullYear(), m, 1).getTime();
+                    const me = new Date(new Date(start).getFullYear(), m + 1, 1).getTime();
+                    const sec = heat.filter((b) => b.start >= ms && b.start < me).reduce((s, b) => s + b.seconds, 0);
+                    return { key: `m:${m}`, label: `${m + 1}月`, start: ms, end: me, seconds: sec };
+                })
+                : heat,
+            habits,
+            songs: songsList.slice(0, 200),
+            artists: artistsList.slice(0, 100),
+            albums: albumsList.slice(0, 100),
+            firstRecorded,
         };
     }
     if (name === 'archive.trajectory') {
         const songKey = String(args[0] || '');
-        const points: Array<{ date: string; seconds: number; plays: number }> = [];
-        for (const r of Object.values(records)) {
-            const k = JSON.stringify([r.song.title.trim().toLowerCase(), [r.song.artist.trim().toLowerCase()]]);
-            if (k === songKey || `${r.song.title}::${r.song.artist}` === songKey) {
-                points.push({ date: new Date(r.startedAt).toISOString().slice(0, 10), seconds: recordSeconds(r), plays: 1 });
-            }
+        const matched = Object.values(records).filter((r) => {
+            const k = JSON.stringify([r.song.title.trim().toLowerCase(), [String(r.song.artist || '').trim().toLowerCase()]]);
+            return k === songKey || `${r.song.title}::${r.song.artist}` === songKey;
+        });
+        const habits = new Array<number>(168).fill(0);
+        let seconds = 0;
+        let first: number | null = null;
+        for (const r of matched) {
+            const sec = recordSeconds(r);
+            seconds += sec;
+            if (first === null || r.startedAt < first) first = r.startedAt;
+            const dt = new Date(r.startedAt);
+            habits[((dt.getDay() + 6) % 7) * 24 + dt.getHours()] += sec;
         }
-        return points;
+        return {
+            summary: { plays: matched.length, seconds },
+            first,
+            ranks: [],
+            habits,
+        };
     }
     if (name === 'archive.export') {
         const payload = { format: 'folia-listening-archive', version: 1, exportedAt: new Date().toISOString(), records: Object.values(records) };
@@ -363,8 +516,31 @@ export async function handleLxFavoritesSyncRpc(name: string, args: unknown[]): P
         return { ok: true, id: entry.id };
     }
     if (name === 'lx.append-log') return { ok: true };
+    if (name === 'lx.import-favorites') {
+        const payload = (args[0] && typeof args[0] === 'object') ? (args[0] as { items?: unknown[] }) : {};
+        const rawItems = Array.isArray(payload.items) ? payload.items : [];
+        const items = rawItems
+            .filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object'))
+            .map((raw) => ({
+                id: String(raw.id ?? ''),
+                name: String(raw.name ?? raw.title ?? '').trim(),
+                singer: String(raw.singer ?? raw.artist ?? '').trim(),
+                source: String(raw.source ?? ''),
+                interval: String(raw.interval ?? ''),
+                albumName: String(raw.albumName ?? ''),
+            }))
+            .filter((it) => it.name.length > 0);
+        if (items.length === 0) return { ok: false, error: '没有解析到有效的 LX 收藏歌曲条目' };
+        await writeModState(modId, '__mobile_imported_favorites_v1', { items, importedAt: Date.now() });
+        return { ok: true, count: items.length };
+    }
     if (name === 'lx.read-favorites') {
-        return { ok: false, error: '移动端无法读取桌面端 LX Music SQLite 数据库，请使用「洛雪歌单转换」或设置中的「全量云同步」' };
+        const imported = await readModState<{ items?: unknown[] } | null>(modId, '__mobile_imported_favorites_v1', null);
+        const items = Array.isArray(imported?.items) ? imported.items : [];
+        if (items.length > 0) {
+            return { found: true, source: 'imported', databasePath: 'mobile://lx-imported', items, downloadIndex: {}, scannedFiles: [], downloadRoots: [] };
+        }
+        return { found: false, reason: 'no-db', databasePath: '', items: [], downloadIndex: {}, scannedFiles: [], downloadRoots: [] };
     }
     return { ok: true };
 }
