@@ -422,7 +422,7 @@ export class MobileModStore {
           author: b.author ?? null,
           description: b.description ?? null,
           enabled,
-          clientUrl: clientFile ? `https://folia.local/mobile-mods/${b.id}/${clientFile}` : null,
+          clientUrl: clientFile ? `https://folia.local/mobile-mods/${b.id}/${clientFile}?v=${encodeURIComponent(this.builtinIndex?.bundleVersion ?? '1')}` : null,
           permissions: normalizePermissions(b.permissions),
           hasMain,
           status: !clientFile ? 'error' : (enabled ? 'loaded' : 'disabled'),

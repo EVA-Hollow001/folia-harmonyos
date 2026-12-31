@@ -432,7 +432,10 @@ struct Index {
           if (!isBinaryMime(mime)) resp.setResponseEncoding('utf-8');
           resp.setResponseCode(200);
           resp.setReasonMessage('OK');
-          resp.setResponseHeader([{ headerKey: 'Access-Control-Allow-Origin', headerValue: '*' }]);
+          resp.setResponseHeader([
+            { headerKey: 'Cache-Control', headerValue: 'no-store, no-cache, must-revalidate' },
+            { headerKey: 'Access-Control-Allow-Origin', headerValue: '*' },
+          ]);
           return resp;
         }
       }
