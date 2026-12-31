@@ -3,6 +3,7 @@
 'use strict';
 
 const fs = require('fs');
+const path = require('path');
 
 const EMBED_PATH = 'folia://embedded-ffmpeg';
 const DEFAULT_VERSION = 'N-123075-ohos-embedded';
@@ -118,6 +119,7 @@ function buildMoov(width, height, fps, sampleSizes, chunkOffsets) {
 }
 
 function createJsSession({ outputPath, width, height, fps }) {
+  fs.mkdirSync(path.dirname(outputPath), { recursive: true });
   const fd = fs.openSync(outputPath, 'w');
   const ftyp = Buffer.concat([u32be(20), Buffer.from('ftypqt  ', 'ascii'), u32be(0x20050300), Buffer.from('qt  ', 'ascii')]);
   fs.writeSync(fd, ftyp);
@@ -125,12 +127,14 @@ function createJsSession({ outputPath, width, height, fps }) {
   const mdatHead = Buffer.concat([u32be(8), Buffer.from('mdat', 'ascii')]);
   fs.writeSync(fd, mdatHead);
   let pos = mdatStart + 8;
+  const needBytes = width * height * 4;
   const sampleSizes = [];
   const chunkOffsets = [];
   let closed = false;
   return {
     writeFrame(bgraBuf) {
       if (closed) return false;
+      if (!bgraBuf || bgraBuf.length < needBytes) return false;
       const sample = encodeQtrleArgbFrame(bgraBuf, width, height);
       fs.writeSync(fd, sample);
       sampleSizes.push(sample.length);
@@ -141,12 +145,15 @@ function createJsSession({ outputPath, width, height, fps }) {
     close() {
       if (closed) return true;
       closed = true;
-      const mdatSize = pos - mdatStart;
-      const sizeBuf = u32be(mdatSize);
-      fs.writeSync(fd, sizeBuf, 0, 4, mdatStart);
-      const moov = buildMoov(width, height, fps, sampleSizes, chunkOffsets);
-      fs.writeSync(fd, moov, 0, moov.length, pos);
-      fs.closeSync(fd);
+      try {
+        const mdatSize = pos - mdatStart;
+        const sizeBuf = u32be(mdatSize);
+        fs.writeSync(fd, sizeBuf, 0, 4, mdatStart);
+        const moov = buildMoov(width, height, fps, sampleSizes, chunkOffsets);
+        fs.writeSync(fd, moov, 0, moov.length, pos);
+      } finally {
+        try { fs.closeSync(fd); } catch (_) {}
+      }
       return true;
     },
     abort() {
@@ -191,11 +198,17 @@ function createSession({ outputPath, width, height, fps }) {
   const nm = loadNative();
   if (nm) {
     try {
+      fs.mkdirSync(path.dirname(outputPath), { recursive: true });
       if (nm.open(outputPath, w, h, f)) {
+        const needBytes = w * h * 4;
         let closed = false;
         return {
           backend: 'native-napi',
-          writeFrame(bgraBuf) { return Boolean(nm.writeFrame(Buffer.from(bgraBuf))); },
+          writeFrame(bgraBuf) {
+            if (closed) return false;
+            if (!bgraBuf || bgraBuf.length < needBytes) return false;
+            return Boolean(nm.writeFrame(Buffer.from(bgraBuf)));
+          },
           close() { if (closed) return true; closed = true; return Boolean(nm.close()); },
           abort() {
             if (!closed) { closed = true; try { nm.close(); } catch (_) {} }

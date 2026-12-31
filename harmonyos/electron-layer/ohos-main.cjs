@@ -128,6 +128,12 @@ app.on('web-contents-created', (_event, contents) => {
     return;
   }
   contents.on('dom-ready', () => {
+    try {
+      const url = contents.getURL() || '';
+      if (!url.startsWith('file://') && !url.includes('index.html')) return;
+    } catch (_) {
+      return;
+    }
     // executeJavaScript 默认在主 world 执行：给 Folia 页面打上马良高性能偏好、context lost 恢复与诊断接口。
     contents.executeJavaScript(rendererPatch, true).catch((error) => {
       console.warn('[ohos-gpu] renderer patch failed:', error);
@@ -248,9 +254,19 @@ function installSingleWindowPerfCheck() {
     ipcMain.handle('perf-check-apply', async (_ev, choice) => {
       try {
         if (!choice || typeof choice !== 'object') return false;
-        const wins = BrowserWindow.getAllWindows();
+        const wins = BrowserWindow.getAllWindows().filter((w) => w && !w.isDestroyed());
         if (!wins.length) return false;
-        const target = wins[0];
+        const target = wins.find((w) => {
+          try { return w.webContents.getURL().includes('perfCheck=1'); } catch (_) { return false; }
+        }) || wins.find((w) => {
+          try {
+            const u = w.webContents.getURL();
+            return u.includes('index.html') && !u.includes('remote=1');
+          } catch (_) { return false; }
+        }) || wins.find((w) => {
+          try { return !w.webContents.getURL().includes('remote=1'); } catch (_) { return false; }
+        });
+        if (!target) return false;
         const currentUrl = target.webContents.getURL();
         log('SingleWindowPerfCheck apply choice: ' + JSON.stringify(choice));
         // Switch back to main home UI, then deliver via native onPerfCheckApply so upstream stores apply & persist it

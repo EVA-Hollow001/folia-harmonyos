@@ -1,4 +1,4 @@
-import { AbilityConstant, UIAbility, Want } from '@kit.AbilityKit';
+import { AbilityConstant, Configuration, ConfigurationConstant, UIAbility, Want } from '@kit.AbilityKit';
 import { window } from '@kit.ArkUI';
 import { BusinessError } from '@kit.BasicServicesKit';
 
@@ -8,9 +8,20 @@ export default class EntryAbility extends UIAbility {
   private winEventCb: ((ev: window.WindowEventType) => void) | null = null;
   private winSizeCb: ((size: window.Size) => void) | null = null;
 
+  private syncColorMode(colorMode?: ConfigurationConstant.ColorMode): void {
+    if (colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK) {
+      AppStorage.setOrCreate<string>('systemColorMode', 'dark');
+    } else if (colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT) {
+      AppStorage.setOrCreate<string>('systemColorMode', 'light');
+    }
+  }
+
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     AppStorage.setOrCreate<number>('safeAreaTop', 0);
     AppStorage.setOrCreate<number>('safeAreaBottom', 0);
+    AppStorage.setOrCreate<number>('safeAreaLeft', 0);
+    AppStorage.setOrCreate<number>('safeAreaRight', 0);
+    this.syncColorMode(this.context.config?.colorMode);
     if (want.parameters) {
       const lanUrl = want.parameters['syncModsFromLan'];
       if (typeof lanUrl === 'string' && lanUrl.startsWith('http')) {
@@ -25,6 +36,10 @@ export default class EntryAbility extends UIAbility {
       }
     }
     console.info(`[FoliaMobile] onCreate ${want.abilityName ?? ''}`);
+  }
+
+  onConfigurationUpdate(newConfig: Configuration): void {
+    this.syncColorMode(newConfig?.colorMode);
   }
 
   onNewWant(want: Want, launchParam: AbilityConstant.LaunchParam): void {
@@ -85,11 +100,17 @@ export default class EntryAbility extends UIAbility {
             const navArea = mainWin.getWindowAvoidArea(window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR);
             const topPx = cutoutArea.topRect.height;
             const bottomPx = navArea.bottomRect.height;
+            const leftPx = cutoutArea.leftRect.width;
+            const rightPx = cutoutArea.rightRect.width;
             const uiCtx = mainWin.getUIContext();
             const topVp = Math.round(uiCtx.px2vp(topPx));
             const bottomVp = Math.round(uiCtx.px2vp(bottomPx));
+            const leftVp = Math.round(uiCtx.px2vp(leftPx));
+            const rightVp = Math.round(uiCtx.px2vp(rightPx));
             AppStorage.setOrCreate<number>('safeAreaTop', topVp);
             AppStorage.setOrCreate<number>('safeAreaBottom', bottomVp);
+            AppStorage.setOrCreate<number>('safeAreaLeft', leftVp);
+            AppStorage.setOrCreate<number>('safeAreaRight', rightVp);
           } catch (ae) {
             const abe = ae as BusinessError;
             console.warn(`[FoliaMobile] updateSafeArea warn: ${abe?.code} ${abe?.message}`);

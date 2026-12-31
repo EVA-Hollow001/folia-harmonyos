@@ -101,6 +101,9 @@ async function separate(left, right) {
       const model = ensureHd();
       touchHdIdle();
       const total = left.length;
+      if (!Number.isFinite(total) || total <= 0 || !right || right.length !== total) {
+        throw new Error('invalid audio buffer length');
+      }
       const segShape = model.inputShape(0);
       const segment = (segShape && segShape[segShape.length - 1]) || 172032;
       const win = buildWindow(segment);
@@ -192,9 +195,29 @@ function status() {
 
 // Upstream's official CPU analysis IPC handlers (normally backed by utilityProcess worker.cjs which cannot spawn on OHOS).
 // Replace them directly with our in-process native NAPI MNN runner (runs on native worker threads, non-blocking).
+function cleanupModels() {
+  if (hdIdleTimer) {
+    clearTimeout(hdIdleTimer);
+    hdIdleTimer = null;
+  }
+  if (hdModel) {
+    try { hdModel.release(); } catch (_) {}
+    hdModel = null;
+  }
+  if (btModel) {
+    try { btModel.release(); } catch (_) {}
+    btModel = null;
+  }
+}
+
+let quitHookInstalled = false;
 function installIpcOverrides() {
   try {
-    const { ipcMain } = require('electron');
+    const { app, ipcMain } = require('electron');
+    if (app && !quitHookInstalled) {
+      quitHookInstalled = true;
+      app.once('before-quit', cleanupModels);
+    }
     const handle = (ch, fn) => {
       try { ipcMain.removeHandler(ch); } catch (e) {}
       ipcMain.handle(ch, fn);
@@ -202,7 +225,23 @@ function installIpcOverrides() {
     handle('automix-beat-this', async (_ev, chunks) => {
       try {
         if (!Array.isArray(chunks) || !chunks.length) return null;
-        const norm = chunks.map((c) => ({ frames: Number(c.frames), data: c.data && c.data.buffer ? new Float32Array(c.data.buffer.slice(c.data.byteOffset, c.data.byteOffset + Number(c.frames) * 512)) : Float32Array.from(c.data) }));
+        const norm = [];
+        for (const c of chunks) {
+          const frames = Math.floor(Number(c && c.frames));
+          if (!Number.isFinite(frames) || frames <= 0) return null;
+          const needFloats = frames * 128;
+          const needBytes = needFloats * 4;
+          if (!c || !c.data) return null;
+          if (ArrayBuffer.isView(c.data)) {
+            if (c.data.byteLength < needBytes) return null;
+            norm.push({ frames, data: new Float32Array(c.data.buffer.slice(c.data.byteOffset, c.data.byteOffset + needBytes)) });
+          } else if (Array.isArray(c.data)) {
+            if (c.data.length < needFloats) return null;
+            norm.push({ frames, data: Float32Array.from(c.data.slice(0, needFloats)) });
+          } else {
+            return null;
+          }
+        }
         return await beatThis(norm);
       } catch (e) {
         console.warn('[ohos-mnn] automix-beat-this err', String(e && e.message || e));

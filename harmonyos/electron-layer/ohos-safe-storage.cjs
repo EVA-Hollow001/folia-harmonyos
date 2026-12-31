@@ -40,9 +40,14 @@ function getMasterKey() {
   const key = crypto.randomBytes(32);
   try {
     fs.mkdirSync(path.dirname(keyFile), { recursive: true });
-    const tmpFile = keyFile + '.tmp';
-    fs.writeFileSync(tmpFile, key.toString('hex'), { encoding: 'utf8', mode: 0o600 });
-    fs.renameSync(tmpFile, keyFile);
+    const tmpFile = `${keyFile}.tmp.${process.pid}.${Date.now()}`;
+    try {
+      fs.writeFileSync(tmpFile, key.toString('hex'), { encoding: 'utf8', mode: 0o600 });
+      fs.renameSync(tmpFile, keyFile);
+    } catch (err) {
+      try { fs.unlinkSync(tmpFile); } catch (_) {}
+      throw err;
+    }
   } catch (e) {
     console.warn('[ohos-safe-storage] persist key failed:', e && e.message);
   }
@@ -71,7 +76,7 @@ function install() {
     const key = getMasterKey();
     const iv = crypto.randomBytes(12);
     const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
-    const plainBuf = Buffer.from(String(plaintext), 'utf8');
+    const plainBuf = Buffer.from(plaintext === null || plaintext === undefined ? '' : String(plaintext), 'utf8');
     const ct = Buffer.concat([cipher.update(plainBuf), cipher.final()]);
     const tag = cipher.getAuthTag();
     return Buffer.from(
@@ -90,16 +95,19 @@ function install() {
         throw new Error('Invalid OHOS_AES_V1 ciphertext format');
       }
       const key = getMasterKey();
-      const iv = Buffer.from(parts[0], 'base64');
-      const tag = Buffer.from(parts[1], 'base64');
-      const ct = Buffer.from(parts[2], 'base64');
+      const iv = Buffer.from(parts[0].replace(/\s+/g, ''), 'base64');
+      const tag = Buffer.from(parts[1].replace(/\s+/g, ''), 'base64');
+      const ct = Buffer.from(parts[2].replace(/\s+/g, ''), 'base64');
+      if (iv.length !== 12 || tag.length !== 16) {
+        throw new Error('Invalid OHOS_AES_V1 iv/tag length');
+      }
       const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
       decipher.setAuthTag(tag);
       return Buffer.concat([decipher.update(ct), decipher.final()]).toString('utf8');
     }
 
     if (str.startsWith(PLAIN_PREFIX)) {
-      const payload = str.slice(PLAIN_PREFIX.length);
+      const payload = str.slice(PLAIN_PREFIX.length).replace(/\s+/g, '');
       return Buffer.from(payload, 'base64').toString('utf8');
     }
 

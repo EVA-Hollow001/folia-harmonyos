@@ -16,8 +16,15 @@ let ourHandler = null;
 
 function findMainWindow() {
   const wins = BrowserWindow.getAllWindows().filter(w => w && !w.isDestroyed());
-  for (const w of wins) if (w.webContents.getURL().includes('index.html')) return w;
-  return wins[0] || null;
+  for (const w of wins) {
+    try {
+      const u = w.webContents.getURL() || '';
+      if (u.includes('index.html') && !u.includes('remote=1') && !u.includes('perfCheck=1')) return w;
+    } catch (_) {}
+  }
+  return wins.find((w) => {
+    try { return !(w.webContents.getURL() || '').includes('remote=1'); } catch (_) { return false; }
+  }) || null;
 }
 
 async function ohosOpenModsDir() {
@@ -87,6 +94,7 @@ function install() {
     };
     if (!tryInstall()) {
       timer = setInterval(tick, 1000);
+      if (timer && typeof timer.unref === 'function') timer.unref();
     }
   });
 }

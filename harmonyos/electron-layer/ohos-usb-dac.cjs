@@ -8,7 +8,9 @@ const { app, BrowserWindow } = require('electron');
 const FIFO_PATH = '/data/storage/el2/base/temp/folia_usb_dac.pcm';
 const PREFS_FILE = 'ohos-usb-dac-prefs.json';
 let nativeMod = null;
+let nativeLoadTried = false;
 let nativeLoadErr = '';
+let autoHidStartTimer = null;
 let directModeEnabled = false;
 let preferredDeviceName = '';
 let prefsLoaded = false;
@@ -42,16 +44,21 @@ function loadPrefs() {
 function savePrefs() {
   const p = prefsPath();
   if (!p) return;
+  const tmp = `${p}.tmp.${process.pid}.${Date.now()}`;
   try {
     fs.mkdirSync(path.dirname(p), { recursive: true });
-    fs.writeFileSync(p, JSON.stringify({ directModeEnabled, preferredDeviceName }, null, 2), 'utf8');
+    fs.writeFileSync(tmp, JSON.stringify({ directModeEnabled, preferredDeviceName }, null, 2), 'utf8');
+    fs.renameSync(tmp, p);
   } catch (e) {
+    try { fs.unlinkSync(tmp); } catch (_) {}
     console.warn('[ohos-usb-dac] savePrefs err: ' + String(e));
   }
 }
 
 function loadNative() {
   if (nativeMod) return nativeMod;
+  if (nativeLoadTried) return null;
+  nativeLoadTried = true;
   const p = '/data/storage/el1/bundle/libs/arm64/libohos_usb_dac.so';
   try {
     const m = { exports: {} };
@@ -238,6 +245,12 @@ function installMediaKeyFallback() {
     wc.__ohosMediaKeyAttached = true;
     wc.on('before-input-event', (event, input) => {
       if (!input || input.type !== 'keyDown') return;
+      try {
+        const u = wc.getURL() || '';
+        if (u && (u.includes('remote=1') || (!u.startsWith('file://') && !u.includes('index.html')))) return;
+      } catch (_) {
+        return;
+      }
       const action = map[input.key] || map[input.code];
       if (!action) return;
       if (event && typeof event.preventDefault === 'function') event.preventDefault();
@@ -249,12 +262,19 @@ function installMediaKeyFallback() {
     try { attach(w.webContents); } catch (_) {}
   }
   if (!autoHidTimer) {
-    const startTimer = setTimeout(autoAttachAuthorizedHid, 3500);
-    if (startTimer && typeof startTimer.unref === 'function') startTimer.unref();
+    autoHidStartTimer = setTimeout(() => {
+      autoHidStartTimer = null;
+      autoAttachAuthorizedHid();
+    }, 3500);
+    if (autoHidStartTimer && typeof autoHidStartTimer.unref === 'function') autoHidStartTimer.unref();
     autoHidTimer = setInterval(autoAttachAuthorizedHid, 5000);
     if (autoHidTimer && typeof autoHidTimer.unref === 'function') autoHidTimer.unref();
   }
   app.once('before-quit', () => {
+    if (autoHidStartTimer) {
+      clearTimeout(autoHidStartTimer);
+      autoHidStartTimer = null;
+    }
     if (autoHidTimer) {
       clearInterval(autoHidTimer);
       autoHidTimer = null;

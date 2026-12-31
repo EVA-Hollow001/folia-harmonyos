@@ -162,7 +162,9 @@ export class FoliaMobileBridge {
   getSafeAreaJson(): string {
     const top = AppStorage.get<number>('safeAreaTop') ?? 0;
     const bottom = AppStorage.get<number>('safeAreaBottom') ?? 0;
-    return JSON.stringify({ top, bottom });
+    const left = AppStorage.get<number>('safeAreaLeft') ?? 0;
+    const right = AppStorage.get<number>('safeAreaRight') ?? 0;
+    return JSON.stringify({ top, bottom, left, right });
   }
 
   private async dispatch(callId: string, action: string, payloadJson: string): Promise<void> {
@@ -300,7 +302,9 @@ export class FoliaMobileBridge {
       if (action === 'getSafeArea') {
         const top = AppStorage.get<number>('safeAreaTop') ?? 0;
         const bottom = AppStorage.get<number>('safeAreaBottom') ?? 0;
-        const info: Record<string, number> = { 'top': top, 'bottom': bottom };
+        const left = AppStorage.get<number>('safeAreaLeft') ?? 0;
+        const right = AppStorage.get<number>('safeAreaRight') ?? 0;
+        const info: Record<string, number> = { 'top': top, 'bottom': bottom, 'left': left, 'right': right };
         this.resolveCall(callId, { ok: true, data: info as Object });
         return;
       }

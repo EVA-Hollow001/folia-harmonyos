@@ -7,13 +7,40 @@ let installed = false;
 let ipcInstalled = false;
 let powerSaveMode = 'normal';
 let nativeKit = null;
+let nativeKitTried = false;
 let nativeKitErr = '';
 let staticCache = null;
 let staticCacheAt = 0;
 let lastCastPickerAt = 0;
 
+function writeFileAtomic(fs, path, filePath, data, enc) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
+  try {
+    if (enc) fs.writeFileSync(tmpPath, data, enc);
+    else fs.writeFileSync(tmpPath, data);
+    fs.renameSync(tmpPath, filePath);
+  } catch (e) {
+    try { fs.unlinkSync(tmpPath); } catch (_) {}
+    throw e;
+  }
+}
+
+function resolveSafeChildPath(path, rootDir, rel) {
+  const normalized = String(rel || '').replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!normalized || normalized.includes('\0')) return null;
+  if (normalized.split('/').some((seg) => seg === '..')) return null;
+  const resolvedRoot = path.resolve(rootDir);
+  const resolved = path.resolve(resolvedRoot, normalized);
+  const prefix = resolvedRoot.endsWith(path.sep) ? resolvedRoot : resolvedRoot + path.sep;
+  if (resolved === resolvedRoot || !resolved.startsWith(prefix)) return null;
+  return resolved;
+}
+
 function loadNativeKit() {
   if (nativeKit) return nativeKit;
+  if (nativeKitTried) return null;
+  nativeKitTried = true;
   const candidates = [
     '/data/storage/el1/bundle/libs/arm64/libohos_native_kit.so',
   ];
@@ -44,15 +71,35 @@ function callJson(fnName, ...args) {
   }
 }
 
+function isMainAppWindow(w) {
+  if (!w || w.isDestroyed() || !w.webContents || w.webContents.isDestroyed()) return false;
+  try {
+    const u = w.webContents.getURL() || '';
+    if (u.includes('remote=1') || u.includes('perfCheck=1')) return false;
+    return !u || u.includes('index.html');
+  } catch (_) {
+    return false;
+  }
+}
+
+function hasVisibleMainWindow() {
+  return BrowserWindow.getAllWindows().some((w) => {
+    if (!isMainAppWindow(w)) return false;
+    try { return w.isVisible() && !w.isMinimized(); } catch (_) { return false; }
+  });
+}
+
 function mainWindow() {
   const wins = BrowserWindow.getAllWindows().filter((w) => w && !w.isDestroyed());
   for (const w of wins) {
     try {
       const u = w.webContents.getURL() || '';
-      if (u.includes('index.html') && !u.includes('remote=1')) return w;
+      if (u.includes('index.html') && !u.includes('remote=1') && !u.includes('perfCheck=1')) return w;
     } catch (_) {}
   }
-  return wins[0] || null;
+  return wins.find((w) => {
+    try { return !(w.webContents.getURL() || '').includes('remote=1'); } catch (_) { return false; }
+  }) || null;
 }
 
 function setPowerMode(mode) {
@@ -323,7 +370,7 @@ async function handleAction(action, payload) {
       let body;
       if (method !== 'GET' && method !== 'HEAD') {
         if (typeof p.bodyBase64 === 'string' && p.bodyBase64.length > 0) {
-          body = Buffer.from(p.bodyBase64, 'base64');
+          body = Buffer.from(p.bodyBase64.replace(/\s+/g, ''), 'base64');
         } else if (p.body !== undefined && p.body !== null) {
           body = String(p.body);
         }
@@ -500,11 +547,10 @@ async function handleAction(action, payload) {
       const path = require('path');
       const filesDir = app.getPath('userData');
       const writeEntry = (fullPath, content) => {
-        fs.mkdirSync(path.dirname(fullPath), { recursive: true });
         if (typeof content === 'string' && content.startsWith('b64:')) {
-          fs.writeFileSync(fullPath, Buffer.from(content.slice(4), 'base64'));
+          writeFileAtomic(fs, path, fullPath, Buffer.from(content.slice(4).replace(/\s+/g, ''), 'base64'));
         } else {
-          fs.writeFileSync(fullPath, String(content), 'utf8');
+          writeFileAtomic(fs, path, fullPath, String(content), 'utf8');
         }
       };
 
@@ -519,14 +565,14 @@ async function handleAction(action, payload) {
         for (const k of keepKeys) {
           if (cur[k] !== undefined) merged[k] = cur[k];
         }
-        try { fs.writeFileSync(cfgPath, JSON.stringify(merged, null, 2), 'utf8'); restoredConfig = true; } catch (_) {}
+        try { writeFileAtomic(fs, path, cfgPath, JSON.stringify(merged, null, 2), 'utf8'); restoredConfig = true; } catch (_) {}
       }
 
       // 2) 同时还原 ohos_hw_center_prefs.json 与兼容旧文件名 ohos-hw-prefs.json
       if (p.hwPrefs && typeof p.hwPrefs === 'object') {
         const hwJson = JSON.stringify(p.hwPrefs, null, 2);
-        try { fs.writeFileSync(path.join(filesDir, 'ohos_hw_center_prefs.json'), hwJson, 'utf8'); } catch (_) {}
-        try { fs.writeFileSync(path.join(filesDir, 'ohos-hw-prefs.json'), hwJson, 'utf8'); } catch (_) {}
+        try { writeFileAtomic(fs, path, path.join(filesDir, 'ohos_hw_center_prefs.json'), hwJson, 'utf8'); } catch (_) {}
+        try { writeFileAtomic(fs, path, path.join(filesDir, 'ohos-hw-prefs.json'), hwJson, 'utf8'); } catch (_) {}
       }
 
       // 3) 还原 mods-data / mod-data
@@ -537,10 +583,10 @@ async function handleAction(action, payload) {
           if (!bucket || typeof bucket !== 'object') continue;
           const rootDir = path.join(filesDir, rootName);
           for (const [rel, content] of Object.entries(bucket)) {
-            const safeRel = String(rel).replace(/\\/g, '/').replace(/\.\./g, '').replace(/^\/+/, '');
-            if (!safeRel) continue;
+            const safeFull = resolveSafeChildPath(path, rootDir, rel);
+            if (!safeFull) continue;
             try {
-              writeEntry(path.join(rootDir, safeRel), content);
+              writeEntry(safeFull, content);
               restoredDataFiles += 1;
             } catch (_) {}
           }
@@ -575,9 +621,9 @@ async function handleAction(action, payload) {
         const target = path.join(modsDir, mod.id);
         fs.mkdirSync(target, { recursive: true });
         for (const [rel, content] of Object.entries(mod.files)) {
-          const safeRel = String(rel).replace(/\\/g, '/').replace(/\.\./g, '').replace(/^\/+/, '');
-          if (!safeRel) continue;
-          try { writeEntry(path.join(target, safeRel), content); } catch (_) {}
+          const safeFull = resolveSafeChildPath(path, target, rel);
+          if (!safeFull) continue;
+          try { writeEntry(safeFull, content); } catch (_) {}
         }
         let digest = '';
         if (typeof computeDigest === 'function') {
@@ -597,6 +643,7 @@ async function handleAction(action, payload) {
       for (const item of catalog) {
         if (!item || !item.id) continue;
         const id = String(item.id);
+        if (!/^[a-z0-9][a-z0-9-]*$/i.test(id)) continue;
         const modDir = path.join(modsDir, id);
         if (!fs.existsSync(path.join(modDir, 'mod.json'))) {
           missingModIds.push(id);
@@ -609,7 +656,7 @@ async function handleAction(action, payload) {
         }
       }
 
-      try { fs.writeFileSync(msPath, JSON.stringify(ms, null, 2), 'utf8'); } catch (_) {}
+      try { writeFileAtomic(fs, path, msPath, JSON.stringify(ms, null, 2), 'utf8'); } catch (_) {}
       return { ok: true, restoredConfig, restoredDataFiles, importedMods, missingModIds };
     }
     case 'downloadMarketModZips': {
@@ -618,10 +665,21 @@ async function handleAction(action, payload) {
       const { net } = require('electron');
       const modIds = Array.isArray(p.modIds) ? p.modIds.map((x) => String(x || '').trim()).filter(Boolean) : [];
       if (modIds.length === 0) return { ok: true, downloaded: [], failed: [] };
+      const fetchWithTimeout = async (url, opts, timeoutMs = 30000) => {
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        const timer = controller ? setTimeout(() => { try { controller.abort(); } catch (_) {} }, timeoutMs) : null;
+        try {
+          const nextOpts = Object.assign({}, opts || {});
+          if (controller) nextOpts.signal = controller.signal;
+          return await net.fetch(url, nextOpts);
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      };
       let urlMap = p.urlMap && typeof p.urlMap === 'object' ? Object.assign({}, p.urlMap) : {};
       if (Object.keys(urlMap).length === 0) {
         try {
-          const catResp = await net.fetch('https://folium-compound.cielaniska.top/catalog.json');
+          const catResp = await fetchWithTimeout('https://folium-compound.cielaniska.top/catalog.json', {}, 30000);
           if (catResp.ok) {
             const cat = await catResp.json();
             const list = Array.isArray(cat) ? cat : (cat && Array.isArray(cat.mods) ? cat.mods : []);
@@ -637,20 +695,28 @@ async function handleAction(action, payload) {
       const failed = [];
       const tempDir = app.getPath('temp');
       for (const id of modIds) {
-        const dlUrl = urlMap[id];
+        if (!/^[a-z0-9][a-z0-9-]*$/i.test(id)) {
+          failed.push({ id, error: '非法模组 ID' });
+          continue;
+        }
+        const dlUrl = String(urlMap[id] || '');
         if (!dlUrl) {
           failed.push({ id, error: '未在官方市场找到下载地址' });
           continue;
         }
+        if (!/^https?:\/\//i.test(dlUrl)) {
+          failed.push({ id, error: '下载地址协议非法' });
+          continue;
+        }
         try {
-          const resp = await net.fetch(dlUrl, { redirect: 'follow' });
+          const resp = await fetchWithTimeout(dlUrl, { redirect: 'follow' }, 30000);
           if (!resp.ok) {
             failed.push({ id, error: `HTTP ${resp.status}` });
             continue;
           }
           const ab = await resp.arrayBuffer();
           const zipPath = path.join(tempDir, `folia-sync-${id}.zip`);
-          fs.writeFileSync(zipPath, Buffer.from(ab));
+          writeFileAtomic(fs, path, zipPath, Buffer.from(ab));
           downloaded.push({ id, zipPath, size: ab.byteLength });
         } catch (e) {
           failed.push({ id, error: String((e && e.message) || e) });
@@ -728,14 +794,12 @@ async function handleAction(action, payload) {
         const target = path.join(modsDir, mod.id);
         fs.mkdirSync(target, { recursive: true });
         for (const [rel, content] of Object.entries(mod.files)) {
-          const safeRel = String(rel).replace(/\\/g, '/').replace(/\.\./g, '').replace(/^\/+/, '');
-          if (!safeRel) continue;
-          const full = path.join(target, safeRel);
-          fs.mkdirSync(path.dirname(full), { recursive: true });
+          const safeFull = resolveSafeChildPath(path, target, rel);
+          if (!safeFull) continue;
           if (typeof content === 'string' && content.startsWith('b64:')) {
-            fs.writeFileSync(full, Buffer.from(content.slice(4), 'base64'));
+            writeFileAtomic(fs, path, safeFull, Buffer.from(content.slice(4).replace(/\s+/g, ''), 'base64'));
           } else {
-            fs.writeFileSync(full, String(content), 'utf8');
+            writeFileAtomic(fs, path, safeFull, String(content), 'utf8');
           }
         }
         let digest = '';
@@ -749,7 +813,7 @@ async function handleAction(action, payload) {
         });
         imported += 1;
       }
-      try { fs.writeFileSync(msPath, JSON.stringify(ms, null, 2), 'utf8'); } catch (_) {}
+      try { writeFileAtomic(fs, path, msPath, JSON.stringify(ms, null, 2), 'utf8'); } catch (_) {}
       return { ok: true, imported };
     }
     case 'lanSyncInfo': {
@@ -783,14 +847,18 @@ function install() {
       callJson('reportNetworkQoe', 2, 0);
     } catch (_) {}
   }, 3000);
+  const updateEcoForWindows = () => {
+    setPowerMode(hasVisibleMainWindow() ? 'normal' : 'eco');
+  };
   const attachEcoListeners = (win) => {
     if (!win || win.isDestroyed() || win.__ohosEcoAttached) return;
     win.__ohosEcoAttached = true;
-    win.on('minimize', () => setPowerMode('eco'));
-    win.on('hide', () => setPowerMode('eco'));
-    win.on('restore', () => setPowerMode('normal'));
-    win.on('show', () => setPowerMode('normal'));
-    win.on('focus', () => setPowerMode('normal'));
+    win.on('minimize', updateEcoForWindows);
+    win.on('hide', updateEcoForWindows);
+    win.on('closed', updateEcoForWindows);
+    win.on('restore', () => { if (isMainAppWindow(win)) setPowerMode('normal'); });
+    win.on('show', () => { if (isMainAppWindow(win)) setPowerMode('normal'); });
+    win.on('focus', () => { if (isMainAppWindow(win)) setPowerMode('normal'); });
   };
   app.on('browser-window-created', (_ev, win) => attachEcoListeners(win));
   app.whenReady().then(() => {

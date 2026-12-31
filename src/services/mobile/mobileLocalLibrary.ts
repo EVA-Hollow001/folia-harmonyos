@@ -3,7 +3,7 @@
 // 调用系统 DocumentViewPicker 选歌 → 读取音频并解析真实 ID3/FLAC/M4A 元数据与内嵌封面 → 写入 IndexedDB (saveLocalSongs) → 通知曲库刷新。
 
 import type { LocalSong } from '../../types';
-import { saveLocalSongs } from '../db';
+import { getLocalSongs, saveLocalSongs } from '../db';
 import { notifyLocalMusicUpdated } from '../localMusicEvents';
 import { parseEmbeddedMetadataAsync } from '../../utils/localMetadataWorkerClient';
 import { stageLocalCoverAsset } from '../localCoverAssetService';
@@ -25,8 +25,10 @@ interface MobileBridge {
     readLocalAudioSlice?: (id: string, offset?: number, length?: number) => Promise<string | null>;
 }
 
+const EMBEDDED_COVER_EXT_RE = /\.(mp3|flac|m4a|mp4|aac|ogg|opus)$/i;
+
 function base64ToUint8Array(b64: string): Uint8Array {
-    const bin = atob(b64);
+    const bin = atob(b64.replace(/\s+/g, ''));
     const out = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i += 1) {
         out[i] = bin.charCodeAt(i);
@@ -58,6 +60,13 @@ interface ParsedMobileMeta {
     album: string;
     duration: number;
     bitrate: number;
+    trackNumber?: number;
+    discNumber?: number;
+    replayGain?: number;
+    replayGainTrackGain?: number;
+    replayGainTrackPeak?: number;
+    replayGainAlbumGain?: number;
+    replayGainAlbumPeak?: number;
     localCoverAssetId?: string;
     localCoverSource?: 'embedded';
     importedMetadata?: LocalSong['importedMetadata'];
@@ -89,7 +98,7 @@ async function readMetadataForPickedItem(item: MobilePickedAudioItem): Promise<P
             if (firstB64) {
                 meta = await parseSliceBytes(base64ToUint8Array(firstB64));
             }
-            if ((!meta || !meta.cover) && item.size > 524288) {
+            if ((!meta || !meta.cover) && item.size > 524288 && EMBEDDED_COVER_EXT_RE.test(item.name)) {
                 const retryLen = Math.min(item.size, 2 * 1024 * 1024);
                 const retryB64 = await bridge.readLocalAudioSlice(item.id, 0, retryLen);
                 if (retryB64) {
@@ -119,6 +128,13 @@ async function readMetadataForPickedItem(item: MobilePickedAudioItem): Promise<P
             album: meta.album || '手机本地音乐',
             duration: meta.duration || 0,
             bitrate: meta.bitrate || 0,
+            trackNumber: meta.trackNumber,
+            discNumber: meta.discNumber,
+            replayGain: meta.replayGain,
+            replayGainTrackGain: meta.replayGainTrackGain,
+            replayGainTrackPeak: meta.replayGainTrackPeak,
+            replayGainAlbumGain: meta.replayGainAlbumGain,
+            replayGainAlbumPeak: meta.replayGainAlbumPeak,
             localCoverAssetId,
             localCoverSource,
             importedMetadata: buildImportedMetadataSnapshot({
@@ -126,6 +142,7 @@ async function readMetadataForPickedItem(item: MobilePickedAudioItem): Promise<P
                 embeddedTitle: meta.title,
                 fallbackTitle: fallback.title,
                 embeddedArtist: meta.artist,
+                embeddedArtists: meta.artists,
                 fallbackArtist: fallback.artist,
                 embeddedAlbum: meta.album,
             }),
@@ -137,25 +154,42 @@ async function readMetadataForPickedItem(item: MobilePickedAudioItem): Promise<P
 
 async function indexPickedAudioItems(items: MobilePickedAudioItem[]): Promise<LocalSong[]> {
     if (!Array.isArray(items) || items.length === 0) return [];
+    const existingSongs = await getLocalSongs();
+    const existingById = new Map(existingSongs.map((s) => [s.id, s]));
     const songs: LocalSong[] = [];
+    const now = Date.now();
     for (const item of items) {
+        const songId = `mobile-local:${item.id}`;
+        const prev = existingById.get(songId);
         const meta = await readMetadataForPickedItem(item);
+        const keepCustomTitle = Boolean(prev && prev.titleOrigin && prev.titleOrigin !== 'import');
+        const keepExistingCover = Boolean(prev?.localCoverAssetId && prev.localCoverSource && prev.localCoverSource !== 'embedded');
+        const baseRecord = prev ? ({ ...prev } as Record<string, unknown>) : {};
         songs.push({
-            id: `mobile-local:${item.id}`,
-            title: meta.title || item.name,
-            artist: meta.artist || '未知艺术家',
-            album: meta.album || '手机本地音乐',
-            duration: meta.duration || 0,
+            ...baseRecord,
+            id: songId,
+            title: keepCustomTitle ? prev!.title : (meta.title || item.name),
+            titleOrigin: prev?.titleOrigin ?? 'import',
+            artist: meta.artist || (baseRecord.artist as string | undefined) || '未知艺术家',
+            album: meta.album || (baseRecord.album as string | undefined) || '手机本地音乐',
+            duration: meta.duration || prev?.duration || 0,
             fileName: item.name,
             filePath: item.url,
-            fileSize: item.size || 0,
-            fileLastModified: Date.now(),
-            mimeType: item.mimeType || 'audio/mpeg',
-            bitrate: meta.bitrate || 0,
-            localCoverAssetId: meta.localCoverAssetId,
-            localCoverSource: meta.localCoverSource,
-            importedMetadata: meta.importedMetadata,
-            addedAt: Date.now(),
+            fileSize: item.size || prev?.fileSize || 0,
+            fileLastModified: now,
+            mimeType: item.mimeType || prev?.mimeType || 'audio/mpeg',
+            bitrate: meta.bitrate || prev?.bitrate || 0,
+            trackNumber: meta.trackNumber ?? prev?.trackNumber,
+            discNumber: meta.discNumber ?? prev?.discNumber,
+            replayGain: meta.replayGain ?? prev?.replayGain,
+            replayGainTrackGain: meta.replayGainTrackGain ?? prev?.replayGainTrackGain,
+            replayGainTrackPeak: meta.replayGainTrackPeak ?? prev?.replayGainTrackPeak,
+            replayGainAlbumGain: meta.replayGainAlbumGain ?? prev?.replayGainAlbumGain,
+            replayGainAlbumPeak: meta.replayGainAlbumPeak ?? prev?.replayGainAlbumPeak,
+            localCoverAssetId: keepExistingCover ? prev!.localCoverAssetId : (meta.localCoverAssetId ?? prev?.localCoverAssetId),
+            localCoverSource: keepExistingCover ? prev!.localCoverSource : (meta.localCoverSource ?? prev?.localCoverSource),
+            importedMetadata: meta.importedMetadata ?? prev?.importedMetadata,
+            addedAt: prev?.addedAt ?? now,
             source: 'local',
         } as unknown as LocalSong);
     }

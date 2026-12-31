@@ -75,21 +75,34 @@
   }
 
   function findService() {
+    if (window.__ohosSrPort) {
+      state.port = window.__ohosSrPort;
+      return Promise.resolve(state.port);
+    }
+    if (state.port) {
+      window.__ohosSrPort = state.port;
+      return Promise.resolve(state.port);
+    }
+    if (window.__ohosSrProbePromise) {
+      return window.__ohosSrProbePromise.then((p) => { if (p) state.port = p; return p; });
+    }
     let idx = 0;
     const next = () => {
-      if (state.port) return Promise.resolve(state.port);
+      if (window.__ohosSrPort) { state.port = window.__ohosSrPort; return Promise.resolve(state.port); }
+      if (state.port) { window.__ohosSrPort = state.port; return Promise.resolve(state.port); }
       if (idx >= PROBE_PORTS.length) return Promise.resolve(0);
       const p = PROBE_PORTS[idx++];
       return new Promise((resolve) => {
         const probe = new Image();
         const timer = setTimeout(() => { probe.src = ''; next().then(resolve); }, 1200);
-        probe.onload = () => { clearTimeout(timer); state.port = p; resolve(p); };
+        probe.onload = () => { clearTimeout(timer); state.port = p; window.__ohosSrPort = p; resolve(p); };
         probe.onerror = () => { clearTimeout(timer); next().then(resolve); };
         // /img-report returns 1x1 gif -> onload fires only when HTTP service on this port is ours
         probe.src = 'http://127.0.0.1:' + p + '/img-report?msg=init';
       });
     };
-    return next();
+    window.__ohosSrProbePromise = next();
+    return window.__ohosSrProbePromise;
   }
 
   function tryUpscaleImg(img) {
@@ -138,7 +151,7 @@
   }
 
   function scan() {
-    if (!state.enabled || !state.port) return;
+    if (document.hidden || !state.enabled || !state.port) return;
     const imgs = Array.from(document.querySelectorAll('img'));
     let picked = 0;
     const srPrefix = 'http://127.0.0.1:' + state.port;
@@ -180,6 +193,9 @@
         mo.observe(document.body || document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['src'] });
       } catch (e) {}
       setInterval(scan, 5000);
+      document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) setTimeout(scan, 300);
+      });
     });
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => setTimeout(boot, 3000));
@@ -195,20 +211,43 @@
   const isPerfCheck = () => /[?&]perfCheck=1/.test(location.search);
 
   // --- Haptic feedback via local XEngine service's /haptic route (dlopen libohvibrator) ---
-  let hapticPort = 0;
+  let hapticPort = window.__ohosSrPort || 0;
   (function probeHapticPort() {
+    if (window.__ohosSrPort) {
+      hapticPort = window.__ohosSrPort;
+      return;
+    }
+    if (window.__ohosSrProbePromise) {
+      window.__ohosSrProbePromise.then((p) => { if (p) hapticPort = p; });
+      return;
+    }
     let i = 0;
     const ports = [19761, 19762, 19763, 19764, 19765, 19766];
-    function next() {
-      if (i >= ports.length || hapticPort) return;
-      const p = ports[i++];
-      const im = new Image();
-      const t = setTimeout(() => { im.src = ''; next(); }, 1500);
-      im.onload = () => { clearTimeout(t); if (!hapticPort) { hapticPort = p; } };
-      im.onerror = () => { clearTimeout(t); next(); };
-      im.src = 'http://127.0.0.1:' + p + '/img-report?msg=haptic-probe';
-    }
-    next();
+    window.__ohosSrProbePromise = new Promise((resolve) => {
+      function next() {
+        if (window.__ohosSrPort) {
+          hapticPort = window.__ohosSrPort;
+          resolve(hapticPort);
+          return;
+        }
+        if (i >= ports.length || hapticPort) {
+          resolve(hapticPort);
+          return;
+        }
+        const p = ports[i++];
+        const im = new Image();
+        const t = setTimeout(() => { im.src = ''; next(); }, 1500);
+        im.onload = () => {
+          clearTimeout(t);
+          if (!hapticPort) hapticPort = p;
+          if (!window.__ohosSrPort) window.__ohosSrPort = p;
+          resolve(hapticPort);
+        };
+        im.onerror = () => { clearTimeout(t); next(); };
+        im.src = 'http://127.0.0.1:' + p + '/img-report?msg=haptic-probe';
+      }
+      next();
+    });
   })();
 
   let lastHapticAt = 0;
@@ -216,18 +255,22 @@
     const now = Date.now();
     if (now - lastHapticAt < 40) return;
     lastHapticAt = now;
-    if (!hapticPort) return;
+    const port = hapticPort || window.__ohosSrPort || 0;
+    if (!port) return;
+    hapticPort = port;
     try {
       const im = new Image();
       const s = style ? ('&style=' + encodeURIComponent(String(style))) : '';
-      im.src = 'http://127.0.0.1:' + hapticPort + '/haptic?ms=' + (ms || 12) + s + '&_=' + now;
+      im.src = 'http://127.0.0.1:' + port + '/haptic?ms=' + (ms || 12) + s + '&_=' + now;
     } catch (e) {}
   }
   window.__ohosHaptic = haptic;
 
   function report(msg) {
-    if (!hapticPort) return;
-    try { (new Image()).src = 'http://127.0.0.1:' + hapticPort + '/img-report?msg=' + encodeURIComponent(msg).slice(0, 300); } catch (e) {}
+    const port = hapticPort || window.__ohosSrPort || 0;
+    if (!port) return;
+    hapticPort = port;
+    try { (new Image()).src = 'http://127.0.0.1:' + port + '/img-report?msg=' + encodeURIComponent(msg).slice(0, 300); } catch (e) {}
   }
 
   // --- Keyboard synthesis matching upstream usePlaybackInteractionBridge ---
@@ -407,6 +450,44 @@
   let swipeAborted = false;
   let pinch = null;
 
+  let pinchMoveAttached = false;
+  function onPinchTouchMove(e) {
+    if (isPerfCheck()) return;
+    if (pinch && e.touches.length === 2) {
+      const a = e.touches[0], b = e.touches[1];
+      const nd = touchDist(a, b);
+      const delta = nd - pinch.d;
+      if (Math.abs(delta) >= 2) {
+        try {
+          e.preventDefault();
+          const ev = new WheelEvent('wheel', {
+            deltaY: -delta * 2.2,
+            deltaMode: 0,
+            ctrlKey: true,
+            clientX: pinch.cx,
+            clientY: pinch.cy,
+            bubbles: true,
+            cancelable: true,
+            composed: true,
+          });
+          (pinch.target || document.body).dispatchEvent(ev);
+        } catch (err) {}
+        pinch.d = nd;
+      }
+      swipeAborted = true;
+    }
+  }
+  function attachPinchMove() {
+    if (pinchMoveAttached) return;
+    pinchMoveAttached = true;
+    window.addEventListener('touchmove', onPinchTouchMove, { passive: false, capture: true });
+  }
+  function detachPinchMove() {
+    if (!pinchMoveAttached) return;
+    pinchMoveAttached = false;
+    window.removeEventListener('touchmove', onPinchTouchMove, { capture: true });
+  }
+
   function touchDist(a, b) {
     const dx = a.clientX - b.clientX, dy = a.clientY - b.clientY;
     return Math.sqrt(dx * dx + dy * dy);
@@ -424,6 +505,7 @@
         cy: (a.clientY + b.clientY) / 2,
         target: document.elementFromPoint((a.clientX + b.clientX) / 2, (a.clientY + b.clientY) / 2) || document.body,
       };
+      attachPinchMove();
       return;
     }
     if (e.touches.length !== 1) return;
@@ -448,43 +530,21 @@
     swipeAborted = false;
   }, { passive: true, capture: true });
 
+  // 默认 passive: true，不阻塞 Chromium 合成线程 120Hz 滚动；仅在双指捏合期间临时挂接 passive: false。
   window.addEventListener('touchmove', (e) => {
     if (isPerfCheck()) return;
-    if (pinch && e.touches.length === 2) {
-      const a = e.touches[0], b = e.touches[1];
-      const nd = touchDist(a, b);
-      const delta = nd - pinch.d;
-      if (Math.abs(delta) >= 2) {
-        try {
-          e.preventDefault();
-          const ev = new WheelEvent('wheel', {
-            deltaY: -delta * 2.2,
-            deltaMode: 0,
-            ctrlKey: true,
-            clientX: pinch.cx,
-            clientY: pinch.cy,
-            bubbles: true,
-            cancelable: true,
-            composed: true,
-          });
-          (pinch.target || document.body).dispatchEvent(ev);
-        } catch (err) {}
-        pinch.d = nd;
-      }
-      swipeAborted = true;
-      return;
-    }
     if (!t1Start || e.touches.length !== 1) return;
     const t = e.touches[0];
     const dx = t.clientX - t1Start.x, dy = t.clientY - t1Start.y;
     // If user is clearly scrolling vertically, cancel swipe-track candidacy immediately.
     if (Math.abs(dy) > 34 && Math.abs(dy) > Math.abs(dx) * 0.9) swipeAborted = true;
-  }, { passive: false, capture: true });
+  }, { passive: true, capture: true });
 
   window.addEventListener('touchend', (e) => {
-    if (isPerfCheck()) { t1Start = null; return; }
+    if (isPerfCheck()) { t1Start = null; detachPinchMove(); return; }
     if (pinch && e.touches.length < 2) {
       pinch = null;
+      detachPinchMove();
       swipeAborted = true;
       suppressClickUntil = performance.now() + 350;
       lastTap.t = 0;
@@ -536,7 +596,7 @@
     }
   }, { passive: true, capture: true });
 
-  window.addEventListener('touchcancel', () => { t1Start = null; pinch = null; }, { passive: true, capture: true });
+  window.addEventListener('touchcancel', () => { t1Start = null; pinch = null; detachPinchMove(); }, { passive: true, capture: true });
 
   // --- Cross-device handoff receiver (restores handed-off track & position) ---
   let lastContinueKey = '';
@@ -672,7 +732,13 @@
             }
           });
       };
-      const dispose = () => { if (disposed) return; disposed = true; try { overlay.remove(); } catch (e) {} };
+      const dispose = () => {
+        if (disposed) return;
+        disposed = true;
+        octx = null;
+        try { overlay.width = 0; overlay.height = 0; scratch.width = 0; scratch.height = 0; } catch (e) {}
+        try { overlay.remove(); } catch (e) {}
+      };
       return { overlay, capture, dispose, stats, get unavailable() { return disabledByFail; } };
     },
   };
@@ -745,8 +811,8 @@
   window.addEventListener('keydown', function (ev) {
     if (!ev) return;
     const k = ev.key || ev.code || '';
-    if (k === 'AudioVolumeUp') { window.__ohosHidAdjustVolume(0.05); return; }
-    if (k === 'AudioVolumeDown') { window.__ohosHidAdjustVolume(-0.05); return; }
-    if (k === 'AudioVolumeMute') { if (ev.repeat) return; window.__ohosHidAdjustVolume('mute'); return; }
+    if (k === 'AudioVolumeUp') { ev.preventDefault(); window.__ohosHidAdjustVolume(0.05); return; }
+    if (k === 'AudioVolumeDown') { ev.preventDefault(); window.__ohosHidAdjustVolume(-0.05); return; }
+    if (k === 'AudioVolumeMute') { ev.preventDefault(); if (ev.repeat) return; window.__ohosHidAdjustVolume('mute'); return; }
   }, true);
 })();

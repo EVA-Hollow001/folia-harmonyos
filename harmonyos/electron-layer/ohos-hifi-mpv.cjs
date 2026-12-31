@@ -27,7 +27,11 @@ function setLiveVolume(percent, muted) {
   if (!activeMpvHandle || !activeMpvBridgeApi || typeof activeMpvBridgeApi.setPropAsync !== 'function') {
     return { ok: false, reason: 'no_active_mpv' };
   }
-  const pct = Math.max(0, Math.min(100, Number(percent)));
+  const rawPct = Number(percent);
+  if (!Number.isFinite(rawPct)) {
+    return { ok: false, reason: 'invalid_percent' };
+  }
+  const pct = Math.max(0, Math.min(100, rawPct));
   const isMuted = Boolean(muted);
   // 与上游 Folia 一致：mpv 的 volume 按立方根曲线映射（应用 50% -> mpv 79.37）
   const mpvVol = isMuted ? 0 : Math.cbrt(pct / 100) * 100;
@@ -332,12 +336,20 @@ async function nodeHttpFetchWithRedirects(url, init, maxRedirects = 5) {
   let curHeaders = Object.assign({}, (init && init.headers) || {});
   let curMethod = (init && init.method) || 'GET';
   for (let hop = 0; hop <= maxRedirects; hop++) {
+    const curParsed = new URL(curUrl);
+    if (curParsed.protocol !== 'http:' && curParsed.protocol !== 'https:') {
+      throw new Error('unsupported protocol: ' + curParsed.protocol);
+    }
     const res = await nodeHttpFetchOnce(curUrl, Object.assign({}, init || {}, { method: curMethod, headers: curHeaders }));
     if (res && res.__redirectLocation) {
       if (hop === maxRedirects) throw new Error('too many redirects (' + maxRedirects + ')');
-      const prevOrigin = new URL(curUrl).origin;
+      const prevOrigin = curParsed.origin;
       const nextUrl = new URL(res.__redirectLocation, curUrl).href;
-      const nextOrigin = new URL(nextUrl).origin;
+      const nextParsed = new URL(nextUrl);
+      if (nextParsed.protocol !== 'http:' && nextParsed.protocol !== 'https:') {
+        throw new Error('unsupported redirect protocol: ' + nextParsed.protocol);
+      }
+      const nextOrigin = nextParsed.origin;
       if (nextOrigin !== prevOrigin) {
         const stripped = {};
         for (const k of Object.keys(curHeaders)) {
@@ -519,17 +531,21 @@ function ohosSpawnMpv(cmd, args, opts) {
     }
   };
 
-  global.__ohosHifiOnDirectModeChanged = (enabled) => {
+  const onDirectModeChanged = (enabled) => {
     if (!enabled && (directActive || directStarting)) {
       log('direct mode disabled, stopping direct USB stream');
       cleanupDirect();
     }
   };
+  global.__ohosHifiOnDirectModeChanged = onDirectModeChanged;
 
   const cleanupMpv = () => {
     if (destroyed) return;
     destroyed = true;
     cleanupDirect();
+    if (global.__ohosHifiOnDirectModeChanged === onDirectModeChanged) {
+      delete global.__ohosHifiOnDirectModeChanged;
+    }
     if (activeMpvHandle === handle) {
       activeMpvHandle = null;
       activeMpvBridgeApi = null;
@@ -600,6 +616,7 @@ function ohosSpawnMpv(cmd, args, opts) {
           fallbackToOhaudio('start timeout (state=' + (st && st.state) + ' err=' + (st && st.lastDirectError) + ')');
         }
       }, 4500);
+      if (directStartTimer && typeof directStartTimer.unref === 'function') directStartTimer.unref();
 
       directPollTimer = setInterval(() => {
         if (destroyed || exited || (!directActive && !directStarting)) {
@@ -665,6 +682,7 @@ function ohosSpawnMpv(cmd, args, opts) {
           }
         }
       }, 120);
+      if (directPollTimer && typeof directPollTimer.unref === 'function') directPollTimer.unref();
     };
 
     try {
@@ -770,8 +788,13 @@ function ohosSpawnMpv(cmd, args, opts) {
             return;
           }
           if (prop === 'volume') {
-            const mpvVol = Math.max(0, Math.min(100, Number(val) || 0));
-            const appPct = Math.round(Math.pow(mpvVol / 100, 3) * 100);
+            const rawVol = Number(val);
+            if (!Number.isFinite(rawVol)) {
+              reply('error running command');
+              return;
+            }
+            const mpvVol = Math.max(0, Math.min(150, rawVol));
+            const appPct = Math.max(0, Math.min(100, Math.round(Math.pow(Math.min(100, mpvVol) / 100, 3) * 100)));
             directCachedMpvVol = mpvVol;
             directCachedVol = appPct;
             usbDac.setHardwareVolume(appPct, directCachedMuted);

@@ -73,6 +73,10 @@ struct Index {
   private debugLogBytes: number = 0;
   @StorageProp('safeAreaTop') @Watch('onSafeAreaChanged') safeAreaTop: number = 0;
   @StorageProp('safeAreaBottom') @Watch('onSafeAreaChanged') safeAreaBottom: number = 0;
+  @StorageProp('safeAreaLeft') @Watch('onSafeAreaChanged') safeAreaLeft: number = 0;
+  @StorageProp('safeAreaRight') @Watch('onSafeAreaChanged') safeAreaRight: number = 0;
+  @StorageProp('systemColorMode') @Watch('onSystemColorModeChanged') systemColorMode: string = '';
+  @StorageProp('foliaPendingContinuation') @Watch('onPendingContinuationChanged') pendingContinuation: string = '';
   @StorageProp('foliaPendingLanSyncUrl') @Watch('onPendingLanSyncChanged') pendingLanSyncUrl: string = '';
   private lanSyncRunning: boolean = false;
   @State webReady: boolean = false;
@@ -149,7 +153,23 @@ struct Index {
       this.bridge.emitEvent('safeArea', JSON.stringify({
         top: this.safeAreaTop,
         bottom: this.safeAreaBottom,
+        left: this.safeAreaLeft,
+        right: this.safeAreaRight,
       }));
+    }
+  }
+
+  onSystemColorModeChanged(): void {
+    if (this.bridge && this.webReady && this.systemColorMode) {
+      this.bridge.emitEvent('systemColorMode', JSON.stringify({ mode: this.systemColorMode }));
+    }
+  }
+
+  onPendingContinuationChanged(): void {
+    if (this.pendingContinuation && this.bridge && this.webReady) {
+      const payload = this.pendingContinuation;
+      AppStorage.setOrCreate<string>('foliaPendingContinuation', '');
+      this.bridge.emitEvent('continuation:restore', payload);
     }
   }
 
@@ -181,7 +201,7 @@ struct Index {
       if (res.isBase64) {
         try {
           const b64Helper = new util.Base64Helper();
-          const rawBytes = b64Helper.decodeSync(res.body);
+          const rawBytes = b64Helper.decodeSync(res.body.replace(/\s+/g, ''));
           bodyText = util.TextDecoder.create('utf-8', { ignoreBOM: true }).decodeToString(rawBytes);
         } catch (decodeErr) {
           this.appendDebugLog(`[FoliaLanSync] base64 decode failed: ${String(decodeErr)}`);
@@ -459,6 +479,8 @@ struct Index {
                   if (name === 'safeArea' && data) {
                     document.documentElement.style.setProperty('--safe-area-top', (data.top || 0) + 'px');
                     document.documentElement.style.setProperty('--safe-area-bottom', (data.bottom || 0) + 'px');
+                    document.documentElement.style.setProperty('--safe-area-left', (data.left || 0) + 'px');
+                    document.documentElement.style.setProperty('--safe-area-right', (data.right || 0) + 'px');
                   }
                   if (name === 'backPress') {
                     if (arr && arr.length > 0) {
@@ -866,6 +888,8 @@ struct Index {
                     if (!area || typeof area !== 'object') return;
                     document.documentElement.style.setProperty('--safe-area-top', (area.top || 0) + 'px');
                     document.documentElement.style.setProperty('--safe-area-bottom', (area.bottom || 0) + 'px');
+                    document.documentElement.style.setProperty('--safe-area-left', (area.left || 0) + 'px');
+                    document.documentElement.style.setProperty('--safe-area-right', (area.right || 0) + 'px');
                   }
                   try {
                     var area = JSON.parse(window.__foliaMobileProxy.getSafeAreaJson() || '{}');
@@ -878,10 +902,10 @@ struct Index {
                   } catch (e) {}
                   var style = document.createElement('style');
                   style.textContent = [
-                    ':root { --safe-area-top: 0px; --safe-area-bottom: 0px; }',
+                    ':root { --safe-area-top: 0px; --safe-area-bottom: 0px; --safe-area-left: 0px; --safe-area-right: 0px; }',
                     'html, body { background: #09090B; overscroll-behavior: none; -webkit-tap-highlight-color: transparent; overflow: hidden; height: 100%; }',
-                    '#root { position: fixed; inset: var(--safe-area-top) 0 var(--safe-area-bottom) 0; height: auto !important; min-height: 0 !important; }',
-                    '#root > .fixed.inset-0 { top: var(--safe-area-top) !important; bottom: var(--safe-area-bottom) !important; height: auto !important; }',
+                    '#root { position: fixed; inset: var(--safe-area-top) var(--safe-area-right) var(--safe-area-bottom) var(--safe-area-left); height: auto !important; min-height: 0 !important; }',
+                    '#root > .fixed.inset-0 { top: var(--safe-area-top) !important; bottom: var(--safe-area-bottom) !important; left: var(--safe-area-left) !important; right: var(--safe-area-right) !important; height: auto !important; }',
                     '.scratchpad-edge.is-strip { display: none !important; }'
                   ].join('\\n');
                   document.head.appendChild(style);
@@ -928,16 +952,13 @@ struct Index {
         .onPageEnd(() => {
           this.webReady = true;
           this.onSafeAreaChanged();
+          this.onSystemColorModeChanged();
           if (this.bridge) {
             const caps = this.bridge.hifi.getCapabilities();
             const line = `[FoliaNativeCheck] ${JSON.stringify(caps)}`;
             console.info(line);
             this.appendDebugLog(line);
-            const pendingCont = AppStorage.get<string>('foliaPendingContinuation') ?? '';
-            if (pendingCont.length > 0) {
-              AppStorage.setOrCreate<string>('foliaPendingContinuation', '');
-              this.bridge.emitEvent('continuation:restore', pendingCont);
-            }
+            this.onPendingContinuationChanged();
           }
           console.info('[FoliaWeb] onPageEnd');
           this.appendDebugLog('[FoliaWeb] onPageEnd');
