@@ -123,22 +123,25 @@ export const writeMobileSourceApiBase = (key: string, value: string): string => 
     return clean;
 };
 
-let hydrated = false;
-export const hydrateMobileSettingsFromVault = async (): Promise<void> => {
-    if (hydrated || !isHarmonyMobile()) return;
-    hydrated = true;
+let hydratePromise: Promise<void> | null = null;
+export const hydrateMobileSettingsFromVault = (): Promise<void> => {
+    if (!isHarmonyMobile()) return Promise.resolve();
+    if (hydratePromise) return hydratePromise;
     const bridge = getBridge();
-    if (!bridge?.vaultGet) return;
-    for (const key of [MOBILE_AI_SETTINGS_KEY, MOBILE_QQ_API_BASE_KEY, MOBILE_KUGOU_API_BASE_KEY]) {
-        try {
-            if (!localStorage.getItem(key)) {
-                const v = await bridge.vaultGet(key);
-                if (v) localStorage.setItem(key, v);
+    if (!bridge?.vaultGet) return Promise.resolve();
+    hydratePromise = (async () => {
+        for (const key of [MOBILE_AI_SETTINGS_KEY, MOBILE_QQ_API_BASE_KEY, MOBILE_KUGOU_API_BASE_KEY]) {
+            try {
+                if (!localStorage.getItem(key)) {
+                    const v = await bridge.vaultGet!(key);
+                    if (v) localStorage.setItem(key, v);
+                }
+            } catch {
+                // ignore
             }
-        } catch {
-            // ignore
         }
-    }
+    })();
+    return hydratePromise;
 };
 
 /** 与桌面端 electron.getSettings() 同构的返回视图（绝不暴露明文 API Key）。 */
@@ -432,6 +435,7 @@ export const mobileGenerateThemeFromLyrics = async (
     lyricsText: string,
     options?: { isPureMusic?: boolean; songTitle?: string },
 ): Promise<DualTheme> => {
+    await hydrateMobileSettingsFromVault();
     const s = readStored();
     const providerLabel = s.AI_PROVIDER === 'gemini' ? 'Google Gemini (Mobile)' : 'OpenAI (Mobile)';
     const sys = [

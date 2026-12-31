@@ -95,12 +95,29 @@ const getElectronHarmony = () => (
         : undefined
 );
 
+const MOBILE_VAULT_SYNC_KEYS = new Set([
+    'folia_mobile_ai_settings_v1',
+    'folia_mobile_qq_api_base',
+    'folia_mobile_kugou_api_base',
+    'folia_mobile_qq_cred_v2',
+    'folia_mobile_cookie_jar_v1',
+    'folia_mobile_lx_scripts_v2',
+    'folia_mobile_fnmusic_cfg_v1',
+]);
+
+const isMobileVaultKey = (key: string): boolean => (
+    MOBILE_VAULT_SYNC_KEYS.has(key)
+    || key.startsWith('folia_mod_secrets_')
+    || key.startsWith('folia_mod_storage_')
+);
+
 const getMobileBridge = () => (
     typeof window !== 'undefined'
         ? (window as unknown as {
             foliaMobile?: {
                 exportMobileModsBundle?: () => Promise<PureModBundleEntry[]>;
                 importMobileModsBundle?: (mods: PureModBundleEntry[]) => Promise<{ ok: boolean; imported: number }>;
+                vaultSet?: (key: string, value: string) => Promise<boolean>;
             };
         }).foliaMobile
         : undefined
@@ -299,6 +316,7 @@ export async function importCloudSyncSnapshot(
     }
 
     onProgress?.('正在还原界面与系统设置…');
+    const mobileBridgeForVault = getMobileBridge();
     let appliedKeys = 0;
     for (const [k, v] of Object.entries(snap.localStorage)) {
         if (k.startsWith('folia_cloud_sync_cfg')) continue;
@@ -309,6 +327,13 @@ export async function importCloudSyncSnapshot(
                 appliedKeys += 1;
             } catch (err) {
                 console.warn('[cloudSync] skipped localStorage key due to storage error:', k, err);
+            }
+            if (mobileBridgeForVault?.vaultSet && isMobileVaultKey(k)) {
+                try {
+                    await mobileBridgeForVault.vaultSet(k, v);
+                } catch {
+                    // non-fatal
+                }
             }
         }
     }

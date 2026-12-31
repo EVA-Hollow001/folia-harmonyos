@@ -112,7 +112,46 @@ export class MobileModStore {
     }
   }
 
-  private collectTextFiles(rootDir: string, subRel: string, out: Record<string, string>): void {
+  private isBinaryResource(lower: string): boolean {
+    return lower.endsWith('.png')
+      || lower.endsWith('.jpg')
+      || lower.endsWith('.jpeg')
+      || lower.endsWith('.webp')
+      || lower.endsWith('.gif')
+      || lower.endsWith('.ico')
+      || lower.endsWith('.woff')
+      || lower.endsWith('.woff2')
+      || lower.endsWith('.ttf')
+      || lower.endsWith('.wasm');
+  }
+
+  private readAllBytes(fpath: string, size: number): ArrayBuffer | null {
+    let f: fs.File | null = null;
+    try {
+      f = fs.openSync(fpath, fs.OpenMode.READ_ONLY);
+      if (size <= 0) return new ArrayBuffer(0);
+      const buf = new ArrayBuffer(size);
+      const outBytes = new Uint8Array(buf);
+      let totalRead = 0;
+      while (totalRead < size) {
+        const remain = size - totalRead;
+        const chunk = new ArrayBuffer(remain);
+        const n = fs.readSync(f.fd, chunk, { offset: totalRead, length: remain });
+        if (n <= 0) break;
+        outBytes.set(new Uint8Array(chunk, 0, n), totalRead);
+        totalRead += n;
+      }
+      return totalRead < size ? buf.slice(0, totalRead) : buf;
+    } catch {
+      return null;
+    } finally {
+      if (f) {
+        try { fs.closeSync(f); } catch { /* ignore */ }
+      }
+    }
+  }
+
+  private collectModFiles(rootDir: string, subRel: string, out: Record<string, string>, b64Helper: util.Base64Helper): void {
     const dir = subRel ? `${rootDir}/${subRel}` : rootDir;
     let names: string[] = [];
     try {
@@ -128,10 +167,9 @@ export class MobileModStore {
       try {
         const st = fs.statSync(fpath);
         if (st.isDirectory()) {
-          this.collectTextFiles(rootDir, rel, out);
+          this.collectModFiles(rootDir, rel, out, b64Helper);
           continue;
         }
-        if (st.size > 12 * 1024 * 1024) continue;
         const lower = fname.toLowerCase();
         if (
           lower.endsWith('.json') ||
@@ -142,7 +180,14 @@ export class MobileModStore {
           lower.endsWith('.md') ||
           lower.endsWith('.svg')
         ) {
+          if (st.size > 12 * 1024 * 1024) continue;
           out[rel] = fs.readTextSync(fpath);
+        } else if (this.isBinaryResource(lower)) {
+          if (st.size > 4 * 1024 * 1024) continue;
+          const bytesBuf = this.readAllBytes(fpath, st.size);
+          if (bytesBuf) {
+            out[rel] = `b64:${b64Helper.encodeToStringSync(new Uint8Array(bytesBuf))}`;
+          }
         }
       } catch {
         // skip
@@ -286,6 +331,8 @@ export class MobileModStore {
       const fail: MobileModInstallResult = { ok: false, error: 'mod store not ready' };
       return fail;
     }
+    let tmpZip = '';
+    let tmpOut = '';
     try {
       const docPicker = new picker.DocumentViewPicker(this.context);
       const opts = new picker.DocumentSelectOptions();
@@ -297,22 +344,28 @@ export class MobileModStore {
         return cancel;
       }
 
-      const tmpZip = `${this.context.cacheDir}/mod_import_${Date.now()}.zip`;
-      const src = fs.openSync(uris[0], fs.OpenMode.READ_ONLY);
-      const dst = fs.openSync(tmpZip, fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.WRITE_ONLY);
-      const buf = new ArrayBuffer(64 * 1024);
-      let readLen = fs.readSync(src.fd, buf);
-      while (readLen > 0) {
-        fs.writeSync(dst.fd, buf, { length: readLen });
-        readLen = fs.readSync(src.fd, buf);
+      tmpZip = `${this.context.cacheDir}/mod_import_${Date.now()}.zip`;
+      let src: fs.File | null = null;
+      let dst: fs.File | null = null;
+      try {
+        src = fs.openSync(uris[0], fs.OpenMode.READ_ONLY);
+        dst = fs.openSync(tmpZip, fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.WRITE_ONLY);
+        const buf = new ArrayBuffer(64 * 1024);
+        let readLen = fs.readSync(src.fd, buf);
+        while (readLen > 0) {
+          fs.writeSync(dst.fd, buf, { length: readLen });
+          readLen = fs.readSync(src.fd, buf);
+        }
+      } finally {
+        if (src) { try { fs.closeSync(src); } catch { /* ignore */ } }
+        if (dst) { try { fs.closeSync(dst); } catch { /* ignore */ } }
       }
-      fs.closeSync(src);
-      fs.closeSync(dst);
 
-      const tmpOut = `${this.context.cacheDir}/mod_extract_${Date.now()}`;
+      tmpOut = `${this.context.cacheDir}/mod_extract_${Date.now()}`;
       this.ensureDir(tmpOut);
       await zlib.decompressFile(tmpZip, tmpOut);
       try { fs.unlinkSync(tmpZip); } catch { /* ignore */ }
+      tmpZip = '';
 
       let modRoot = tmpOut;
       let manifestPath = `${modRoot}/mod.json`;
@@ -372,6 +425,12 @@ export class MobileModStore {
       const okRes: MobileModInstallResult = { ok: true, id: manifest.id };
       return okRes;
     } catch (err) {
+      if (tmpZip) {
+        try { fs.unlinkSync(tmpZip); } catch { /* ignore */ }
+      }
+      if (tmpOut) {
+        this.removeDirRecursive(tmpOut);
+      }
       const e = err as BusinessError;
       const errRes: MobileModInstallResult = { ok: false, error: e?.message ?? String(err) };
       return errRes;
@@ -381,6 +440,7 @@ export class MobileModStore {
   exportModsBundle(): MobileModBundleItem[] {
     if (!this.modsDir) return [];
     const reg = this.readRegistry();
+    const b64Helper = new util.Base64Helper();
     const out: MobileModBundleItem[] = [];
     try {
       const names = fs.listFileSync(this.modsDir);
@@ -394,7 +454,7 @@ export class MobileModStore {
           const m = JSON.parse(fs.readTextSync(manifestPath)) as MobileModManifest;
           if (!m || !m.id || !m.name) continue;
           const files: Record<string, string> = {};
-          this.collectTextFiles(dir, '', files);
+          this.collectModFiles(dir, '', files, b64Helper);
           out.push({
             id: m.id,
             name: m.name,
@@ -435,6 +495,7 @@ export class MobileModStore {
         }
       }
       const targetDir = `${this.modsDir}/${mod.id}`;
+      this.removeDirRecursive(targetDir);
       this.ensureDir(targetDir);
       const relKeys = Object.keys(mod.files);
       for (let j = 0; j < relKeys.length; j++) {
@@ -445,9 +506,10 @@ export class MobileModStore {
         if (slash > 0) {
           this.ensureDirRecursive(full.substring(0, slash));
         }
+        let f: fs.File | null = null;
         try {
           const content = mod.files[relKeys[j]];
-          const f = fs.openSync(full, fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.WRITE_ONLY);
+          f = fs.openSync(full, fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.WRITE_ONLY);
           if (typeof content === 'string' && content.startsWith('b64:')) {
             const rawBytes = b64Helper.decodeSync(content.substring(4));
             const rawBuf = rawBytes.buffer.slice(rawBytes.byteOffset, rawBytes.byteOffset + rawBytes.byteLength);
@@ -455,9 +517,12 @@ export class MobileModStore {
           } else {
             fs.writeSync(f.fd, content);
           }
-          fs.closeSync(f);
         } catch {
           // skip
+        } finally {
+          if (f) {
+            try { fs.closeSync(f); } catch { /* ignore */ }
+          }
         }
       }
       reg.enabled[mod.id] = MOBILE_DEFAULT_OFF_MODS.indexOf(mod.id) >= 0 ? false : (mod.enabled !== false);
@@ -470,7 +535,11 @@ export class MobileModStore {
   }
 
   readModFile(modId: string, relPath: string): ArrayBuffer | null {
-    const cleanRel = relPath.replace(/\.\./g, '').replace(/^\/+/, '');
+    if (!modId || modId.indexOf('/') >= 0 || modId.indexOf('\\') >= 0 || modId.indexOf('..') >= 0) {
+      return null;
+    }
+    const cleanRel = relPath.replace(/\\/g, '/').replace(/\.\./g, '').replace(/^\/+/, '');
+    if (!cleanRel) return null;
     const cacheKey = `${modId}/${cleanRel}`;
     const cached = this.fileCache.get(cacheKey);
     if (cached) {
@@ -482,12 +551,10 @@ export class MobileModStore {
     const full = `${this.modsDir}/${modId}/${cleanRel}`;
     try {
       if (!fs.accessSync(full)) return null;
-      const f = fs.openSync(full, fs.OpenMode.READ_ONLY);
-      const stat = fs.statSync(f.fd);
-      const buf = new ArrayBuffer(stat.size);
-      fs.readSync(f.fd, buf, { offset: 0, length: stat.size });
-      fs.closeSync(f);
-      if (stat.size > 0 && stat.size <= MAX_FILE_CACHE_BYTES) {
+      const stat = fs.statSync(full);
+      const buf = this.readAllBytes(full, stat.size);
+      if (!buf) return null;
+      if (buf.byteLength > 0 && buf.byteLength <= MAX_FILE_CACHE_BYTES) {
         if (this.fileCache.size >= MAX_FILE_CACHE_ENTRIES) {
           const oldestKey = this.fileCache.keys().next().value as string | undefined;
           if (oldestKey) this.fileCache.delete(oldestKey);

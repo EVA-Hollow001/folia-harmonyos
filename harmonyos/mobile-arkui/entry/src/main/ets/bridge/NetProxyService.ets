@@ -26,11 +26,23 @@ export interface HttpProxyResponse {
 
 function toHttpMethod(method: string): http.RequestMethod {
   const upper = method.toUpperCase();
-  if (upper === 'POST' || upper === 'PATCH') return http.RequestMethod.POST;
+  if (upper === 'POST') return http.RequestMethod.POST;
   if (upper === 'PUT') return http.RequestMethod.PUT;
   if (upper === 'DELETE') return http.RequestMethod.DELETE;
   if (upper === 'HEAD') return http.RequestMethod.HEAD;
   if (upper === 'OPTIONS') return http.RequestMethod.OPTIONS;
+  if (
+    upper === 'MKCOL'
+    || upper === 'PROPFIND'
+    || upper === 'PROPPATCH'
+    || upper === 'MOVE'
+    || upper === 'COPY'
+    || upper === 'LOCK'
+    || upper === 'UNLOCK'
+    || upper === 'PATCH'
+  ) {
+    return upper as http.RequestMethod;
+  }
   return http.RequestMethod.GET;
 }
 
@@ -139,10 +151,23 @@ function collectSetCookies(rawHeader: Object | undefined, rawCookies: string | u
 
 export class NetProxyService {
   private base64Helper: util.Base64Helper = new util.Base64Helper();
-  private textDecoder: util.TextDecoder = util.TextDecoder.create('utf-8', { ignoreBOM: true });
 
   async fetch(req: HttpProxyRequest): Promise<HttpProxyResponse> {
+    const rawUrl = typeof req.url === 'string' ? req.url.trim() : '';
+    const lowerUrl = rawUrl.toLowerCase();
+    if (!rawUrl || (!lowerUrl.startsWith('http://') && !lowerUrl.startsWith('https://'))) {
+      return {
+        ok: false,
+        status: 0,
+        headers: {},
+        setCookies: [],
+        body: '',
+        isBase64: false,
+        error: 'invalid url',
+      };
+    }
     const client = http.createHttp();
+    const decoder = util.TextDecoder.create('utf-8', { ignoreBOM: true });
     try {
       const wantBinary = req.responseType === 'base64' || req.responseType === 'arraybuffer';
       const reqHeaders: Record<string, string> = {};
@@ -152,9 +177,6 @@ export class NetProxyService {
           const hk = hKeys[i];
           reqHeaders[hk] = req.headers[hk];
         }
-      }
-      if ((req.method ?? '').toUpperCase() === 'PATCH' && !reqHeaders['X-HTTP-Method-Override']) {
-        reqHeaders['X-HTTP-Method-Override'] = 'PATCH';
       }
       const options: http.HttpRequestOptions = {
         method: toHttpMethod(req.method ?? 'GET'),
@@ -181,7 +203,7 @@ export class NetProxyService {
         }
       }
 
-      const res = await client.request(req.url, options);
+      const res = await client.request(rawUrl, options);
       const status = res.responseCode as number;
       const headers = normalizeHeaders(res.header);
       const setCookies = collectSetCookies(res.header, res.cookies);
@@ -204,7 +226,7 @@ export class NetProxyService {
           bodyStr = this.base64Helper.encodeToStringSync(bytes);
           isBase64 = true;
         } else {
-          bodyStr = this.textDecoder.decodeToString(bytes);
+          bodyStr = decoder.decodeToString(bytes);
           isBase64 = false;
         }
       } else if (typeof res.result === 'string') {

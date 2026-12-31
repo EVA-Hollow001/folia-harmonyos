@@ -6,8 +6,8 @@
 const fs = require('fs');
 const path = require('path');
 
-let xegMod = null, xegErr = null;
-let hwMod = null, hwErr = null;
+let xegMod = null, xegErr = null, xegTried = false;
+let hwMod = null, hwErr = null, hwTried = false;
 let cachedCaps = null, capsAt = 0;
 let cachedXegProbe = null, xegProbeAt = 0;
 let lastNpuTest = null;
@@ -22,13 +22,15 @@ function loadNative(name) {
 }
 
 function getXeg() {
-  if (xegMod) return xegMod;
+  if (xegTried) return xegMod;
+  xegTried = true;
   try { xegMod = loadNative('libxengine_bridge.so'); } catch (e) { xegErr = String((e && e.message) || e); }
   return xegMod;
 }
 
 function getHw() {
-  if (hwMod) return hwMod;
+  if (hwTried) return hwMod;
+  hwTried = true;
   try { hwMod = loadNative('libhwcaps_bridge.so'); } catch (e) { hwErr = String((e && e.message) || e); }
   return hwMod;
 }
@@ -44,7 +46,12 @@ function readPrefs() {
 }
 
 function writePrefs(p) {
-  try { fs.writeFileSync(prefsFile(), JSON.stringify(p), 'utf8'); } catch (e) {}
+  try {
+    const fp = prefsFile();
+    const tmp = fp + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(p), 'utf8');
+    fs.renameSync(tmp, fp);
+  } catch (e) {}
 }
 
 function blurBridge() {
@@ -167,12 +174,19 @@ async function getState() {
   // Read live cover SR counters from main window (best effort, non-blocking timeout)
   let srLive = { done: 0, failed: 0, port: 0 };
   try {
-    const wins = BrowserWindow.getAllWindows().filter(w => w && !w.isDestroyed() && w.webContents.getURL().includes('index.html'));
+    const wins = BrowserWindow.getAllWindows().filter((w) => {
+      if (!w || w.isDestroyed()) return false;
+      const u = w.webContents.getURL();
+      return u.includes('index.html') && !u.includes('remote=1') && !u.includes('perfCheck=1');
+    });
     if (wins[0]) {
+      let srTimer = null;
       const r = await Promise.race([
         wins[0].webContents.executeJavaScript('window.__FOLIA_XEG_SR__ ? { enabled: window.__FOLIA_XEG_SR__.enabled, mode: window.__FOLIA_XEG_SR__.mode || "neural2", done: window.__FOLIA_XEG_SR__.done, failed: window.__FOLIA_XEG_SR__.failed, port: window.__FOLIA_XEG_SR__.port } : null', true),
-        new Promise(res => setTimeout(() => res(null), 800)),
-      ]);
+        new Promise(res => { srTimer = setTimeout(() => res(null), 800); }),
+      ]).finally(() => {
+        if (srTimer) clearTimeout(srTimer);
+      });
       if (r) {
         srLive = { done: r.done || 0, failed: r.failed || 0, port: r.port || 0 };
         prefs.coverSrEnabled = r.enabled !== false;
@@ -235,7 +249,9 @@ function setCoverSr(enabled, mode) {
     } catch(e) { return false; }
   })()`;
   for (const w of BrowserWindow.getAllWindows()) {
-    if (w && !w.isDestroyed() && w.webContents.getURL().includes('index.html')) {
+    if (!w || w.isDestroyed()) continue;
+    const u = w.webContents.getURL();
+    if (u.includes('index.html') && !u.includes('remote=1') && !u.includes('perfCheck=1')) {
       w.webContents.executeJavaScript(js, true).catch(() => {});
     }
   }

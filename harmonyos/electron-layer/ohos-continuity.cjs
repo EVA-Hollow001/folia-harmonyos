@@ -79,11 +79,14 @@ function findMainContents() {
   for (const w of wins) {
     if (w && !w.isDestroyed() && w.webContents && !w.webContents.isDestroyed()) {
       const u = w.webContents.getURL() || '';
-      if (u.includes('index.html')) return w.webContents;
+      if (u.includes('index.html') && !u.includes('remote=1') && !u.includes('perfCheck=1')) return w.webContents;
     }
   }
   for (const w of wins) {
-    if (w && !w.isDestroyed() && w.webContents && !w.webContents.isDestroyed()) return w.webContents;
+    if (w && !w.isDestroyed() && w.webContents && !w.webContents.isDestroyed()) {
+      const u = w.webContents.getURL() || '';
+      if (!u.includes('remote=1') && !u.includes('perfCheck=1')) return w.webContents;
+    }
   }
   return null;
 }
@@ -121,18 +124,37 @@ function install() {
 }
 
 function deliverToRenderer(dataJson) {
-  const deliver = () => {
+  let attempts = 0;
+  let stopped = false;
+  const maxAttempts = 10;
+  const tryDeliver = () => {
+    if (stopped) return;
+    attempts += 1;
     const wc = findMainContents();
-    if (!wc) { log('deliver skipped: no renderer'); return false; }
+    if (!wc) {
+      if (attempts < maxAttempts) setTimeout(tryDeliver, 600);
+      else log('deliver skipped: no renderer after retries');
+      return;
+    }
     const js = `(function(){ try { if (typeof window.__foliaOhosHandleContinue === 'function') { window.__foliaOhosHandleContinue(${JSON.stringify(String(dataJson || ''))}); return true; } return false; } catch(e) { return false; } })()`;
-    wc.executeJavaScript(js, true).then((ok) => log('renderer handleContinue result=' + ok)).catch((e) => log('deliver err: ' + e));
-    return true;
+    wc.executeJavaScript(js, true)
+      .then((ok) => {
+        log('renderer handleContinue attempt=' + attempts + ' result=' + ok);
+        if (ok) {
+          stopped = true;
+        } else if (attempts < maxAttempts) {
+          setTimeout(tryDeliver, 600);
+        }
+      })
+      .catch((e) => {
+        log('deliver err: ' + e);
+        if (attempts < maxAttempts) setTimeout(tryDeliver, 600);
+      });
   };
   if (app.isReady()) {
-    deliver();
-    setTimeout(deliver, 4000); // idempotent on renderer side via payload ts dedup
+    tryDeliver();
   } else {
-    app.whenReady().then(() => setTimeout(deliver, 3000));
+    app.whenReady().then(() => setTimeout(tryDeliver, 1200));
   }
 }
 

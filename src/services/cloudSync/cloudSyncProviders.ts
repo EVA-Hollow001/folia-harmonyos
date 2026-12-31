@@ -89,7 +89,7 @@ export const DEFAULT_CLOUD_SYNC_CONFIG: CloudSyncConfig = {
     quarkCookie: '',
     pan115Token: '',
     pan115Cookie: '',
-    lanHost: '192.168.8.106:18923',
+    lanHost: '',
     lanPin: 'folia',
     includeSecrets: true,
     includeMods: true,
@@ -249,7 +249,7 @@ async function cloudHttp(url: string, init: CloudHttpInit): Promise<HttpResult> 
 }
 
 function basicAuthHeader(user: string, pass: string): string {
-    return `Basic ${btoa(unescape(encodeURIComponent(`${user}:${pass}`)))}`;
+    return `Basic ${utf8ToBase64(`${user}:${pass}`)}`;
 }
 
 function joinUrl(base: string, rel: string): string {
@@ -299,7 +299,12 @@ async function s3SignedRequest(
     const ep = cfg.s3Endpoint.trim().replace(/\/+$/, '');
     const u = new URL(ep.startsWith('http') ? ep : `https://${ep}`);
     const bucket = cfg.s3Bucket.trim();
-    const cleanKey = objPath.trim().replace(/^\/+/, '').split('/').map(encodeURIComponent).join('/');
+    const cleanKey = objPath
+        .trim()
+        .replace(/^\/+/, '')
+        .split('/')
+        .map(seg => encodeURIComponent(seg).replace(/[!'()*]/g, c => `%${c.charCodeAt(0).toString(16).toUpperCase()}`))
+        .join('/');
     const usePathStyle = cfg.s3ForcePathStyle || /^\d+\.\d+\.\d+\.\d+$/.test(u.hostname) || u.hostname === 'localhost';
     const host = usePathStyle ? u.host : `${bucket}.${u.host}`;
     const canonicalUri = usePathStyle ? `/${bucket}/${cleanKey}` : `/${cleanKey}`;

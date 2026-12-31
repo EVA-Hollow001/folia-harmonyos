@@ -1,11 +1,12 @@
 import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 import { fileIo as fs } from '@kit.CoreFileKit';
+import { util } from '@kit.ArkTS';
 import { BusinessError } from '@kit.BasicServicesKit';
 
 const STORE_NAME = 'folia_mobile_vault';
 const FILE_REF_PREFIX = '__FOLIA_VAULT_FILE__:';
-const INLINE_LIMIT_CHARS = 6000;
+const INLINE_LIMIT_BYTES = 7000;
 
 function blobNameForKey(key: string): string {
   // FNV-1a 双哈希 + 长度，生成不含特殊字符的稳定沙箱文件名
@@ -97,17 +98,25 @@ export class PreferencesVault {
   async set(key: string, value: string): Promise<boolean> {
     if (!this.prefs) return false;
     try {
-      if (value.length > INLINE_LIMIT_CHARS && this.blobDir) {
+      const byteLen = new util.TextEncoder().encodeInto(value).byteLength;
+      if (byteLen > INLINE_LIMIT_BYTES && this.blobDir) {
         const fname = blobNameForKey(key);
         const fp = `${this.blobDir}/${fname}`;
+        const tmpFp = `${fp}.tmp`;
         let f: fs.File | null = null;
         try {
-          f = fs.openSync(fp, fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.WRITE_ONLY);
+          f = fs.openSync(tmpFp, fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.WRITE_ONLY);
           fs.writeSync(f.fd, value);
-        } finally {
+          fs.closeSync(f);
+          f = null;
+          fs.renameSync(tmpFp, fp);
+        } catch (writeErr) {
           if (f) {
             try { fs.closeSync(f); } catch { /* ignore */ }
+            f = null;
           }
+          try { if (fs.accessSync(tmpFp)) fs.unlinkSync(tmpFp); } catch { /* ignore */ }
+          throw writeErr as Error;
         }
         await this.prefs.put(key, `${FILE_REF_PREFIX}${fname}`);
         await this.prefs.flush();

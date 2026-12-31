@@ -1,5 +1,7 @@
 import { avSession } from '@kit.AVSessionKit';
 import { common } from '@kit.AbilityKit';
+import { image } from '@kit.ImageKit';
+import { util } from '@kit.ArkTS';
 import { BusinessError } from '@kit.BasicServicesKit';
 
 export interface AvSessionPayload {
@@ -23,10 +25,51 @@ export class AvSessionManager {
   private onEvent: AvSessionEventHandler | null = null;
   private currentAssetId: string = 'folia_track';
   private lastMetaKey: string = '';
+  private lastPixelMap: image.PixelMap | null = null;
+  private base64Helper: util.Base64Helper = new util.Base64Helper();
 
   init(context: common.UIAbilityContext, onEvent: AvSessionEventHandler): void {
     this.context = context;
     this.onEvent = onEvent;
+  }
+
+  private async releaseLastPixelMap(): Promise<void> {
+    if (this.lastPixelMap) {
+      const pm = this.lastPixelMap;
+      this.lastPixelMap = null;
+      try {
+        await pm.release();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  private async decodeDataUrlToPixelMap(dataUrl: string): Promise<image.PixelMap | null> {
+    const commaIdx = dataUrl.indexOf(',');
+    if (commaIdx < 0) return null;
+    const b64 = dataUrl.substring(commaIdx + 1).trim();
+    if (!b64) return null;
+    let imgSource: image.ImageSource | null = null;
+    try {
+      const rawBytes = this.base64Helper.decodeSync(b64);
+      const ab = rawBytes.buffer.slice(rawBytes.byteOffset, rawBytes.byteOffset + rawBytes.byteLength);
+      imgSource = image.createImageSource(ab);
+      const pm = await imgSource.createPixelMap({
+        desiredSize: { width: 256, height: 256 },
+      });
+      return pm;
+    } catch {
+      return null;
+    } finally {
+      if (imgSource) {
+        try {
+          await imgSource.release();
+        } catch {
+          // ignore
+        }
+      }
+    }
   }
 
   private async ensureSession(): Promise<avSession.AVSession | null> {
@@ -86,8 +129,11 @@ export class AvSessionManager {
           && lowerCover.indexOf('folia.local') < 0
           && lowerCover.indexOf('127.0.0.1') < 0
           && lowerCover.indexOf('localhost') < 0;
-        const safeCover = isPublicHttpCover ? rawCover : '';
-        const metaKey = `${payload.title}|${payload.artist ?? ''}|${payload.album ?? ''}|${safeCover}|${durMs}`;
+        const isDataCover = lowerCover.startsWith('data:image/') && lowerCover.indexOf(';base64,') > 0;
+        const coverKey = isPublicHttpCover
+          ? rawCover
+          : (isDataCover ? `data:${rawCover.length}:${rawCover.substring(rawCover.length - 16)}` : '');
+        const metaKey = `${payload.title}|${payload.artist ?? ''}|${payload.album ?? ''}|${coverKey}|${durMs}`;
         if (metaKey !== this.lastMetaKey) {
           const meta: avSession.AVMetadata = {
             assetId: this.currentAssetId,
@@ -96,10 +142,18 @@ export class AvSessionManager {
             album: payload.album ?? '',
             duration: durMs,
           };
-          if (safeCover) {
-            meta.mediaImage = safeCover;
+          let newPm: image.PixelMap | null = null;
+          if (isPublicHttpCover) {
+            meta.mediaImage = rawCover;
+          } else if (isDataCover) {
+            newPm = await this.decodeDataUrlToPixelMap(rawCover);
+            if (newPm) {
+              meta.mediaImage = newPm;
+            }
           }
           await s.setAVMetadata(meta);
+          await this.releaseLastPixelMap();
+          this.lastPixelMap = newPm;
           this.lastMetaKey = metaKey;
         }
       }
@@ -124,15 +178,31 @@ export class AvSessionManager {
   }
 
   async destroy(): Promise<void> {
-    if (!this.session) return;
-    try {
-      await this.session.deactivate();
-      await this.session.destroy();
-    } catch {
-      // ignore
-    } finally {
-      this.session = null;
-      this.lastMetaKey = '';
+    if (this.creatingSession) {
+      try {
+        await this.creatingSession;
+      } catch {
+        // ignore
+      }
     }
+    const s = this.session;
+    this.session = null;
+    this.lastMetaKey = '';
+    if (s) {
+      try { s.off('play'); } catch { /* ignore */ }
+      try { s.off('pause'); } catch { /* ignore */ }
+      try { s.off('stop'); } catch { /* ignore */ }
+      try { s.off('playNext'); } catch { /* ignore */ }
+      try { s.off('playPrevious'); } catch { /* ignore */ }
+      try { s.off('seek'); } catch { /* ignore */ }
+      try { s.off('toggleFavorite'); } catch { /* ignore */ }
+      try {
+        await s.deactivate();
+        await s.destroy();
+      } catch {
+        // ignore
+      }
+    }
+    await this.releaseLastPixelMap();
   }
 }

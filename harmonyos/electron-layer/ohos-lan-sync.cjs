@@ -5,11 +5,13 @@
 const http = require('http');
 const os = require('os');
 const zlib = require('zlib');
-const { BrowserWindow } = require('electron');
+const { app, BrowserWindow } = require('electron');
 
 const PORT = 18923;
+const MAX_GUNZIP_BYTES = 160 * 1024 * 1024;
 let server = null;
 let lastPin = 'folia';
+let quitHookRegistered = false;
 
 function getLocalIps() {
   const out = [];
@@ -42,7 +44,7 @@ function sendJson(res, status, obj) {
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Headers': 'Content-Type, X-Folia-Sync-Pin',
+    'Access-Control-Allow-Headers': 'Content-Type, X-Folia-Sync-Pin, X-Folia-Sync-Gzip',
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
   });
   res.end(body);
@@ -52,17 +54,29 @@ function readBodyBuffer(req) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
+    let done = false;
+    const finish = (err, buf) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolve(buf);
+    };
+    const timer = setTimeout(() => {
+      req.destroy();
+      finish(new Error('request body timeout'));
+    }, 60000);
     req.on('data', (c) => {
       total += c.length;
       if (total > 128 * 1024 * 1024) {
         req.destroy();
-        reject(new Error('payload too large'));
+        finish(new Error('payload too large'));
         return;
       }
       chunks.push(c);
     });
-    req.on('end', () => resolve(Buffer.concat(chunks)));
-    req.on('error', reject);
+    req.on('end', () => finish(null, Buffer.concat(chunks)));
+    req.on('error', (err) => finish(err));
   });
 }
 
@@ -116,7 +130,7 @@ async function applySnapshot(snap) {
         for (var i = 0; i < keys.length; i++) {
           var k = keys[i];
           if (k.indexOf('folia_cloud_sync_cfg') === 0) continue;
-          if (typeof map[k] === 'string') { localStorage.setItem(k, map[k]); n++; }
+          if (typeof map[k] === 'string') { try { localStorage.setItem(k, map[k]); n++; } catch (_) {} }
         }
         return n;
       })(${payload})`, true);
@@ -211,7 +225,12 @@ function start() {
         }
         const wantGzip = String(req.headers['x-folia-sync-gzip'] || '') === '1';
         if (wantGzip) {
-          const gz = zlib.gzipSync(Buffer.from(JSON.stringify(snap), 'utf8'));
+          const gz = await new Promise((resolve, reject) => {
+            zlib.gzip(Buffer.from(JSON.stringify(snap), 'utf8'), (err, out) => {
+              if (err) reject(err);
+              else resolve(out);
+            });
+          });
           res.writeHead(200, {
             'Content-Type': 'application/gzip',
             'X-Folia-Sync-Gzip': '1',
@@ -231,7 +250,14 @@ function start() {
       try {
         const rawBuf = await readBodyBuffer(req);
         const isGzip = rawBuf.length >= 2 && rawBuf[0] === 0x1f && rawBuf[1] === 0x8b;
-        const rawText = isGzip ? zlib.gunzipSync(rawBuf).toString('utf8') : rawBuf.toString('utf8');
+        const rawText = isGzip
+          ? (await new Promise((resolve, reject) => {
+            zlib.gunzip(rawBuf, { maxOutputLength: MAX_GUNZIP_BYTES }, (err, out) => {
+              if (err) reject(err);
+              else resolve(out);
+            });
+          })).toString('utf8')
+          : rawBuf.toString('utf8');
         const parsed = JSON.parse(rawText || '{}');
         const resApply = await applySnapshot(parsed.snapshot || parsed);
         sendJson(res, 200, resApply);
@@ -249,6 +275,13 @@ function start() {
     server.listen(PORT, '0.0.0.0', () => {
       console.info('[ohos-lan-sync] listening on 0.0.0.0:' + PORT + ' ips=' + getLocalIps().join(','));
     });
+    if (!quitHookRegistered && app && typeof app.once === 'function') {
+      quitHookRegistered = true;
+      app.once('before-quit', () => {
+        try { if (server) server.close(); } catch (_) {}
+        server = null;
+      });
+    }
   } catch (e) {
     console.warn('[ohos-lan-sync] start err: ' + String(e));
   }

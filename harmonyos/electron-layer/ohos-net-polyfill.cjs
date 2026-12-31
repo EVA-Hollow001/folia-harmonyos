@@ -7,6 +7,7 @@
 
 const http = require('node:http');
 const https = require('node:https');
+const zlib = require('node:zlib');
 const { Readable } = require('node:stream');
 const { app, net } = require('electron');
 
@@ -96,6 +97,10 @@ function nodeHttpFetch(urlStr, opts, redirectsLeft) {
       reject(e);
       return;
     }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      reject(new TypeError(`Unsupported protocol: ${parsed.protocol}`));
+      return;
+    }
     const mod = parsed.protocol === 'https:' ? https : http;
     const method = String((opts && opts.method) || 'GET').toUpperCase();
     const reqHeaders = normalizeHeadersToObject(opts && opts.headers);
@@ -119,7 +124,17 @@ function nodeHttpFetch(urlStr, opts, redirectsLeft) {
       if (loc && [301, 302, 303, 307, 308].includes(status) && redirectMode === 'follow' && redirectsLeft > 0) {
         res.resume();
         const nextUrl = new URL(loc, parsed).href;
+        const nextParsed = new URL(nextUrl);
         const nextOpts = { ...opts };
+        if (nextParsed.origin !== parsed.origin) {
+          const cleanHeaders = {};
+          for (const [hk, hv] of Object.entries(reqHeaders)) {
+            const lk = hk.toLowerCase();
+            if (lk === 'cookie' || lk === 'authorization' || lk === 'proxy-authorization') continue;
+            cleanHeaders[hk] = hv;
+          }
+          nextOpts.headers = cleanHeaders;
+        }
         if (status === 303 || ((status === 301 || status === 302) && method === 'POST')) {
           nextOpts.method = 'GET';
           delete nextOpts.body;
@@ -129,7 +144,22 @@ function nodeHttpFetch(urlStr, opts, redirectsLeft) {
       }
 
       const headers = createSimpleHeaders(res.headers);
+      const encoding = String((res.headers && res.headers['content-encoding']) || '').toLowerCase().trim();
+      let bodyStream = res;
+      if (status !== 204 && status !== 304 && method !== 'HEAD') {
+        let decompressor = null;
+        if (encoding === 'gzip' || encoding === 'x-gzip') decompressor = zlib.createGunzip();
+        else if (encoding === 'deflate') decompressor = zlib.createInflate();
+        else if (encoding === 'br' && typeof zlib.createBrotliDecompress === 'function') decompressor = zlib.createBrotliDecompress();
+        if (decompressor) {
+          res.on('error', (err) => decompressor.destroy(err));
+          res.pipe(decompressor);
+          bodyStream = decompressor;
+        }
+      }
+
       let bodyUsed = false;
+      let cachedWebBody = null;
       const readBuffer = () => new Promise((resBuf, rejBuf) => {
         if (bodyUsed) {
           rejBuf(new TypeError('Body has already been consumed.'));
@@ -137,19 +167,23 @@ function nodeHttpFetch(urlStr, opts, redirectsLeft) {
         }
         bodyUsed = true;
         const chunks = [];
-        res.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
-        res.on('end', () => resBuf(Buffer.concat(chunks)));
-        res.on('error', rejBuf);
+        bodyStream.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+        bodyStream.on('end', () => resBuf(Buffer.concat(chunks)));
+        bodyStream.on('error', rejBuf);
       });
 
-      const webBody = typeof Readable.toWeb === 'function' ? Readable.toWeb(res) : null;
       settleResolve({
         ok: status >= 200 && status < 300,
         status,
         statusText: res.statusMessage || '',
         url: urlStr,
         headers,
-        body: webBody,
+        get body() {
+          if (cachedWebBody === null && typeof Readable.toWeb === 'function') {
+            cachedWebBody = Readable.toWeb(bodyStream);
+          }
+          return cachedWebBody;
+        },
         get bodyUsed() { return bodyUsed; },
         async arrayBuffer() {
           const buf = await readBuffer();
@@ -250,4 +284,4 @@ function install() {
   console.info('[ohos-net-polyfill] globalThis.fetch routed to electron.net.fetch (+ node:http/https pre-ready fallback)');
 }
 
-module.exports = { install };
+module.exports = { install, nodeHttpFetch };

@@ -70,7 +70,18 @@ export async function hydrateMobileCookieJar(): Promise<void> {
         const parsed = JSON.parse(raw) as JarMap;
         if (parsed && typeof parsed === 'object') {
             const current = readJar();
-            memoryJar = { ...parsed, ...current };
+            const merged: JarMap = {};
+            for (const [dom, bucket] of Object.entries(parsed)) {
+                if (bucket && typeof bucket === 'object') {
+                    merged[dom] = { ...bucket, ...(current[dom] || {}) };
+                }
+            }
+            for (const [dom, bucket] of Object.entries(current)) {
+                if (!(dom in merged) && bucket && typeof bucket === 'object') {
+                    merged[dom] = { ...bucket };
+                }
+            }
+            memoryJar = merged;
             try {
                 localStorage.setItem(STORAGE_KEY, JSON.stringify(memoryJar));
             } catch {

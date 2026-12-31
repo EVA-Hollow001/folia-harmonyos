@@ -102,19 +102,23 @@ export class FoliaMobileBridge {
     this.mnn.init(context);
     this.mods.init(context);
     this.bgTask.init(context);
-    this.initPromise = this.vault.init(context).then(() => {
-      this.localAudio.init(context, this.vault);
-    }).catch(() => {
-      this.localAudio.init(context, this.vault);
-    });
+    this.initPromise = this.vault.init(context)
+      .then(() => this.localAudio.init(context, this.vault))
+      .catch(() => this.localAudio.init(context, this.vault));
     this.avSession.init(context, (event: string, dataJson: string) => {
       this.emitEvent(`avsession:${event}`, dataJson);
     });
   }
 
+  private sanitizeInlineJson(raw: string): string {
+    if (!raw) return 'null';
+    return raw.replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
+  }
+
   emitEvent(eventName: string, dataJson: string): void {
     const safeName = JSON.stringify(eventName);
-    const script = `if (window.__foliaNativeEvent) { window.__foliaNativeEvent(${safeName}, ${dataJson}); }`;
+    const safeData = this.sanitizeInlineJson(dataJson);
+    const script = `if (window.__foliaNativeEvent) { window.__foliaNativeEvent(${safeName}, ${safeData}); }`;
     try {
       this.webController.runJavaScript(script);
     } catch {
@@ -141,7 +145,7 @@ export class FoliaMobileBridge {
 
   private resolveCall(callId: string, res: BridgeResult): void {
     const safeId = JSON.stringify(callId);
-    const safePayload = JSON.stringify(res);
+    const safePayload = this.sanitizeInlineJson(JSON.stringify(res));
     const script = `if (window.__foliaNativeResolve) { window.__foliaNativeResolve(${safeId}, ${safePayload}); }`;
     try {
       this.webController.runJavaScript(script);

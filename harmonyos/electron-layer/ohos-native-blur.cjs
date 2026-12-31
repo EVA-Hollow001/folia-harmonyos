@@ -8,10 +8,14 @@ const { app, BrowserWindow } = require('electron');
 const SETTING_KEY = 'enable_player_page_native_blur';
 const log = (...a) => console.info('[ohos-blur]', ...a);
 
+let cachedStore = null;
 function getStore() {
-  const StoreMod = require('electron-store');
-  const Store = StoreMod.default || StoreMod;
-  return new Store({ projectName: 'Folia' });
+  if (!cachedStore) {
+    const StoreMod = require('electron-store');
+    const Store = StoreMod.default || StoreMod;
+    cachedStore = new Store({ projectName: 'Folia' });
+  }
+  return cachedStore;
 }
 
 function isNativeBlurOn() {
@@ -44,60 +48,6 @@ function cleanupLegacyGlassJs() {
       window.__FOLIA_HAND_GLASS_ACTIVE__ = false;
       return true;
     } catch (e) { return false; }
-  })()`;
-}
-
-function buildSplashHoldJs() {
-  return `(function(){
-    if (window.__ohosSplashGuardInstalled) return true;
-    var sp = document.getElementById('app-splash');
-    if (!sp) return false;
-    window.__ohosSplashGuardInstalled = true;
-    var allowClose = false;
-
-    var origRemove = sp.remove.bind(sp);
-    var origClassAdd = sp.classList.add.bind(sp.classList);
-    sp.remove = function() { if (allowClose) origRemove(); };
-    try {
-      sp.classList.add = function() {
-        var args = Array.prototype.slice.call(arguments);
-        if (allowClose || args.indexOf('is-hiding') < 0) return origClassAdd.apply(sp.classList, args);
-        return undefined;
-      };
-    } catch (e) {}
-
-    function closeSplash() {
-      if (allowClose) return;
-      allowClose = true;
-      try { document.removeEventListener('animationiteration', onIter, true); } catch (e) {}
-      clearTimeout(hardTimer);
-      clearTimeout(roundTimer);
-      try { sp.remove = origRemove; sp.classList.add = origClassAdd; } catch (e) {}
-      sp.style.pointerEvents = 'none';
-      origClassAdd('is-hiding');
-      setTimeout(function() { origRemove(); }, 340);
-    }
-    function onIter(ev) {
-      if (ev && ev.animationName && ev.target && sp.contains(ev.target)) { closeSplash(); }
-    }
-    document.addEventListener('animationiteration', onIter, true);
-
-    var roundMs = 2800;
-    try {
-      var anims = sp.getAnimations ? sp.getAnimations({ subtree: true }) : [];
-      var best = 0;
-      for (var i = 0; i < anims.length; i++) {
-        try {
-          var timing = anims[i].effect && anims[i].effect.getComputedTiming ? anims[i].effect.getComputedTiming() : null;
-          var d = timing ? Number(timing.duration) : 0;
-          if (d > 400 && d < 10000 && (!best || d < best)) best = d;
-        } catch (e) {}
-      }
-      if (best > 0) roundMs = best;
-    } catch (e) {}
-    var roundTimer = setTimeout(closeSplash, Math.max(1000, roundMs));
-    var hardTimer = setTimeout(closeSplash, 7000);
-    return true;
   })()`;
 }
 
