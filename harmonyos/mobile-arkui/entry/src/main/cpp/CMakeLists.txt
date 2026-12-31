@@ -6,7 +6,7 @@ set(NATIVERENDER_ROOT_PATH ${CMAKE_CURRENT_SOURCE_DIR})
 include_directories(${NATIVERENDER_ROOT_PATH}
                     ${NATIVERENDER_ROOT_PATH}/include)
 
-add_library(folia_native SHARED folia_native_napi.cpp)
+add_library(folia_native SHARED folia_native_napi.cpp ohos_usb_dac_mobile.cpp)
 target_compile_features(folia_native PRIVATE cxx_std_17)
 target_link_options(folia_native PRIVATE
     -static-libstdc++

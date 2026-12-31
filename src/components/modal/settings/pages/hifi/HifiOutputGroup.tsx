@@ -130,13 +130,19 @@ export const HifiOutputGroup: React.FC = () => {
     }, []);
 
     const invokeHarmony = async <T,>(action: string, payload?: Record<string, unknown>): Promise<T | null> => {
-        const fn = (window as unknown as { electron?: { ohosHarmony?: { invoke?: (a: string, p?: Record<string, unknown>) => Promise<T> } } }).electron?.ohosHarmony?.invoke;
-        if (!fn) return null;
-        try {
-            return await fn(action, payload);
-        } catch {
-            return null;
+        const win = window as unknown as {
+            electron?: { ohosHarmony?: { invoke?: (a: string, p?: Record<string, unknown>) => Promise<T> } };
+            foliaMobile?: { platform?: string; usbDacInvoke?: (a: string, p?: Record<string, unknown>) => Promise<T> };
+        };
+        const desktopFn = win.electron?.ohosHarmony?.invoke;
+        if (desktopFn) {
+            try { return await desktopFn(action, payload); } catch { return null; }
         }
+        const mobileFn = win.foliaMobile?.platform === 'openharmony-mobile' ? win.foliaMobile.usbDacInvoke : undefined;
+        if (mobileFn) {
+            try { return await mobileFn(action, payload); } catch { return null; }
+        }
+        return null;
     };
 
     const refreshUsbDac = async () => {

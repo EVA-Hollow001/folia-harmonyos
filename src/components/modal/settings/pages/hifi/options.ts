@@ -8,8 +8,12 @@ import { useHifiSettingsStore } from '../../../../../stores/useHifiSettingsStore
 // Everything about mpv is drawn only while mpv is the chosen engine, and the search leaves it out
 // the same way.
 
-/** The desktop build's OS, from the preload; null on the web. */
-export const HIFI_PLATFORM: string | null = typeof window !== 'undefined' ? window.electron?.platform ?? null : null;
+/** The build's OS platform (desktop Electron preload or HarmonyOS mobile bridge); null on the web. */
+export const HIFI_PLATFORM: string | null = typeof window !== 'undefined'
+    ? (((window as unknown as { foliaMobile?: { platform?: string } }).foliaMobile?.platform === 'openharmony-mobile')
+        ? 'openharmony'
+        : (window.electron?.platform ?? null))
+    : null;
 
 /** mpv is the chosen engine: the page draws the mpv rows and the output group only then. */
 const usesMpv = () => useHifiSettingsStore.getState().enabled;

@@ -3,12 +3,17 @@ import { fileIo as fs, picker } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
 import { zlib, BusinessError } from '@kit.BasicServicesKit';
 
+export interface MobileModManifestSource {
+  id: string;
+  displayName?: string | Record<string, string>;
+}
+
 export interface MobileModManifest {
   id: string;
-  name: string;
+  name: string | Record<string, string>;
   version: string;
   author?: string;
-  description?: string;
+  description?: string | Record<string, string>;
   client?: string;
   main?: string;
   permissions?: string[];
@@ -16,6 +21,13 @@ export interface MobileModManifest {
   folium?: number;
   experimental?: string[];
   embedOrigins?: string[];
+  sources?: MobileModManifestSource[];
+}
+
+export interface MobileModSourceEntry {
+  localId: string;
+  id: string;
+  state: string;
 }
 
 export interface MobileModEntry {
@@ -33,6 +45,31 @@ export interface MobileModEntry {
   folium: number;
   experimental: string[];
   embedOrigins: string[];
+  kind: string;
+  sources?: MobileModSourceEntry[];
+  builtin?: boolean;
+}
+
+interface BuiltinModIndexItem {
+  id: string;
+  name: string;
+  version: string;
+  author?: string | null;
+  description?: string | null;
+  client?: string | null;
+  hasMain?: boolean;
+  permissions?: string[];
+  kind?: string;
+  folium?: number;
+  experimental?: string[];
+  embedOrigins?: string[];
+  sources?: MobileModSourceEntry[];
+}
+
+interface BuiltinModIndex {
+  bundleVersion: string;
+  generatedAt?: string;
+  mods: BuiltinModIndexItem[];
 }
 
 export interface MobileModInstallResult {
@@ -59,6 +96,7 @@ interface StoredRegistry {
 }
 
 const REGISTRY_FILE = 'registry.json';
+const BUILTIN_VERSION_FILE = '.builtin-bundle-version';
 const MOBILE_DEFAULT_OFF_MODS: string[] = [
   'lyrics-list',
   'more-progress-buttons',
@@ -66,13 +104,36 @@ const MOBILE_DEFAULT_OFF_MODS: string[] = [
   'antialias-ssaa-msaa',
   'particles3d',
   'molten-iron-fireworks',
+  'sonic-bg',
+  'blank',
+  'sample-aurora-visualizer',
+  'sample-progress-bar',
+  'remote-window-kit',
+  'transparent-mov-export',
+  'just-enough-setting-steam',
+  'workbuddy-bridge',
+  'cloud-cache',
+  'bilibili',
+  'lx-music-source',
+  'lxpro-music',
+  'folium-netease',
+  'kugou-concept',
+  'kuwo-music',
+  'youtube-music-plus',
 ];
 const MAX_FILE_CACHE_BYTES = 256 * 1024;
 const MAX_FILE_CACHE_ENTRIES = 64;
 
+function pickLocaleText(val: string | Record<string, string> | undefined | null, fallback: string): string {
+  if (!val) return fallback;
+  if (typeof val === 'string') return val;
+  return val['zh-CN'] ?? val['zh'] ?? val['en'] ?? fallback;
+}
+
 export class MobileModStore {
   private context: common.UIAbilityContext | null = null;
   private modsDir: string = '';
+  private builtinIndex: BuiltinModIndex | null = null;
   private fileCache: Map<string, ArrayBuffer> = new Map<string, ArrayBuffer>();
 
   private clearFileCache(): void {
@@ -83,6 +144,51 @@ export class MobileModStore {
     this.context = context;
     this.modsDir = `${context.filesDir}/mobile-mods`;
     this.ensureDir(this.modsDir);
+    this.loadBuiltinIndex();
+  }
+
+  private loadBuiltinIndex(): void {
+    if (!this.context) return;
+    try {
+      const raw: Uint8Array = this.context.resourceManager.getRawFileContentSync('mobile-mods/builtin-index.json');
+      const text = util.TextDecoder.create('utf-8', { ignoreBOM: true }).decodeToString(raw);
+      const parsed = JSON.parse(text) as BuiltinModIndex;
+      if (parsed && Array.isArray(parsed.mods)) {
+        this.builtinIndex = parsed;
+        this.clearStaleBuiltinDiskCopies(parsed);
+      }
+    } catch {
+      this.builtinIndex = null;
+    }
+  }
+
+  private clearStaleBuiltinDiskCopies(idx: BuiltinModIndex): void {
+    const versionFile = `${this.modsDir}/${BUILTIN_VERSION_FILE}`;
+    let prevVersion = '';
+    try {
+      if (fs.accessSync(versionFile)) {
+        prevVersion = fs.readTextSync(versionFile).trim();
+      }
+    } catch {
+      prevVersion = '';
+    }
+    if (prevVersion === idx.bundleVersion) return;
+
+    // Remove stale disk copies for mods now shipped cleanly inside rawfile/mobile-mods
+    // while preserving registry.json (user toggle preferences) and user-only mods!
+    for (let i = 0; i < idx.mods.length; i++) {
+      const id = idx.mods[i].id;
+      if (!id || id.indexOf('/') >= 0 || id.indexOf('..') >= 0) continue;
+      this.removeDirRecursive(`${this.modsDir}/${id}`);
+    }
+    try {
+      const f = fs.openSync(versionFile, fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.WRITE_ONLY);
+      fs.writeSync(f.fd, idx.bundleVersion);
+      fs.closeSync(f);
+    } catch {
+      // ignore
+    }
+    this.clearFileCache();
   }
 
   private ensureDir(dir: string): void {
@@ -222,7 +328,41 @@ export class MobileModStore {
   listMods(): MobileModEntry[] {
     if (!this.modsDir) return [];
     const reg = this.readRegistry();
-    const out: MobileModEntry[] = [];
+    const byId: Map<string, MobileModEntry> = new Map<string, MobileModEntry>();
+
+    // 1. Seed with built-in mods packed inside HAP rawfile/mobile-mods
+    if (this.builtinIndex && Array.isArray(this.builtinIndex.mods)) {
+      for (let i = 0; i < this.builtinIndex.mods.length; i++) {
+        const b = this.builtinIndex.mods[i];
+        if (!b || !b.id) continue;
+        const explicit = reg.enabled[b.id];
+        const enabled = explicit !== undefined ? explicit !== false : (MOBILE_DEFAULT_OFF_MODS.indexOf(b.id) < 0);
+        const clientFile = b.client ?? '';
+        const hasMain = b.hasMain === true;
+        const entry: MobileModEntry = {
+          id: b.id,
+          name: b.name || b.id,
+          version: b.version || '1.0.0',
+          author: b.author ?? null,
+          description: b.description ?? null,
+          enabled,
+          clientUrl: clientFile ? `https://folia.local/mobile-mods/${b.id}/${clientFile}` : null,
+          permissions: Array.isArray(b.permissions) ? b.permissions : [],
+          hasMain,
+          status: !clientFile ? 'error' : (enabled ? 'loaded' : 'disabled'),
+          error: !clientFile ? '该模组缺少移动端入口文件' : null,
+          folium: typeof b.folium === 'number' ? b.folium : 1,
+          experimental: Array.isArray(b.experimental) ? b.experimental : [],
+          embedOrigins: Array.isArray(b.embedOrigins) ? b.embedOrigins : [],
+          kind: b.kind === 'source' ? 'source' : 'standard',
+          sources: Array.isArray(b.sources) ? b.sources : undefined,
+          builtin: true,
+        };
+        byId.set(b.id, entry);
+      }
+    }
+
+    // 2. Overlay user-installed mods from sandbox directory
     try {
       const names = fs.listFileSync(this.modsDir);
       for (let i = 0; i < names.length; i++) {
@@ -237,22 +377,33 @@ export class MobileModStore {
           const enabled = explicit !== undefined ? explicit !== false : (MOBILE_DEFAULT_OFF_MODS.indexOf(m.id) < 0);
           const hasMain = Boolean(m.main);
           const clientFile = m.client ?? '';
-          out.push({
+          const mappedSources: MobileModSourceEntry[] | undefined = Array.isArray(m.sources)
+            ? m.sources.map((s: MobileModManifestSource): MobileModSourceEntry => ({
+                localId: s.id,
+                id: `${m.id}:${s.id}`,
+                state: 'enabled',
+              }))
+            : undefined;
+          const entry: MobileModEntry = {
             id: m.id,
-            name: m.name,
+            name: pickLocaleText(m.name, m.id),
             version: m.version ?? '1.0.0',
             author: m.author ?? null,
-            description: m.description ?? null,
+            description: pickLocaleText(m.description, '') || null,
             enabled,
             clientUrl: clientFile ? `https://folia.local/mobile-mods/${m.id}/${clientFile}` : null,
             permissions: Array.isArray(m.permissions) ? m.permissions : [],
             hasMain,
-            status: hasMain && !clientFile ? 'error' : (enabled ? 'loaded' : 'disabled'),
-            error: hasMain && !clientFile ? '该模组依赖桌面 Node 后端，手机端仅支持纯前端模组' : null,
+            status: !clientFile ? 'error' : (enabled ? 'loaded' : 'disabled'),
+            error: !clientFile ? '该模组缺少移动端入口文件' : null,
             folium: typeof m.folium === 'number' ? m.folium : 1,
             experimental: Array.isArray(m.experimental) ? m.experimental : [],
             embedOrigins: Array.isArray(m.embedOrigins) ? m.embedOrigins : [],
-          });
+            kind: m.kind === 'source' ? 'source' : 'standard',
+            sources: mappedSources,
+            builtin: byId.has(m.id),
+          };
+          byId.set(m.id, entry);
         } catch {
           // skip invalid mod dir
         }
@@ -260,6 +411,10 @@ export class MobileModStore {
     } catch {
       // ignore empty dir
     }
+
+    const out: MobileModEntry[] = [];
+    byId.forEach((v: MobileModEntry) => out.push(v));
+    out.sort((a: MobileModEntry, b: MobileModEntry) => a.id.localeCompare(b.id));
     return out;
   }
 
@@ -457,7 +612,7 @@ export class MobileModStore {
           this.collectModFiles(dir, '', files, b64Helper);
           out.push({
             id: m.id,
-            name: m.name,
+            name: pickLocaleText(m.name, m.id),
             version: m.version ?? '1.0.0',
             enabled: reg.enabled[m.id] !== false,
             files,
@@ -543,27 +698,115 @@ export class MobileModStore {
     const cacheKey = `${modId}/${cleanRel}`;
     const cached = this.fileCache.get(cacheKey);
     if (cached) {
-      // Refresh LRU order
       this.fileCache.delete(cacheKey);
       this.fileCache.set(cacheKey, cached);
       return cached.slice(0);
     }
+    // 1. User sandbox directory override
     const full = `${this.modsDir}/${modId}/${cleanRel}`;
     try {
-      if (!fs.accessSync(full)) return null;
-      const stat = fs.statSync(full);
-      const buf = this.readAllBytes(full, stat.size);
-      if (!buf) return null;
-      if (buf.byteLength > 0 && buf.byteLength <= MAX_FILE_CACHE_BYTES) {
+      if (fs.accessSync(full)) {
+        const stat = fs.statSync(full);
+        const buf = this.readAllBytes(full, stat.size);
+        if (buf) {
+          if (buf.byteLength > 0 && buf.byteLength <= MAX_FILE_CACHE_BYTES) {
+            if (this.fileCache.size >= MAX_FILE_CACHE_ENTRIES) {
+              const oldestKey = this.fileCache.keys().next().value as string | undefined;
+              if (oldestKey) this.fileCache.delete(oldestKey);
+            }
+            this.fileCache.set(cacheKey, buf.slice(0));
+          }
+          return buf;
+        }
+      }
+    } catch {
+      // fallback to bundled rawfile
+    }
+    // 2. Built-in rawfile/mobile-mods fallback
+    if (!this.context) return null;
+    const rawPath = `mobile-mods/${modId}/${cleanRel}`;
+    try {
+      const raw: Uint8Array = this.context.resourceManager.getRawFileContentSync(rawPath);
+      const copyBuf = raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength);
+      if (copyBuf.byteLength > 0 && copyBuf.byteLength <= MAX_FILE_CACHE_BYTES) {
         if (this.fileCache.size >= MAX_FILE_CACHE_ENTRIES) {
           const oldestKey = this.fileCache.keys().next().value as string | undefined;
           if (oldestKey) this.fileCache.delete(oldestKey);
         }
-        this.fileCache.set(cacheKey, buf.slice(0));
+        this.fileCache.set(cacheKey, copyBuf.slice(0));
       }
-      return buf;
+      return copyBuf;
     } catch {
       return null;
+    }
+  }
+
+  async installFromZipBytes(zipBytes: Uint8Array): Promise<MobileModInstallResult> {
+    if (!this.context || !this.modsDir) {
+      return { ok: false, error: 'mod store not ready' };
+    }
+    let tmpZip = '';
+    let tmpOut = '';
+    try {
+      tmpZip = `${this.context.cacheDir}/mod_url_${Date.now()}.zip`;
+      const f = fs.openSync(tmpZip, fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.WRITE_ONLY);
+      fs.writeSync(f.fd, zipBytes.buffer.slice(zipBytes.byteOffset, zipBytes.byteOffset + zipBytes.byteLength));
+      fs.closeSync(f);
+
+      tmpOut = `${this.context.cacheDir}/mod_extract_${Date.now()}`;
+      this.ensureDir(tmpOut);
+      await zlib.decompressFile(tmpZip, tmpOut);
+      try { fs.unlinkSync(tmpZip); } catch { /* ignore */ }
+      tmpZip = '';
+
+      let modRoot = tmpOut;
+      let manifestPath = `${modRoot}/mod.json`;
+      let hasManifest = false;
+      try { hasManifest = fs.accessSync(manifestPath); } catch { hasManifest = false; }
+      if (!hasManifest) {
+        try {
+          const topItems = fs.listFileSync(tmpOut);
+          const subDirs: string[] = [];
+          for (let i = 0; i < topItems.length; i++) {
+            const name = topItems[i];
+            if (name === '__MACOSX' || name.startsWith('.')) continue;
+            const child = `${tmpOut}/${name}`;
+            try { if (fs.statSync(child).isDirectory()) subDirs.push(child); } catch { /* ignore */ }
+          }
+          if (subDirs.length === 1 && fs.accessSync(`${subDirs[0]}/mod.json`)) {
+            modRoot = subDirs[0];
+            manifestPath = `${modRoot}/mod.json`;
+            hasManifest = true;
+          }
+        } catch { /* ignore */ }
+      }
+      if (!hasManifest) {
+        this.removeDirRecursive(tmpOut);
+        return { ok: false, error: '压缩包缺少 mod.json' };
+      }
+      const manifest = JSON.parse(fs.readTextSync(manifestPath)) as MobileModManifest;
+      if (!manifest.id || !/^[a-z0-9][a-z0-9-]*$/.test(manifest.id)) {
+        this.removeDirRecursive(tmpOut);
+        return { ok: false, error: 'mod.json 中的 id 不合法' };
+      }
+      if (!manifest.client) {
+        this.removeDirRecursive(tmpOut);
+        return { ok: false, error: '该模组缺少移动端入口文件' };
+      }
+      const targetDir = `${this.modsDir}/${manifest.id}`;
+      this.removeDirRecursive(targetDir);
+      fs.moveDirSync(modRoot, targetDir);
+      if (modRoot !== tmpOut) this.removeDirRecursive(tmpOut);
+      const reg = this.readRegistry();
+      reg.enabled[manifest.id] = true;
+      this.writeRegistry(reg);
+      this.clearFileCache();
+      return { ok: true, id: manifest.id };
+    } catch (err) {
+      if (tmpZip) { try { fs.unlinkSync(tmpZip); } catch { /* ignore */ } }
+      if (tmpOut) { this.removeDirRecursive(tmpOut); }
+      const e = err as BusinessError;
+      return { ok: false, error: e?.message ?? String(err) };
     }
   }
 }

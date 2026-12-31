@@ -1,6 +1,7 @@
 import { common, Want } from '@kit.AbilityKit';
 import { vibrator } from '@kit.SensorServiceKit';
 import { BusinessError } from '@kit.BasicServicesKit';
+import { util } from '@kit.ArkTS';
 import { webview } from '@kit.ArkWeb';
 import { HttpProxyRequest, NetProxyService } from './NetProxyService';
 import { AvSessionManager, AvSessionPayload } from './AvSessionManager';
@@ -11,6 +12,9 @@ import { MobileHifiConfig, MobileHifiLoadReq, MobileHifiService } from './Mobile
 import { MobileHifiHttpProxy } from './MobileHifiHttpProxy';
 import { MobileMnnService } from './MobileMnnService';
 import { MobileModBundleItem, MobileModStore } from './MobileModStore';
+import { MobileUsbDacService } from './MobileUsbDacService';
+import { MobileMediaBridge } from './MobileMediaBridge';
+import { MobileSocketBridge, WsCloseReq, WsConnectReq, WsSendReq } from './MobileSocketBridge';
 
 export interface CastAnchorRect {
   visible: boolean;
@@ -68,6 +72,24 @@ interface RegisterHifiProxyPayload {
   headers?: Record<string, string>;
 }
 
+interface UsbDacInvokePayload {
+  action?: string;
+  payload?: Record<string, Object | null>;
+}
+
+interface PickMediaPayload {
+  accept?: string;
+  maxSelect?: number;
+}
+
+interface DeleteMediaPayload {
+  id?: string;
+}
+
+interface InstallModUrlPayload {
+  url?: string;
+}
+
 export class FoliaMobileBridge {
   private context: common.UIAbilityContext;
   private webController: webview.WebviewController;
@@ -75,6 +97,9 @@ export class FoliaMobileBridge {
   private avSession: AvSessionManager = new AvSessionManager();
   private bgTask: BackgroundTaskManager = new BackgroundTaskManager();
   public localAudio: LocalAudioBridge = new LocalAudioBridge();
+  public media: MobileMediaBridge = new MobileMediaBridge();
+  public ws: MobileSocketBridge;
+  public usbDac: MobileUsbDacService;
   private vault: PreferencesVault = new PreferencesVault();
   public hifi: MobileHifiService;
   private hifiProxy: MobileHifiHttpProxy;
@@ -95,12 +120,17 @@ export class FoliaMobileBridge {
     this.webController = webController;
     this.onCastAnchorChange = onCastAnchorChange;
     this.onDebugLog = onDebugLog ?? null;
-    this.hifiProxy = new MobileHifiHttpProxy(this.onDebugLog ?? undefined);
-    this.hifi = new MobileHifiService((event: string, dataJson: string) => {
+    const emitFn = (event: string, dataJson: string): void => {
       this.emitEvent(event, dataJson);
-    }, this.onDebugLog ?? undefined);
+    };
+    this.ws = new MobileSocketBridge(emitFn);
+    this.usbDac = new MobileUsbDacService(emitFn, this.onDebugLog ?? undefined);
+    this.usbDac.startAutoAttach();
+    this.hifiProxy = new MobileHifiHttpProxy(this.onDebugLog ?? undefined);
+    this.hifi = new MobileHifiService(emitFn, this.onDebugLog ?? undefined, this.usbDac);
     this.mnn.init(context);
     this.mods.init(context);
+    this.media.init(context);
     this.bgTask.init(context);
     this.initPromise = this.vault.init(context)
       .then(() => this.localAudio.init(context, this.vault))
@@ -422,6 +452,76 @@ export class FoliaMobileBridge {
         this.resolveCall(callId, { ok: res.ok, data: res as Object, error: res.error });
         return;
       }
+      if (action === 'installMobileModFromUrl') {
+        const p = JSON.parse(payloadJson) as InstallModUrlPayload;
+        const url = typeof p.url === 'string' ? p.url.trim() : '';
+        if (!url || (!url.startsWith('https://') && !url.startsWith('http://'))) {
+          this.resolveCall(callId, { ok: false, error: 'invalid url' });
+          return;
+        }
+        const dl = await this.netProxy.fetch({
+          url,
+          method: 'GET',
+          responseType: 'base64',
+          timeoutMs: 90000,
+        });
+        if (!dl.ok || !dl.body) {
+          this.resolveCall(callId, { ok: false, error: dl.error ?? `download failed (${dl.status})` });
+          return;
+        }
+        const b64 = new util.Base64Helper();
+        const bytes = b64.decodeSync(dl.body.replace(/\s+/g, ''));
+        const res = await this.mods.installFromZipBytes(bytes);
+        this.resolveCall(callId, { ok: res.ok, data: res as Object, error: res.error });
+        return;
+      }
+      if (action === 'usbDacInvoke') {
+        const p = JSON.parse(payloadJson) as UsbDacInvokePayload;
+        const usbAct = typeof p.action === 'string' ? p.action : '';
+        const usbPayload = p.payload ?? {};
+        const data = await this.usbDac.invoke(usbAct, usbPayload);
+        this.resolveCall(callId, { ok: true, data });
+        return;
+      }
+      if (action === 'pickLocalMedia') {
+        const p: PickMediaPayload = payloadJson ? (JSON.parse(payloadJson) as PickMediaPayload) : {};
+        const items = await this.media.pickLocalMedia(p.accept ?? 'any', p.maxSelect ?? 10);
+        this.resolveCall(callId, { ok: true, data: items as Object });
+        return;
+      }
+      if (action === 'listLocalMedia') {
+        const items = this.media.listEntries();
+        this.resolveCall(callId, { ok: true, data: items as Object });
+        return;
+      }
+      if (action === 'deleteLocalMedia') {
+        const p = JSON.parse(payloadJson) as DeleteMediaPayload;
+        const ok = this.media.deleteEntry(p.id ?? '');
+        const res: Record<string, Object> = { 'ok': ok };
+        this.resolveCall(callId, { ok: true, data: res as Object });
+        return;
+      }
+      if (action === 'wsConnect') {
+        const req = JSON.parse(payloadJson) as WsConnectReq;
+        const ok = await this.ws.connect(req);
+        const res: Record<string, Object> = { 'ok': ok };
+        this.resolveCall(callId, { ok, data: res as Object, error: ok ? undefined : 'ws connect failed' });
+        return;
+      }
+      if (action === 'wsSend') {
+        const req = JSON.parse(payloadJson) as WsSendReq;
+        const ok = await this.ws.send(req);
+        const res: Record<string, Object> = { 'ok': ok };
+        this.resolveCall(callId, { ok, data: res as Object });
+        return;
+      }
+      if (action === 'wsClose') {
+        const req = JSON.parse(payloadJson) as WsCloseReq;
+        const ok = await this.ws.close(req);
+        const res: Record<string, Object> = { 'ok': ok };
+        this.resolveCall(callId, { ok, data: res as Object });
+        return;
+      }
       if (action === 'uninstallMobileMod') {
         const p = JSON.parse(payloadJson) as Record<string, Object>;
         const list = this.mods.uninstallMod(String(p['modId'] ?? ''));
@@ -492,8 +592,10 @@ export class FoliaMobileBridge {
 
   async destroy(): Promise<void> {
     this.cancelBgStopTimer();
+    this.ws.destroy();
     this.hifiProxy.destroy();
     this.hifi.destroy();
+    this.usbDac.destroy();
     await this.avSession.destroy();
     await this.bgTask.stopAudioPlayback();
   }

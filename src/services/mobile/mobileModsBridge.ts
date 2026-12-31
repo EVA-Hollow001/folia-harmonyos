@@ -19,6 +19,8 @@ interface MobileModEntry {
     folium?: number;
     experimental?: string[];
     embedOrigins?: string[];
+    kind?: string;
+    sources?: Array<{ localId: string; id: string; state: string }>;
 }
 
 interface MobileModsNativeBridge {
@@ -93,10 +95,20 @@ function toRuntimeInfo(m: MobileModEntry): ModRuntimeInfo {
         clientUrl: m.clientUrl,
         folium: m.folium === 2 ? 2 : 1,
         tier: 'user',
-        kind: 'standard',
+        kind: m.kind === 'source' ? 'source' : 'standard',
         contexts: null,
         locales: null,
-        sources: [],
+        sources: Array.isArray(m.sources)
+            ? m.sources.map((s) => ({
+                localId: s.localId,
+                id: s.id,
+                name: s.localId,
+                state: (s.state === 'disabled' ? 'disabled' : 'enabled') as 'enabled' | 'disabled',
+                requires: [],
+                keepForMatching: false,
+                takeover: false,
+            }))
+            : [],
     };
 }
 

@@ -56,6 +56,7 @@ TODO.MD
 commit.md
 .codebuff-ai/reasson/conf.jsonc
 scripts/*
+!scripts/pack-mobile-mods.mjs
 docs/TODO.md
 design/
 plan/
@@ -121,6 +122,8 @@ harmonyos/**/build/
 harmonyos/**/out/
 harmonyos/**/libs/
 harmonyos/**/rawfile/web/
+harmonyos/**/rawfile/mobile-mods/
+harmonyos/**/.cxx/
 *.hap
 *.p12
 *.p7b

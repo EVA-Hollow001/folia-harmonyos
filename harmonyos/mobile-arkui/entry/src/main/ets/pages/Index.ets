@@ -18,6 +18,7 @@ interface LanSyncPullPayload {
 
 const APP_ORIGIN = 'https://folia.local';
 const LOCAL_AUDIO_PREFIX = 'https://folia.local/local-audio/';
+const MOBILE_MEDIA_PREFIX = 'https://folia.local/mobile-media/';
 const MOBILE_MODS_PREFIX = 'https://folia.local/mobile-mods/';
 
 const MIME_MAP: Record<string, string> = {
@@ -43,6 +44,10 @@ const MIME_MAP: Record<string, string> = {
   'wav': 'audio/wav',
   'm4a': 'audio/mp4',
   'ogg': 'audio/ogg',
+  'mp4': 'video/mp4',
+  'm4v': 'video/mp4',
+  'webm': 'video/webm',
+  'mov': 'video/quicktime',
   'webmanifest': 'application/manifest+json',
   'txt': 'text/plain',
 };
@@ -58,6 +63,7 @@ function guessMime(path: string): string {
 function isBinaryMime(mime: string): boolean {
   return mime.startsWith('image/') && !mime.includes('svg')
     || mime.startsWith('audio/')
+    || mime.startsWith('video/')
     || mime.startsWith('font/')
     || mime === 'application/wasm'
     || mime === 'application/octet-stream';
@@ -321,9 +327,71 @@ struct Index {
     return resp;
   }
 
+  private handleMobileMediaRequest(url: string, headers: Array<Header>): WebResourceResponse | null {
+    if (!this.bridge) return null;
+    const rawId = url.substring(MOBILE_MEDIA_PREFIX.length).split('?')[0].split('#')[0];
+    const entry = this.bridge.media.getEntry(rawId);
+    if (!entry) return null;
+
+    let start = 0;
+    let end = entry.size > 0 ? entry.size - 1 : 0;
+    let hasRange = false;
+    for (let i = 0; i < headers.length; i++) {
+      const h: Header = headers[i];
+      if (h.headerKey.toLowerCase() === 'range' && h.headerValue.startsWith('bytes=')) {
+        const rangePart = h.headerValue.substring(6).split(',')[0].trim();
+        const segs = rangePart.split('-');
+        const startStr = (segs[0] ?? '').trim();
+        const endStr = segs.length > 1 ? segs[1].trim() : '';
+        hasRange = true;
+        if (entry.size <= 0) return null;
+        if (startStr.length === 0 && endStr.length > 0) {
+          const suffix = parseInt(endStr, 10);
+          if (isNaN(suffix) || suffix <= 0) return null;
+          start = Math.max(0, entry.size - suffix);
+          end = entry.size - 1;
+        } else {
+          const parsedStart = parseInt(startStr, 10);
+          if (isNaN(parsedStart) || parsedStart < 0 || parsedStart >= entry.size) return null;
+          start = parsedStart;
+          if (endStr.length > 0) {
+            const parsedEnd = parseInt(endStr, 10);
+            if (!isNaN(parsedEnd) && parsedEnd >= start) {
+              end = Math.min(parsedEnd, entry.size - 1);
+            }
+          } else {
+            end = Math.min(start + 2 * 1024 * 1024 - 1, entry.size - 1);
+          }
+        }
+        break;
+      }
+    }
+
+    const buf = this.bridge.media.readRange(rawId, start, end);
+    if (!buf) return null;
+    const resp = new WebResourceResponse();
+    resp.setResponseData(buf);
+    resp.setResponseMimeType(entry.mimeType);
+    resp.setResponseCode(hasRange ? 206 : 200);
+    resp.setReasonMessage(hasRange ? 'Partial Content' : 'OK');
+    const respHeaders: Array<Header> = [
+      { headerKey: 'Accept-Ranges', headerValue: 'bytes' },
+      { headerKey: 'Content-Length', headerValue: String(buf.byteLength) },
+      { headerKey: 'Access-Control-Allow-Origin', headerValue: '*' },
+    ];
+    if (hasRange) {
+      respHeaders.push({ headerKey: 'Content-Range', headerValue: `bytes ${start}-${start + buf.byteLength - 1}/${entry.size}` });
+    }
+    resp.setResponseHeader(respHeaders);
+    return resp;
+  }
+
   private handleIntercept(url: string, headers: Array<Header>): WebResourceResponse | null {
     if (url.startsWith(LOCAL_AUDIO_PREFIX)) {
       return this.handleLocalAudioRequest(url, headers);
+    }
+    if (url.startsWith(MOBILE_MEDIA_PREFIX)) {
+      return this.handleMobileMediaRequest(url, headers);
     }
     if (url.startsWith(MOBILE_MODS_PREFIX) && this.bridge) {
       const rest = url.substring(MOBILE_MODS_PREFIX.length).split('?')[0].split('#')[0];
@@ -503,7 +571,10 @@ struct Index {
                   pickLocalAudio: 1,
                   pickLocalAudioFolder: 1,
                   pickTextFiles: 1,
+                  pickLocalMedia: 1,
                   installMobileModZip: 1,
+                  installMobileModFromUrl: 1,
+                  usbDacInvoke: 1,
                   saveCloudSyncFile: 1
                 };
 
@@ -562,9 +633,17 @@ struct Index {
                   listMobileMods: function() { return call('listMobileMods', {}); },
                   setMobileModEnabled: function(modId, enabled) { return call('setMobileModEnabled', { modId: modId, enabled: !!enabled }); },
                   installMobileModZip: function() { return call('installMobileModZip', {}); },
+                  installMobileModFromUrl: function(url) { return call('installMobileModFromUrl', { url: url }); },
                   uninstallMobileMod: function(modId) { return call('uninstallMobileMod', { modId: modId }); },
                   exportMobileModsBundle: function() { return call('exportMobileModsBundle', {}); },
                   importMobileModsBundle: function(mods) { return call('importMobileModsBundle', { mods: mods || [] }); },
+                  usbDacInvoke: function(action, payload) { return call('usbDacInvoke', { action: action, payload: payload || {} }); },
+                  pickLocalMedia: function(accept, maxSelect) { return call('pickLocalMedia', { accept: accept || 'any', maxSelect: maxSelect || 10 }); },
+                  listLocalMedia: function() { return call('listLocalMedia', {}); },
+                  deleteLocalMedia: function(id) { return call('deleteLocalMedia', { id: id }); },
+                  wsConnect: function(req) { return call('wsConnect', req); },
+                  wsSend: function(id, data) { return call('wsSend', { id: id, data: data }); },
+                  wsClose: function(id, code, reason) { return call('wsClose', { id: id, code: code, reason: reason }); },
                   setContinuationState: function(state) { return call('setContinuationState', state); },
                   moveToBackground: function() { return call('moveToBackground', {}); },
                   on: function(name, fn) {
@@ -696,9 +775,28 @@ struct Index {
                   var runAction = function(name, details) {
                     var fn = handlers.get(name);
                     if (typeof fn === 'function') {
-                      try { fn(details || { action: name }); } catch (e) {}
+                      try { fn(details || { action: name }); return; } catch (e) {}
+                    }
+                    if (window.__foliaNativeHidBridge && typeof window.__foliaNativeHidBridge.dispatch === 'function') {
+                      var map = { play: 'play', pause: 'pause', nexttrack: 'next', previoustrack: 'previous' };
+                      if (map[name]) {
+                        try { window.__foliaNativeHidBridge.dispatch(map[name], { source: 'avsession' }); } catch (e) {}
+                      }
                     }
                   };
+                  window.foliaMobile.on('usb:hid', function(ev) {
+                    if (!ev || !ev.action) return;
+                    if (!window.__foliaNativeHidBridge || typeof window.__foliaNativeHidBridge.dispatch !== 'function') return;
+                    try {
+                      var res = window.__foliaNativeHidBridge.dispatch(ev.action, ev);
+                      if (res && res.ok && typeof res.volume === 'number' && (ev.action === 'volume-up' || ev.action === 'volume-down' || ev.action === 'toggle-mute')) {
+                        window.foliaMobile.usbDacInvoke('usbDacSetHardwareVolume', {
+                          percent: Math.round(res.volume * 100),
+                          muted: !!res.muted
+                        }).catch(function() {});
+                      }
+                    } catch (e) {}
+                  });
                   window.foliaMobile.on('avsession:play', function() { runAction('play'); });
                   window.foliaMobile.on('avsession:pause', function() { runAction('pause'); });
                   window.foliaMobile.on('avsession:next', function() { runAction('nexttrack'); });
@@ -985,5 +1083,46 @@ struct Index {
     .width('100%')
     .height('100%')
     .backgroundColor('#09090B')
+    .onKeyEvent((event: KeyEvent): boolean => {
+      if (!event || event.type !== KeyType.Down || !this.bridge || !this.webReady) {
+        return false;
+      }
+      const code = event.keyCode;
+      // OpenHarmony KeyCode: MEDIA_PLAY_PAUSE=10, MEDIA_STOP=11, MEDIA_NEXT=12, MEDIA_PREVIOUS=13,
+      // VOLUME_UP=16, VOLUME_DOWN=17, VOLUME_MUTE=22, MEDIA_PLAY=2085, MEDIA_PAUSE=2086
+      if (code === 10) {
+        this.bridge.usbDac.emitExternalKey('toggle-play', 'arkui-key', code);
+        return true;
+      }
+      if (code === 2085) {
+        this.bridge.usbDac.emitExternalKey('play', 'arkui-key', code);
+        return true;
+      }
+      if (code === 2086 || code === 11) {
+        this.bridge.usbDac.emitExternalKey('pause', 'arkui-key', code);
+        return true;
+      }
+      if (code === 12) {
+        this.bridge.usbDac.emitExternalKey('next', 'arkui-key', code);
+        return true;
+      }
+      if (code === 13) {
+        this.bridge.usbDac.emitExternalKey('previous', 'arkui-key', code);
+        return true;
+      }
+      if (code === 22) {
+        this.bridge.usbDac.emitExternalKey('toggle-mute', 'arkui-key', code);
+        return false;
+      }
+      if (code === 16 && this.bridge.usbDac.isDirectModeEnabled() && this.bridge.usbDac.isAcClaimed()) {
+        this.bridge.usbDac.emitExternalKey('volume-up', 'arkui-key', code);
+        return true;
+      }
+      if (code === 17 && this.bridge.usbDac.isDirectModeEnabled() && this.bridge.usbDac.isAcClaimed()) {
+        this.bridge.usbDac.emitExternalKey('volume-down', 'arkui-key', code);
+        return true;
+      }
+      return false;
+    })
   }
 }

@@ -1,4 +1,5 @@
 import foliaNative, { NativeCapabilities } from 'libfolia_native.so';
+import { MobileUsbDacService } from './MobileUsbDacService';
 
 export interface MobileHifiConfig {
   mpvPath?: string | null;
@@ -70,6 +71,9 @@ export class MobileHifiService {
   private handle: Object | null = null;
   private emit: (event: string, dataJson: string) => void;
   private onDebugLog: ((line: string) => void) | null = null;
+  private usbDac: MobileUsbDacService | null = null;
+  private directActive: boolean = false;
+  private directPollTimer: number = -1;
   private seq: number = 0;
   private clockSeq: number = 0;
   private lastClockTickAt: number = 0;
@@ -110,9 +114,74 @@ export class MobileHifiService {
     replayGainDb: 0,
   };
 
-  constructor(emit: (event: string, dataJson: string) => void, onDebugLog?: (line: string) => void) {
+  constructor(emit: (event: string, dataJson: string) => void, onDebugLog?: (line: string) => void, usbDac?: MobileUsbDacService) {
     this.emit = emit;
     this.onDebugLog = onDebugLog ?? null;
+    this.usbDac = usbDac ?? null;
+  }
+
+  private stopDirectPoll(): void {
+    if (this.directPollTimer >= 0) {
+      clearInterval(this.directPollTimer);
+      this.directPollTimer = -1;
+    }
+  }
+
+  private startDirectPoll(): void {
+    this.stopDirectPoll();
+    this.directPollTimer = setInterval(() => {
+      if (!this.directActive || !this.usbDac) {
+        this.stopDirectPoll();
+        return;
+      }
+      const st = this.usbDac.getDirectStatus();
+      if (!st) return;
+      if (st.state === 'failed') {
+        const errText = st.lastDirectError || 'usb direct failed';
+        if (this.onDebugLog) this.onDebugLog(`[FoliaHifi] USB direct failed: ${errText}`);
+        this.directActive = false;
+        this.stopDirectPoll();
+        this.state.status = 'error';
+        this.state.errorCode = 'LOAD_FAILED';
+        this.pushState();
+        this.emit('hifi:error', JSON.stringify({
+          code: 'LOAD_FAILED',
+          trackKey: this.state.trackKey,
+          detail: errText,
+          fatal: false,
+        }));
+        return;
+      }
+      if (st.duration > 0) this.state.durationSec = st.duration;
+      this.state.positionSec = st.timePos;
+      this.state.paused = st.paused;
+      if (st.eofReached) {
+        this.state.status = 'ended';
+        this.state.paused = true;
+        this.pushState();
+        this.stopDirectPoll();
+        return;
+      }
+      if (st.state === 'playing') {
+        this.state.status = st.paused ? 'paused' : 'playing';
+        this.state.currentAo = 'usb-direct';
+        if (st.lockedSampleRate > 0) {
+          this.state.audioParams = {
+            samplerate: st.inSampleRate || st.lockedSampleRate,
+            channelCount: st.inChannels || 2,
+            channels: 'stereo',
+            format: st.inFormat || `s${st.inBits || 16}`,
+          };
+          this.state.audioOutParams = {
+            samplerate: st.lockedSampleRate,
+            channelCount: st.inChannels || 2,
+            channels: 'stereo',
+            format: st.outFormat || `s${st.outBits || 16}`,
+          };
+        }
+        this.pushClock('tick');
+      }
+    }, 300);
   }
 
   getCapabilities(): NativeCapabilities {
@@ -328,10 +397,46 @@ export class MobileHifiService {
       foliaNative.mpvSetPropAsync(this.handle, 'mute', this.config.muted ? 'yes' : 'no');
       foliaNative.mpvSetPropAsync(this.handle, 'replaygain', mapReplayGainToMpv(this.config.replayGainMode));
     }
+    if (this.usbDac && this.usbDac.isOpen()) {
+      const vol = this.config.volume ?? 100;
+      this.usbDac.setHardwareVolume(vol, this.config.muted === true);
+    }
     this.pushState();
   }
 
   load(req: MobileHifiLoadReq): boolean {
+    if (this.usbDac && this.usbDac.isDirectModeEnabled() && this.usbDac.isOpen() && req.url) {
+      if (this.handle) {
+        foliaNative.mpvCommand(this.handle, ['stop']);
+      }
+      this.state.trackKey = req.trackKey;
+      this.state.songKey = req.songKey ?? req.trackKey;
+      this.state.sourceKind = req.sourceKind ?? 'navidrome';
+      this.state.localSourceKey = req.localSourceKey ?? null;
+      this.state.status = 'loading';
+      this.state.errorCode = null;
+      this.state.positionSec = req.startSec ?? 0;
+      this.state.paused = req.paused === true;
+      this.state.loopFile = req.loopFile === true;
+      this.pushState();
+      const hdrJson = req.headers ? JSON.stringify(req.headers) : '';
+      const okDirect = this.usbDac.directPlayUrl(req.url, hdrJson, req.startSec ?? 0);
+      if (okDirect) {
+        this.directActive = true;
+        this.usbDac.directSetLoop(req.loopFile === true);
+        if (req.paused) this.usbDac.directSetPaused(true);
+        this.startDirectPoll();
+        return true;
+      }
+      this.directActive = false;
+      this.stopDirectPoll();
+      if (this.onDebugLog) this.onDebugLog('[FoliaHifi] USB direct start failed, falling back to ohaudio/mpv');
+    } else if (this.directActive) {
+      this.usbDac?.directStop();
+      this.directActive = false;
+      this.stopDirectPoll();
+    }
+
     if (!this.ensureEngine() || !this.handle) return false;
     this.state.trackKey = req.trackKey;
     this.state.songKey = req.songKey ?? req.trackKey;
@@ -366,6 +471,12 @@ export class MobileHifiService {
   }
 
   play(): void {
+    if (this.directActive && this.usbDac) {
+      this.state.paused = false;
+      this.usbDac.directSetPaused(false);
+      this.pushState();
+      return;
+    }
     if (this.handle) {
       this.state.paused = false;
       foliaNative.mpvSetPropAsync(this.handle, 'pause', 'no');
@@ -374,6 +485,12 @@ export class MobileHifiService {
   }
 
   pause(): void {
+    if (this.directActive && this.usbDac) {
+      this.state.paused = true;
+      this.usbDac.directSetPaused(true);
+      this.pushState();
+      return;
+    }
     if (this.handle) {
       this.state.paused = true;
       foliaNative.mpvSetPropAsync(this.handle, 'pause', 'yes');
@@ -382,8 +499,14 @@ export class MobileHifiService {
   }
 
   seek(sec: number): void {
+    const safe = Math.max(0, sec);
+    if (this.directActive && this.usbDac) {
+      this.state.positionSec = safe;
+      this.usbDac.directSeek(safe);
+      this.pushClock('seek');
+      return;
+    }
     if (this.handle) {
-      const safe = Math.max(0, sec);
       this.state.positionSec = safe;
       foliaNative.mpvCommand(this.handle, ['seek', String(safe), 'absolute']);
       this.pushClock('seek');
@@ -391,6 +514,11 @@ export class MobileHifiService {
   }
 
   stop(): void {
+    if (this.directActive && this.usbDac) {
+      this.usbDac.directStop();
+      this.directActive = false;
+      this.stopDirectPoll();
+    }
     if (this.handle) {
       foliaNative.mpvCommand(this.handle, ['stop']);
     }
@@ -405,6 +533,9 @@ export class MobileHifiService {
 
   setLoopFile(loop: boolean): void {
     this.state.loopFile = loop;
+    if (this.directActive && this.usbDac) {
+      this.usbDac.directSetLoop(loop);
+    }
     if (this.handle) {
       foliaNative.mpvSetPropAsync(this.handle, 'loop-file', loop ? 'inf' : 'no');
     }
@@ -412,6 +543,9 @@ export class MobileHifiService {
   }
 
   isPlaying(): boolean {
+    if (this.directActive && !this.state.paused && (this.state.status === 'playing' || this.state.status === 'loading')) {
+      return true;
+    }
     return this.handle !== null
       && !this.state.paused
       && (this.state.status === 'playing' || this.state.status === 'loading');
@@ -422,6 +556,11 @@ export class MobileHifiService {
   }
 
   destroy(): void {
+    this.stopDirectPoll();
+    if (this.directActive && this.usbDac) {
+      this.usbDac.directStop();
+      this.directActive = false;
+    }
     if (this.handle) {
       foliaNative.mpvDestroy(this.handle);
       this.handle = null;

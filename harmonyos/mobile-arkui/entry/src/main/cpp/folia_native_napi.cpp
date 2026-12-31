@@ -29,6 +29,8 @@
 #define LOG_DOMAIN 0x0001
 #define LOG_TAG "FoliaNative"
 
+void RegisterUsbDacExports(napi_env env, napi_value exports);
+
 // Export exact ABI-compatible implementations of std::__n1::__from_chars_floating_point<float/double>
 // required by prebuilt libmpv.so (verified against libmpv_napi.so ARM64 indirect return via x8:
 // offset 0 = value, offset 8 = __last, offset 16 = std::errc).
@@ -681,6 +683,7 @@ static napi_value Init(napi_env env, napi_value exports) {
         {"mpvDestroy", nullptr, MpvDestroy, nullptr, nullptr, nullptr, napi_default, nullptr},
     };
     napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
+    RegisterUsbDacExports(env, exports);
     return exports;
 }
 EXTERN_C_END

@@ -13,6 +13,7 @@ import type {
 import { readFoliumAccountState } from './account';
 import type { FoliumStoppedCheck } from './api';
 import { isFoliumRequestQuotaError, runFoliumRequest } from './omni/requestQuota';
+import { isHarmonyMobile } from '@/services/mobile/harmonyMobileHost';
 
 // src/mods/folium/platformRaw.ts
 // The experimental `platform.raw` (Folium 1.7, #788): a platform's own backend endpoints, called as the
@@ -110,9 +111,51 @@ export const createFoliumPlatformService = (
 
     const describe = (providerId: string): FoliumPlatformDescription => {
         const info = typeof providerId === 'string' ? omni.getRawRequestInfo(providerId) : null;
-        return info
-            ? Object.freeze({ supported: true, backend: Object.freeze({ name: info.backend.name, version: info.backend.version }) })
-            : Object.freeze({ supported: false });
+        if (info) {
+            return Object.freeze({ supported: true, backend: Object.freeze({ name: info.backend.name, version: info.backend.version }) });
+        }
+        if (isHarmonyMobile() && providerId === 'netease') {
+            return Object.freeze({ supported: true, backend: Object.freeze({ name: 'harmony-mobile-netease-public', version: '1.0.0' }) });
+        }
+        return Object.freeze({ supported: false });
+    };
+
+    const mobilePublicNeteaseRequest = async (endpoint: string, params: Record<string, FoliumJsonValue>): Promise<FoliumPlatformResponse | null> => {
+        const api = (typeof window !== 'undefined'
+            ? (window as unknown as {
+                foliaMobile?: {
+                    httpFetch?: (r: { url: string; method?: string; headers?: Record<string, string>; timeoutMs?: number }) => Promise<{ ok: boolean; status: number; body: string }>;
+                };
+            }).foliaMobile
+            : undefined);
+        if (!api?.httpFetch) return null;
+        const headers = {
+            Referer: 'https://music.163.com/',
+            'User-Agent': 'Mozilla/5.0 (Linux; HarmonyOS) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36',
+        };
+        let url = '';
+        if (endpoint === 'search') {
+            const kw = encodeURIComponent(String(params.keywords || ''));
+            const limit = Math.max(1, Math.min(30, Number(params.limit) || 10));
+            const type = Number(params.type) || 1;
+            url = `https://music.163.com/api/search/get/web?s=${kw}&type=${type}&offset=0&limit=${limit}`;
+        } else if (endpoint === 'comment_hot') {
+            const id = encodeURIComponent(String(params.id || ''));
+            const limit = Math.max(1, Math.min(50, Number(params.limit) || 20));
+            const offset = Math.max(0, Number(params.offset) || 0);
+            url = `https://music.163.com/api/v1/resource/hotcomments/R_SO_4_${id}?limit=${limit}&offset=${offset}`;
+        } else if (endpoint === 'comment_music') {
+            const id = encodeURIComponent(String(params.id || ''));
+            const limit = Math.max(1, Math.min(50, Number(params.limit) || 20));
+            const offset = Math.max(0, Number(params.offset) || 0);
+            url = `https://music.163.com/api/v1/resource/comments/R_SO_4_${id}?limit=${limit}&offset=${offset}`;
+        } else {
+            return null;
+        }
+        const res = await api.httpFetch({ url, method: 'GET', headers, timeoutMs: 12000 });
+        if (!res.ok || !res.body) throw platformError('network');
+        const body = JSON.parse(res.body) as JsonValue;
+        return Object.freeze({ body, accountKey: null });
     };
 
     const request = async (
@@ -129,7 +172,16 @@ export const createFoliumPlatformService = (
         if (stopped('experimental platform.raw.request') || signal?.aborted) throw platformError('aborted');
 
         const info = omni.getRawRequestInfo(providerId);
-        if (!info) throw platformError('unsupported');
+        if (!info) {
+            if (isHarmonyMobile() && providerId === 'netease') {
+                if (!mod.permissions.includes('platform.netease.read')) throw platformError('permission-denied:platform.netease.read');
+                const sent = checkParams(params, []);
+                const pub = await mobilePublicNeteaseRequest(endpoint, sent);
+                if (pub) return pub;
+                throw platformError('endpoint-denied');
+            }
+            throw platformError('unsupported');
+        }
         const rule = omni.describeRawEndpoint(providerId, endpoint);
         if (!rule || rule.access === 'denied') {
             console.warn(`[Folium:${mod.id}] platform.raw ${providerId} ${endpoint}: refused, the platform does not open this endpoint`);

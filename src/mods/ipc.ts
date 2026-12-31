@@ -33,6 +33,16 @@ import {
     subscribeMobileModSecretChanges,
     subscribeMobileModsState,
 } from '../services/mobile/mobileModsBridge';
+import {
+    mobileGetMarketCatalog,
+    mobileGetMarketReadme,
+    mobileInstallFromMarket,
+    mobileInvokeModPickFile,
+    mobileInvokeModReleaseFile,
+    mobileInvokeModRestoreFile,
+    mobileInvokeModRpc,
+    subscribeMobileModRpcMessages,
+} from '../services/mobile/mobileModRpc';
 
 // src/mods/ipc.ts
 // Typed access to the preload bridge under window.electron.mods. Every call
@@ -138,7 +148,8 @@ export const invokeModRpc = async (
     name: string,
     args: unknown[],
 ): Promise<{ ok: boolean; result?: unknown; error?: string }> =>
-    bridge()?.invokeModRpc(modId, name, args) ?? { ok: false, error: 'no-electron-bridge' };
+    bridge()?.invokeModRpc(modId, name, args)
+    ?? (isHarmonyMobile() ? mobileInvokeModRpc(modId, name, args) : { ok: false, error: 'no-electron-bridge' });
 
 /** folium.storage: the mod's data file in the main process (same one `api.storage.data` uses). */
 export const invokeModStorage = async (
@@ -179,21 +190,24 @@ export const invokeModPickFile = async (
     accept: string,
     persist: boolean,
 ): Promise<{ ok: boolean; result?: unknown; error?: string }> =>
-    bridge()?.invokeModPickFile(modId, accept, persist) ?? { ok: false, error: 'no-electron-bridge' };
+    bridge()?.invokeModPickFile(modId, accept, persist)
+    ?? (isHarmonyMobile() ? mobileInvokeModPickFile(modId, accept, persist) : { ok: false, error: 'no-electron-bridge' });
 
 /** folium.ui.restoreFile: a persisted file grant back as a session URL, or null. */
 export const invokeModRestoreFile = async (
     modId: string,
     grantId: string,
 ): Promise<{ ok: boolean; result?: unknown; error?: string }> =>
-    bridge()?.invokeModRestoreFile(modId, grantId) ?? { ok: false, error: 'no-electron-bridge' };
+    bridge()?.invokeModRestoreFile(modId, grantId)
+    ?? (isHarmonyMobile() ? mobileInvokeModRestoreFile(modId, grantId) : { ok: false, error: 'no-electron-bridge' });
 
 /** folium.ui.releaseFile: forgets a persisted file grant. */
 export const invokeModReleaseFile = async (
     modId: string,
     grantId: string,
 ): Promise<{ ok: boolean; result?: unknown; error?: string }> =>
-    bridge()?.invokeModReleaseFile(modId, grantId) ?? { ok: false, error: 'no-electron-bridge' };
+    bridge()?.invokeModReleaseFile(modId, grantId)
+    ?? (isHarmonyMobile() ? mobileInvokeModReleaseFile(modId, grantId) : { ok: false, error: 'no-electron-bridge' });
 
 export const pushRuntimeSnapshot = async (snapshot: ModRuntimeSnapshot): Promise<void> => {
     await bridge()?.pushRuntimeSnapshot(snapshot);
@@ -261,7 +275,8 @@ export const subscribeModLogs = (callback: (entry: ModLogEntry) => void): (() =>
 
 /** Messages main entries push with `api.rpc.send`; folium/rpcMessages.ts hands each to its own mod. */
 export const subscribeModRpcMessages = (callback: (message: ModRpcMessage) => void): (() => void) =>
-    bridge()?.onModRpcMessage?.(callback) ?? (() => {});
+    bridge()?.onModRpcMessage?.(callback)
+    ?? (isHarmonyMobile() ? subscribeMobileModRpcMessages(callback) : (() => {}));
 
 /** Folium 1.7: a mod's `secret` value was saved or cleared, by anyone; the key only. */
 export const subscribeModSecretChanges = (callback: (change: ModSecretChange) => void): (() => void) =>
@@ -405,7 +420,10 @@ export const revokeExpiredModRange = async (modId: string): Promise<ModsAnswer> 
 /** The market catalog, kept by the main process for ten minutes (`force` reads it again). */
 export const getMarketCatalog = async (options?: { force?: boolean }): Promise<ModMarketCatalogResult> => {
     try {
-        return await bridge()?.getMarketCatalog?.(options) ?? { ok: false, error: 'no-electron-bridge' };
+        const res = await bridge()?.getMarketCatalog?.(options);
+        if (res) return res;
+        if (isHarmonyMobile()) return mobileGetMarketCatalog(options);
+        return { ok: false, error: 'no-electron-bridge' };
     } catch (error) {
         return { ok: false, error: error instanceof Error ? error.message : String(error) };
     }
@@ -414,16 +432,22 @@ export const getMarketCatalog = async (options?: { force?: boolean }): Promise<M
 /** A mod's README text; the URL must be one the catalog gave (the main process checks it is the market's). */
 export const getMarketReadme = async (url: string): Promise<{ ok: boolean; text?: string; error?: string }> => {
     try {
-        return await bridge()?.getMarketReadme?.(url) ?? { ok: false, error: 'no-electron-bridge' };
+        const res = await bridge()?.getMarketReadme?.(url);
+        if (res) return res;
+        if (isHarmonyMobile()) return mobileGetMarketReadme(url);
+        return { ok: false, error: 'no-electron-bridge' };
     } catch (error) {
         return { ok: false, error: error instanceof Error ? error.message : String(error) };
     }
 };
 
 /** Installs or updates a mod from the market: the main process downloads, checks and installs the catalog's version. */
-export const installFromMarket = async (modId: string): Promise<{ ok: boolean; id?: string; error?: string; mods?: ModRuntimeInfo[] }> => (
-    await bridge()?.installFromMarket?.(modId) ?? { ok: false, error: 'no-electron-bridge' }
-);
+export const installFromMarket = async (modId: string): Promise<{ ok: boolean; id?: string; error?: string; mods?: ModRuntimeInfo[] }> => {
+    const res = await bridge()?.installFromMarket?.(modId);
+    if (res) return res;
+    if (isHarmonyMobile()) return mobileInstallFromMarket(modId);
+    return { ok: false, error: 'no-electron-bridge' };
+};
 
 export const subscribeMarketProgress = (callback: (progress: ModMarketProgress) => void): (() => void) =>
     bridge()?.onMarketProgress?.(callback) ?? (() => {});

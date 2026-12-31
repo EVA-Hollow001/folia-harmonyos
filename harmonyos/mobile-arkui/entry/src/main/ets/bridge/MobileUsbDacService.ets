@@ -1,0 +1,697 @@
+import { usbManager } from '@kit.BasicServicesKit';
+import { BusinessError } from '@kit.BasicServicesKit';
+import foliaNative from 'libfolia_native.so';
+
+export interface UsbHidInterfaceInfo {
+  id: number;
+  ep: number;
+  maxPacket: number;
+  interval: number;
+}
+
+export interface UsbAudioDeviceInfo {
+  deviceName: string;
+  busNum: number;
+  devAddress: number;
+  vendorId: number;
+  productId: number;
+  manufacturerName: string;
+  productName: string;
+  hasPermission: boolean;
+  hasAudioControl: boolean;
+  hasAudioStreaming: boolean;
+  audioControlInterface: number;
+  hasHid: boolean;
+  hidInterfaceId: number;
+  hidEndpoint: number;
+  hidMaxPacket: number;
+  hidInterval: number;
+  hidInterfaces: UsbHidInterfaceInfo[];
+}
+
+export interface UsbLastHidEvent {
+  action: string;
+  usage?: number;
+  rawHex?: string;
+  deviceName?: string;
+  source?: string;
+  at: number;
+}
+
+export interface UsbDirectStatus {
+  state: string;
+  timePos: number;
+  duration: number;
+  paused: boolean;
+  eofReached: boolean;
+  codec: string;
+  inSampleRate: number;
+  inFormat: string;
+  inChannels: number;
+  inBits: number;
+  lockedSampleRate: number;
+  outFormat: string;
+  outBits: number;
+  activeAlt: number;
+  fbRateHz: number;
+  fbPackets: number;
+  isoPacketsSent: number;
+  underruns: number;
+  hwVolumeDb: number | null;
+  acClaimed: boolean;
+  asClaimed: boolean;
+  lastDirectError: string;
+}
+
+export interface UsbDacListResponse {
+  ok: boolean;
+  totalUsb: number;
+  devices: UsbAudioDeviceInfo[];
+  error?: string;
+}
+
+interface RawNativeUsbList {
+  ok?: boolean;
+  totalUsb?: number;
+  devices?: UsbAudioDeviceInfo[];
+  error?: string;
+}
+
+interface RawNativeOpenResult {
+  ok?: boolean;
+  alreadyOpen?: boolean;
+  directBusy?: boolean;
+  hidClaimed?: boolean;
+  hidDisconnected?: boolean;
+  hidMode?: string;
+  deviceName?: string;
+  productName?: string;
+  error?: string;
+  rc?: number;
+}
+
+interface RawNativeProbeResult {
+  ok?: boolean;
+  loaded?: boolean;
+  symbolsOk?: boolean;
+  error?: string;
+}
+
+interface RawNativeStatus {
+  ok?: boolean;
+  usbLibLoaded?: boolean;
+  open?: boolean;
+  fd?: number;
+  deviceName?: string;
+  productName?: string;
+  uacVersion?: number;
+  hasFeatureUnit?: boolean;
+  featureUnitId?: number;
+  acClaimed?: boolean;
+  volMinDb?: number;
+  volMaxDb?: number;
+  volResDb?: number;
+  volCurDb?: number;
+  volRangeRc?: number;
+  volCurRc?: number;
+  hidClaimed?: boolean;
+  hidEndpoint?: number;
+  hidUsageCount?: number;
+  hidMode?: string;
+  hidEventCount?: number;
+  hidReadCalls?: number;
+  hidPacketCount?: number;
+  hidErrorCount?: number;
+  hidLastErrno?: number;
+  hidLastUrbStatus?: number;
+  hidSetIdleRc?: number;
+  hidGetReportRc?: number;
+  hidDisconnected?: boolean;
+  hidKernelRebound?: boolean;
+  hidLastRawHex?: string;
+  hidNonZeroRawHex?: string;
+  streaming?: boolean;
+  activeSampleRate?: number;
+  activeBitDepth?: number;
+  isoFramesSent?: number;
+  isoUnderruns?: number;
+}
+
+interface RawHidEventPayload {
+  action?: string;
+  usage?: number;
+  rawHex?: string;
+  deviceName?: string;
+}
+
+interface RawPermResult {
+  ok?: boolean;
+  granted?: boolean;
+  alreadyGranted?: boolean;
+  errorCode?: number;
+  error?: string;
+  deviceName?: string;
+}
+
+interface RawHwVolResult {
+  ok?: boolean;
+  supported?: boolean;
+  acClaimed?: boolean;
+  percent?: number;
+  muted?: boolean;
+  dbVal?: number;
+  error?: string;
+}
+
+export class MobileUsbDacService {
+  private emit: (event: string, dataJson: string) => void;
+  private onDebugLog: ((line: string) => void) | null = null;
+  private directModeEnabled: boolean = false;
+  private openDeviceName: string = '';
+  private arkPipe: usbManager.USBDevicePipe | null = null;
+  private lastHidEvent: UsbLastHidEvent | null = null;
+  private lastError: string = '';
+  private autoAttachTimer: number = -1;
+  private autoAttachInterval: number = -1;
+
+  constructor(emit: (event: string, dataJson: string) => void, onDebugLog?: (line: string) => void) {
+    this.emit = emit;
+    this.onDebugLog = onDebugLog ?? null;
+  }
+
+  private log(msg: string): void {
+    console.info(`[FoliaUsb] ${msg}`);
+    if (this.onDebugLog) this.onDebugLog(`[FoliaUsb] ${msg}`);
+  }
+
+  isDirectModeEnabled(): boolean {
+    return this.directModeEnabled;
+  }
+
+  isOpen(): boolean {
+    try {
+      const st = JSON.parse(foliaNative.usbGetStatus()) as RawNativeStatus;
+      return st.open === true;
+    } catch {
+      return false;
+    }
+  }
+
+  isAcClaimed(): boolean {
+    try {
+      const st = JSON.parse(foliaNative.usbGetStatus()) as RawNativeStatus;
+      return st.acClaimed === true;
+    } catch {
+      return false;
+    }
+  }
+
+  private closeArkPipe(): void {
+    if (this.arkPipe) {
+      try {
+        usbManager.closePipe(this.arkPipe);
+      } catch {
+        // ignore close errors
+      }
+      this.arkPipe = null;
+    }
+  }
+
+  private listDevicesViaArkTs(): UsbDacListResponse {
+    try {
+      const rawList = usbManager.getDevices();
+      const devices: UsbAudioDeviceInfo[] = [];
+      for (let i = 0; i < rawList.length; i++) {
+        const d = rawList[i];
+        let hasAc = false;
+        let hasAs = false;
+        let acIface = -1;
+        const hidList: UsbHidInterfaceInfo[] = [];
+
+        const configs = d.configs ?? [];
+        for (let c = 0; c < configs.length; c++) {
+          const ifaces = configs[c].interfaces ?? [];
+          for (let j = 0; j < ifaces.length; j++) {
+            const iface = ifaces[j];
+            if (iface.clazz === 1 && iface.subClass === 1) {
+              hasAc = true;
+              acIface = iface.id;
+            } else if (iface.clazz === 1 && iface.subClass === 2 && iface.alternateSetting > 0) {
+              hasAs = true;
+            } else if (iface.clazz === 3) {
+              const eps = iface.endpoints ?? [];
+              for (let e = 0; e < eps.length; e++) {
+                const ep = eps[e];
+                if ((ep.address & 0x80) !== 0 && (ep.attributes & 0x03) === 3) {
+                  hidList.push({
+                    id: iface.id,
+                    ep: ep.address,
+                    maxPacket: ep.maxPacketSize,
+                    interval: ep.interval,
+                  });
+                  break;
+                }
+              }
+            }
+          }
+        }
+        if (!hasAc && !hasAs) continue;
+
+        hidList.sort((a: UsbHidInterfaceInfo, b: UsbHidInterfaceInfo) => {
+          const pa = (a.maxPacket > 0 && a.maxPacket <= 16) ? 0 : 1;
+          const pb = (b.maxPacket > 0 && b.maxPacket <= 16) ? 0 : 1;
+          if (pa !== pb) return pa - pb;
+          return a.id - b.id;
+        });
+
+        let hasPerm = false;
+        try {
+          hasPerm = usbManager.hasRight(d.name);
+        } catch {
+          hasPerm = false;
+        }
+        const firstHid = hidList.length > 0 ? hidList[0] : null;
+        devices.push({
+          deviceName: d.name,
+          busNum: d.busNum,
+          devAddress: d.devAddress,
+          vendorId: d.vendorId,
+          productId: d.productId,
+          manufacturerName: d.manufacturerName ?? '',
+          productName: d.productName ?? '',
+          hasPermission: hasPerm,
+          hasAudioControl: hasAc,
+          hasAudioStreaming: hasAs,
+          audioControlInterface: acIface,
+          hasHid: firstHid !== null,
+          hidInterfaceId: firstHid ? firstHid.id : -1,
+          hidEndpoint: firstHid ? firstHid.ep : 0,
+          hidMaxPacket: firstHid ? firstHid.maxPacket : 0,
+          hidInterval: firstHid ? firstHid.interval : 0,
+          hidInterfaces: hidList,
+        });
+      }
+      return { ok: true, totalUsb: rawList.length, devices };
+    } catch (err) {
+      const e = err as BusinessError;
+      return { ok: false, totalUsb: 0, devices: [], error: e?.message ?? String(err) };
+    }
+  }
+
+  listDevices(): UsbDacListResponse {
+    try {
+      const raw = foliaNative.usbListAudioDevices();
+      const parsed = JSON.parse(raw) as RawNativeUsbList;
+      if (parsed.ok === true && Array.isArray(parsed.devices)) {
+        // Refresh hasPermission via ArkTS so newly granted rights reflect immediately
+        const out: UsbAudioDeviceInfo[] = parsed.devices;
+        for (let i = 0; i < out.length; i++) {
+          try {
+            out[i].hasPermission = usbManager.hasRight(out[i].deviceName);
+          } catch {
+            // keep native flag
+          }
+        }
+        return {
+          ok: true,
+          totalUsb: Number(parsed.totalUsb ?? out.length),
+          devices: out,
+        };
+      }
+    } catch (err) {
+      this.log(`native list fallback: ${String(err)}`);
+    }
+    return this.listDevicesViaArkTs();
+  }
+
+  private handleNativeHidJson(eventJson: string): void {
+    try {
+      const ev = JSON.parse(eventJson) as RawHidEventPayload;
+      const action = String(ev.action ?? '').trim();
+      if (!action) return;
+      const full: UsbLastHidEvent = {
+        action,
+        usage: typeof ev.usage === 'number' ? ev.usage : 0,
+        rawHex: typeof ev.rawHex === 'string' ? ev.rawHex : '',
+        deviceName: typeof ev.deviceName === 'string' ? ev.deviceName : this.openDeviceName,
+        source: 'usb-hid',
+        at: Date.now(),
+      };
+      this.lastHidEvent = full;
+      this.log(`HID key: action=${action} usage=${full.usage} raw=${full.rawHex}`);
+      if (action !== 'raw') {
+        this.emit('usb:hid', JSON.stringify(full));
+      }
+    } catch {
+      // ignore malformed HID json
+    }
+  }
+
+  emitExternalKey(action: string, source: string, keyCode?: number): void {
+    const full: UsbLastHidEvent = {
+      action,
+      rawHex: keyCode !== undefined ? `key:${keyCode}` : '',
+      deviceName: this.openDeviceName || 'system',
+      source,
+      at: Date.now(),
+    };
+    this.lastHidEvent = full;
+    this.emit('usb:hid', JSON.stringify(full));
+  }
+
+  openExclusive(deviceName: string): RawNativeOpenResult {
+    if (!deviceName) {
+      return { ok: false, error: 'deviceName empty' };
+    }
+    const hidCb = (eventJson: string): void => {
+      this.handleNativeHidJson(eventJson);
+    };
+    // Attempt 1: direct native C OH_UsbManager connect
+    try {
+      const resRaw = foliaNative.usbOpenExclusive(deviceName, hidCb);
+      const res = JSON.parse(resRaw) as RawNativeOpenResult;
+      if (res.ok === true) {
+        this.openDeviceName = deviceName;
+        this.lastError = '';
+        this.log(`openExclusive(native) ok dev=${deviceName} hid=${String(res.hidClaimed)} mode=${res.hidMode ?? ''}`);
+        return res;
+      }
+      this.log(`openExclusive(native) failed: ${res.error ?? String(res.rc ?? '')}, trying ArkTS fd fallback`);
+    } catch (err) {
+      this.log(`openExclusive(native) threw: ${String(err)}, trying ArkTS fd fallback`);
+    }
+
+    // Attempt 2: ArkTS usbManager.connectDevice + getFileDescriptor -> C++ usbOpenExclusiveWithFd
+    try {
+      const devs = usbManager.getDevices();
+      let target: usbManager.USBDevice | null = null;
+      for (let i = 0; i < devs.length; i++) {
+        if (devs[i].name === deviceName) {
+          target = devs[i];
+          break;
+        }
+      }
+      if (!target) {
+        this.lastError = 'usb device not found';
+        return { ok: false, error: this.lastError };
+      }
+      this.closeArkPipe();
+      const pipe = usbManager.connectDevice(target);
+      const fd = usbManager.getFileDescriptor(pipe);
+      if (fd < 0) {
+        try { usbManager.closePipe(pipe); } catch { /* ignore */ }
+        this.lastError = `getFileDescriptor failed: ${fd}`;
+        return { ok: false, error: this.lastError };
+      }
+      this.arkPipe = pipe;
+      const resRaw = foliaNative.usbOpenExclusiveWithFd(
+        target.name,
+        target.productName ?? '',
+        target.vendorId,
+        target.productId,
+        fd,
+        hidCb
+      );
+      const res = JSON.parse(resRaw) as RawNativeOpenResult;
+      if (res.ok === true) {
+        this.openDeviceName = deviceName;
+        this.lastError = '';
+        this.log(`openExclusive(ark-fd) ok dev=${deviceName} fd=${fd} hid=${String(res.hidClaimed)} mode=${res.hidMode ?? ''}`);
+      } else {
+        this.closeArkPipe();
+        this.lastError = res.error ?? 'openExclusiveWithFd failed';
+      }
+      return res;
+    } catch (err) {
+      this.closeArkPipe();
+      const e = err as BusinessError;
+      this.lastError = e?.message ?? String(err);
+      return { ok: false, error: this.lastError };
+    }
+  }
+
+  async requestPermission(requestedName?: string): Promise<RawPermResult> {
+    const listRes = this.listDevices();
+    let targetName = requestedName ?? '';
+    if (!targetName && listRes.devices.length > 0) {
+      targetName = listRes.devices[0].deviceName;
+    }
+    if (!targetName) {
+      return { ok: false, granted: false, error: '未检测到外置 USB 声卡' };
+    }
+
+    let already = false;
+    try {
+      already = usbManager.hasRight(targetName);
+    } catch {
+      already = false;
+    }
+
+    let granted = already;
+    let errCode = 0;
+    let errMsg = '';
+    if (!already) {
+      try {
+        granted = await usbManager.requestRight(targetName);
+        this.log(`ArkTS requestRight(${targetName}) -> ${String(granted)}`);
+      } catch (err) {
+        const e = err as BusinessError;
+        errCode = e?.code ?? -1;
+        errMsg = e?.message ?? String(err);
+        this.log(`ArkTS requestRight threw code=${errCode} msg=${errMsg}, trying native`);
+        try {
+          const nResRaw = await foliaNative.usbRequestPermission(targetName);
+          const nRes = JSON.parse(nResRaw) as RawPermResult;
+          granted = nRes.granted === true;
+          errCode = Number(nRes.errorCode ?? 0);
+          errMsg = nRes.error ?? '';
+        } catch (nErr) {
+          errMsg = String(nErr);
+        }
+      }
+    }
+
+    if (granted) {
+      this.openExclusive(targetName);
+    }
+    return {
+      ok: granted || errCode === 0,
+      granted,
+      alreadyGranted: already,
+      deviceName: targetName,
+      errorCode: errCode,
+      error: errMsg || undefined,
+    };
+  }
+
+  async setDirectMode(enabled: boolean, deviceName?: string): Promise<Record<string, Object | null>> {
+    if (!enabled) {
+      this.directModeEnabled = false;
+      try { foliaNative.usbDirectStop(); } catch { /* ignore */ }
+      return {
+        'ok': true,
+        'directModeEnabled': false,
+      };
+    }
+    const perm = await this.requestPermission(deviceName);
+    if (!perm.granted) {
+      this.directModeEnabled = false;
+      return {
+        'ok': false,
+        'directModeEnabled': false,
+        'error': perm.error ?? '未获得 USB 独占授权',
+      };
+    }
+    if (!this.isOpen() && perm.deviceName) {
+      const opened = this.openExclusive(perm.deviceName);
+      if (opened.ok !== true) {
+        this.directModeEnabled = false;
+        return {
+          'ok': false,
+          'directModeEnabled': false,
+          'error': opened.error ?? '打开 USB 声卡独占句柄失败',
+        };
+      }
+    }
+    this.directModeEnabled = true;
+    return {
+      'ok': true,
+      'directModeEnabled': true,
+    };
+  }
+
+  release(): void {
+    this.directModeEnabled = false;
+    try { foliaNative.usbDirectStop(); } catch { /* ignore */ }
+    try { foliaNative.usbCloseExclusive(); } catch { /* ignore */ }
+    this.closeArkPipe();
+    this.openDeviceName = '';
+  }
+
+  setHardwareVolume(percent: number, muted?: boolean): RawHwVolResult {
+    try {
+      const safe = Math.max(0, Math.min(100, Math.round(percent)));
+      const raw = muted === undefined
+        ? foliaNative.usbSetHardwareVolume(safe)
+        : foliaNative.usbSetHardwareVolume(safe, muted);
+      return JSON.parse(raw) as RawHwVolResult;
+    } catch (err) {
+      return { ok: false, supported: false, error: String(err) };
+    }
+  }
+
+  directPlayUrl(url: string, headersJson: string, startSec: number): boolean {
+    try {
+      const raw = foliaNative.usbDirectPlayUrl(url, headersJson, Math.max(0, startSec));
+      const parsed = JSON.parse(raw) as Record<string, Object>;
+      return parsed['ok'] === true;
+    } catch {
+      return false;
+    }
+  }
+
+  directSetPaused(paused: boolean): void {
+    try { foliaNative.usbDirectSetPaused(paused); } catch { /* ignore */ }
+  }
+
+  directSeek(sec: number): void {
+    try { foliaNative.usbDirectSeek(Math.max(0, sec)); } catch { /* ignore */ }
+  }
+
+  directSetLoop(loop: boolean): void {
+    try { foliaNative.usbDirectSetLoop(loop); } catch { /* ignore */ }
+  }
+
+  directStop(): void {
+    try { foliaNative.usbDirectStop(); } catch { /* ignore */ }
+  }
+
+  getDirectStatus(): UsbDirectStatus | null {
+    try {
+      return JSON.parse(foliaNative.usbGetDirectStatus()) as UsbDirectStatus;
+    } catch {
+      return null;
+    }
+  }
+
+  getStatusSnapshot(): Record<string, Object | boolean | number | string | null> {
+    let st: RawNativeStatus = {};
+    let probe: RawNativeProbeResult = {};
+    try { st = JSON.parse(foliaNative.usbGetStatus()) as RawNativeStatus; } catch { /* ignore */ }
+    try { probe = JSON.parse(foliaNative.usbProbeFf()) as RawNativeProbeResult; } catch { /* ignore */ }
+    const direct = this.getDirectStatus();
+    return {
+      'directModeEnabled': this.directModeEnabled,
+      'usbLibLoaded': st.usbLibLoaded === true,
+      'open': st.open === true,
+      'deviceName': st.deviceName ?? '',
+      'productName': st.productName ?? '',
+      'uacVersion': Number(st.uacVersion ?? 0),
+      'acClaimed': st.acClaimed === true,
+      'hasFeatureUnit': st.hasFeatureUnit === true,
+      'volMinDb': Number(st.volMinDb ?? -15360),
+      'volMaxDb': Number(st.volMaxDb ?? 0),
+      'volCurDb': Number(st.volCurDb ?? 0),
+      'volCurRc': Number(st.volCurRc ?? -999),
+      'hidClaimed': st.hidClaimed === true,
+      'hidEndpoint': Number(st.hidEndpoint ?? 0),
+      'hidUsageCount': Number(st.hidUsageCount ?? 0),
+      'hidMode': st.hidMode ?? '',
+      'hidEventCount': Number(st.hidEventCount ?? 0),
+      'hidReadCalls': Number(st.hidReadCalls ?? 0),
+      'hidPacketCount': Number(st.hidPacketCount ?? 0),
+      'hidErrorCount': Number(st.hidErrorCount ?? 0),
+      'hidLastErrno': Number(st.hidLastErrno ?? 0),
+      'hidDisconnected': st.hidDisconnected === true,
+      'hidKernelRebound': st.hidKernelRebound === true,
+      'hidLastRawHex': st.hidLastRawHex ?? '',
+      'ffReady': probe.symbolsOk === true,
+      'ffError': probe.error ?? '',
+      'direct': direct as Object | null,
+      'lastHidEvent': this.lastHidEvent as Object | null,
+      'error': this.lastError,
+    };
+  }
+
+  async invoke(action: string, payload: Record<string, Object | null>): Promise<Object> {
+    if (action === 'usbDacList') {
+      const list = this.listDevices();
+      // Auto-open HID monitor when a permitted DAC is attached but not opened yet
+      if (list.devices.length > 0 && list.devices[0].hasPermission && !this.isOpen()) {
+        this.openExclusive(list.devices[0].deviceName);
+      }
+      const res: Record<string, Object> = {
+        'ok': true,
+        'list': list as Object,
+        'status': this.getStatusSnapshot() as Object,
+      };
+      return res as Object;
+    }
+    if (action === 'usbDacRequestPermission') {
+      const devName = typeof payload['deviceName'] === 'string' ? (payload['deviceName'] as string) : undefined;
+      return (await this.requestPermission(devName)) as Object;
+    }
+    if (action === 'usbDacSetDirectMode') {
+      const enabled = payload['enabled'] === true;
+      const devName = typeof payload['deviceName'] === 'string' ? (payload['deviceName'] as string) : undefined;
+      return (await this.setDirectMode(enabled, devName)) as Object;
+    }
+    if (action === 'usbDacRelease') {
+      this.release();
+      const res: Record<string, Object> = { 'ok': true };
+      return res as Object;
+    }
+    if (action === 'usbDacSetHardwareVolume') {
+      const pct = typeof payload['percent'] === 'number' ? (payload['percent'] as number) : 100;
+      const hasMuted = typeof payload['muted'] === 'boolean';
+      return this.setHardwareVolume(pct, hasMuted ? (payload['muted'] as boolean) : undefined) as Object;
+    }
+    const unknownRes: Record<string, Object> = { 'ok': false, 'error': `Unknown usb action: ${action}` };
+    return unknownRes as Object;
+  }
+
+  private tryAutoAttach(): void {
+    if (this.isOpen()) return;
+    try {
+      const list = this.listDevices();
+      if (!list.ok || list.devices.length === 0) return;
+      for (let i = 0; i < list.devices.length; i++) {
+        const dev = list.devices[i];
+        if (dev.hasPermission && dev.hasHid && !this.isOpen()) {
+          this.log(`auto-attach HID monitor: ${dev.deviceName} (${dev.productName || 'USB DAC'})`);
+          this.openExclusive(dev.deviceName);
+          break;
+        }
+      }
+    } catch (err) {
+      this.log(`auto-attach check failed: ${String(err)}`);
+    }
+  }
+
+  startAutoAttach(): void {
+    this.stopAutoAttach();
+    this.autoAttachTimer = setTimeout(() => {
+      this.autoAttachTimer = -1;
+      this.tryAutoAttach();
+      this.autoAttachInterval = setInterval(() => {
+        this.tryAutoAttach();
+      }, 4000);
+    }, 1500);
+  }
+
+  stopAutoAttach(): void {
+    if (this.autoAttachTimer >= 0) {
+      clearTimeout(this.autoAttachTimer);
+      this.autoAttachTimer = -1;
+    }
+    if (this.autoAttachInterval >= 0) {
+      clearInterval(this.autoAttachInterval);
+      this.autoAttachInterval = -1;
+    }
+  }
+
+  destroy(): void {
+    this.stopAutoAttach();
+    this.release();
+  }
+}
