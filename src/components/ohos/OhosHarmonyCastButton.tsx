@@ -40,7 +40,10 @@ export async function invokeOhosHarmony<T = Record<string, unknown>>(action: str
         }
         return { ok: false, error: 'desktop-only harmony action' } as T;
     }
-    const resp = await fetch(`http://127.0.0.1:19761/harmony-action?action=${encodeURIComponent(action)}`, {
+    const srPort = typeof window !== 'undefined'
+        ? ((window as unknown as { __ohosSrPort?: number }).__ohosSrPort || 19761)
+        : 19761;
+    const resp = await fetch(`http://127.0.0.1:${srPort}/harmony-action?action=${encodeURIComponent(action)}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
@@ -102,7 +105,7 @@ export const OhosHarmonyCastButton: React.FC<OhosHarmonyCastButtonProps> = ({ is
                     return false;
                 }
                 const opacity = parseFloat(cs.opacity || '1');
-                if (Number.isFinite(opacity) && opacity < 0.85) {
+                if (Number.isFinite(opacity) && opacity < 0.5) {
                     return false;
                 }
                 cur = cur.parentElement;
@@ -132,6 +135,10 @@ export const OhosHarmonyCastButton: React.FC<OhosHarmonyCastButtonProps> = ({ is
         };
 
         const measure = () => {
+            if (document.hidden) {
+                pushAnchor({ visible: false, x: 0, y: 0, width: 0, height: 0 });
+                return;
+            }
             const btn = btnRef.current;
             if (!btn || !isEffectivelyVisible(btn)) {
                 pushAnchor({ visible: false, x: 0, y: 0, width: 0, height: 0 });
@@ -156,7 +163,7 @@ export const OhosHarmonyCastButton: React.FC<OhosHarmonyCastButtonProps> = ({ is
         };
         const scheduleMeasure = () => {
             const elapsed = performance.now() - lastMeasureAt;
-            if (elapsed >= 120) {
+            if (elapsed >= 200) {
                 if (rafId) return;
                 rafId = window.requestAnimationFrame(() => {
                     rafId = 0;
@@ -172,7 +179,7 @@ export const OhosHarmonyCastButton: React.FC<OhosHarmonyCastButtonProps> = ({ is
                     rafId = 0;
                     runMeasure();
                 });
-            }, 120 - elapsed);
+            }, 200 - elapsed);
         };
 
         const onPointerDown = (e: PointerEvent) => {
@@ -189,7 +196,7 @@ export const OhosHarmonyCastButton: React.FC<OhosHarmonyCastButtonProps> = ({ is
         if (document.body) {
             mo.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'aria-hidden', 'aria-modal', 'role', 'data-folia-keyboard-window', 'data-compact-phase'] });
         }
-        const timer = window.setInterval(runMeasure, 400);
+        const timer = window.setInterval(runMeasure, 800);
         window.addEventListener('resize', runMeasure);
         window.addEventListener('scroll', scheduleMeasure, true);
         window.addEventListener('pointerdown', onPointerDown, { capture: true, passive: true });
@@ -219,7 +226,10 @@ export const OhosHarmonyCastButton: React.FC<OhosHarmonyCastButtonProps> = ({ is
 
     const handleClick = (e: React.MouseEvent<HTMLButtonElement>) => {
         e.stopPropagation();
-        if (isMobile) return;
+        if (isMobile) {
+            void getFoliaMobile()?.openCastPicker?.();
+            return;
+        }
         if (busy) return;
         setBusy(true);
         void invokeOhosHarmony('openCastPicker').finally(() => {

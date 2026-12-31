@@ -13,7 +13,7 @@ export function bytesToBase64(bytes: Uint8Array): string {
 }
 
 export function base64ToBytes(b64: string): Uint8Array {
-    const bin = atob(b64);
+    const bin = atob(String(b64 || '').replace(/\s+/g, ''));
     const out = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) {
         out[i] = bin.charCodeAt(i);
@@ -152,9 +152,11 @@ export function buildMultipartFormData(
 ): { body: Uint8Array; contentType: string } {
     const boundary = `----FoliaSyncBoundary${Date.now().toString(16)}${Math.random().toString(16).slice(2)}`;
     const enc = new TextEncoder();
+    const safeField = String(fieldName || 'file').replace(/[\r\n"\\]/g, '_');
+    const safeFileName = String(fileName || 'backup.bin').replace(/[\r\n"\\]/g, '_');
     const head = enc.encode(
         `--${boundary}\r\n` +
-        `Content-Disposition: form-data; name="${fieldName}"; filename="${fileName}"\r\n` +
+        `Content-Disposition: form-data; name="${safeField}"; filename="${safeFileName}"\r\n` +
         `Content-Type: ${mimeType}\r\n\r\n`,
     );
     const tail = enc.encode(`\r\n--${boundary}--\r\n`);

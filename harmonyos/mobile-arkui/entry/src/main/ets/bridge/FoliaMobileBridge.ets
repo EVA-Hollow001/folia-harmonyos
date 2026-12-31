@@ -322,9 +322,10 @@ export class FoliaMobileBridge {
       }
       if (action === 'registerHifiProxy') {
         const p = JSON.parse(payloadJson) as RegisterHifiProxyPayload;
-        const rawUrl = typeof p.url === 'string' ? p.url : '';
-        if (!rawUrl) {
-          this.resolveCall(callId, { ok: false, error: 'missing url' });
+        const rawUrl = typeof p.url === 'string' ? p.url.trim() : '';
+        const lowerRaw = rawUrl.toLowerCase();
+        if (!rawUrl || (!lowerRaw.startsWith('http://') && !lowerRaw.startsWith('https://'))) {
+          this.resolveCall(callId, { ok: false, error: 'invalid url' });
           return;
         }
         const proxyPort = await this.hifiProxy.ensureStarted();

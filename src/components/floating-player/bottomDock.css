@@ -65,6 +65,21 @@
     max-width: calc(100vw - 2 * var(--dock-capsule-right));
 }
 
+@media (max-width: 640px) {
+    .dock-companion--panel-surface {
+        padding-right: 12px;
+    }
+
+    :root[data-bottom-layout='compact'] .dock-companion--panel-surface.is-docked {
+        padding-right: 16px;
+    }
+
+    :root[data-bottom-layout='compact'] .dock-companion--panel-surface.is-docked [data-testid='unified-panel-surface'] {
+        width: calc(100vw - 2 * var(--dock-capsule-right));
+        max-width: calc(100vw - 2 * var(--dock-capsule-right));
+    }
+}
+
 /* 紧凑胶囊的形态切换（FloatingPlayerControls 的 compactPhase）：胶囊已经是最终尺寸，clip-path 从底边往上
    露出来（open）、快捷行那一截往上长（grow）、收起时往下收（close）。只在切换那一下重绘，不缩放、不重排，
    最下一行离底边的距离两种形态一样，全程不动。56 是收起的高度。

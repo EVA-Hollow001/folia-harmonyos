@@ -71,6 +71,7 @@ import {
     requireOnlineMusicProvider,
     subscribeOnlineMusicProviderRegistry,
 } from './providerRegistry';
+import { getPublicNeteaseRawProvider } from './neteasePublicRaw';
 import { getSourceState, getSourceStates, getSourceStatesVersion, subscribeSourceStates } from './sourceStates';
 import { itemTraits } from './itemTraits';
 import { saveProviderAccountSnapshot } from './providerAccountCache';
@@ -1850,19 +1851,21 @@ export const omni = {
 
     // 这个平台能否直通：后端库的名字和版本，和宿主自己设置的参数名。不能直通回 null。
     getRawRequestInfo(providerId: OmniProviderId): { backend: { name: string; version: string }; reservedParams: readonly string[] } | null {
-        const raw = getOnlineMusicProvider(providerId)?.raw;
+        const raw = getOnlineMusicProvider(providerId)?.raw ?? (providerId === 'netease' ? getPublicNeteaseRawProvider() : undefined);
         return raw ? { backend: { name: raw.backend.name, version: raw.backend.version }, reservedParams: raw.reservedParams } : null;
     },
 
     // 一个接口在平台分类表里的那一行；不能直通的平台、表外的接口回 null。
     describeRawEndpoint(providerId: OmniProviderId, endpoint: string): ProviderRawEndpoint | null {
-        return getOnlineMusicProvider(providerId)?.raw?.describeEndpoint(endpoint) ?? null;
+        const raw = getOnlineMusicProvider(providerId)?.raw ?? (providerId === 'netease' ? getPublicNeteaseRawProvider() : undefined);
+        return raw?.describeEndpoint(endpoint) ?? null;
     },
 
     // 参数的取值有没有问题（平台的 checkParams，比如会拼进上游路径的参数只收数字）：有回一句说明，没有回 null。
     // 调用方在发请求之前问，把问题当作参数错误报给它的调用方；requestProviderRaw 自己也会再挡一次。
     checkRawParams(providerId: OmniProviderId, endpoint: string, params: Record<string, JsonValue>): string | null {
-        return getOnlineMusicProvider(providerId)?.raw?.checkParams?.(endpoint, params) ?? null;
+        const raw = getOnlineMusicProvider(providerId)?.raw ?? (providerId === 'netease' ? getPublicNeteaseRawProvider() : undefined);
+        return raw?.checkParams?.(endpoint, params) ?? null;
     },
 
     // 以当前登录的会话调用一个平台接口，回平台原始的 JSON，凭据字段（rawResponse.ts）已经剥掉。
@@ -1874,7 +1877,7 @@ export const omni = {
         params: Record<string, JsonValue>,
         signal: AbortSignal,
     ): Promise<JsonValue> {
-        const raw = getOnlineMusicProvider(providerId)?.raw;
+        const raw = getOnlineMusicProvider(providerId)?.raw ?? (providerId === 'netease' ? getPublicNeteaseRawProvider() : undefined);
         if (!raw) return unsupported(providerId, 'raw-requests');
         const rule = raw.describeEndpoint(endpoint);
         if (!rule || rule.access === 'denied') {

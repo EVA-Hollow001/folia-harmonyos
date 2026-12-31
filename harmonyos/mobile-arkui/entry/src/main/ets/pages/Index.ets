@@ -386,6 +386,27 @@ struct Index {
     }
   }
 
+  private isHighRiskPublicAuthHost(rawUrl: string): boolean {
+    if (!rawUrl) return false;
+    const m = /^https?:\/\/([^/:?#]+)/i.exec(rawUrl.trim());
+    if (!m) return false;
+    const host = m[1].toLowerCase().replace(/^\[|\]$/g, '');
+    const suffixes: string[] = [
+      'qq.com', 'weixin.qq.com', 'bilibili.com', 'bilivideo.com',
+      'google.com', 'googleapis.com', 'youtube.com', 'youtu.be',
+      'github.com', 'githubusercontent.com', 'baidu.com', 'baidupcs.com',
+      'quark.cn', '115.com', 'myhuaweicloud.com', 'music.163.com',
+      '126.net', 'kugou.com', 'kuwo.cn', 'spotify.com', 'apple.com',
+    ];
+    for (let i = 0; i < suffixes.length; i++) {
+      const s = suffixes[i];
+      if (host === s || host.endsWith('.' + s)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   build() {
     Stack({ alignContent: Alignment.TopStart }) {
       Web({ src: `${APP_ORIGIN}/index.html`, controller: this.webController })
@@ -553,7 +574,9 @@ struct Index {
                     };
                   }
 
+                  var lastSyncPosAt = 0;
                   var syncState = function() {
+                    if (window.__foliaRichAvSessionActive) return;
                     try {
                       var p = window.foliaMobile.syncAvSession({
                         title: lastMeta.title,
@@ -576,7 +599,11 @@ struct Index {
                           durationMs: Number.isFinite(state.duration) ? Math.round(state.duration * 1000) : lastPos.durationMs,
                           positionMs: Number.isFinite(state.position) ? Math.round(state.position * 1000) : lastPos.positionMs
                         };
-                        syncState();
+                        var nowMs = Date.now();
+                        if (!window.__foliaRichAvSessionActive && nowMs - lastSyncPosAt >= 1000) {
+                          lastSyncPosAt = nowMs;
+                          syncState();
+                        }
                       }
                       try { return origSetPos(state); } catch (e) {}
                     };
@@ -684,11 +711,21 @@ struct Index {
                   if (typeof window.fetch !== 'function') return;
                   var origFetch = window.fetch.bind(window);
                   function decodeBase64ToBytes(b64) {
-                    var bin = atob(b64);
+                    var clean = String(b64 || '').replace(/\\s+/g, '');
+                    var bin = atob(clean);
                     var len = bin.length;
                     var out = new Uint8Array(len);
                     for (var i = 0; i < len; i++) out[i] = bin.charCodeAt(i);
                     return out;
+                  }
+                  function bytesToBase64(bytes) {
+                    var parts = [];
+                    var chunk = 0x8000;
+                    for (var i = 0; i < bytes.length; i += chunk) {
+                      var sub = bytes.subarray(i, Math.min(i + chunk, bytes.length));
+                      parts.push(String.fromCharCode.apply(null, sub));
+                    }
+                    return btoa(parts.join(''));
                   }
                   function collectHeadersObj(input, init) {
                     var headersObj = {};
@@ -705,10 +742,16 @@ struct Index {
                     return headersObj;
                   }
                   function serializeFetchBody(init) {
-                    if (!init || init.body === undefined || init.body === null) return '';
-                    if (typeof init.body === 'string') return init.body;
-                    if (typeof URLSearchParams !== 'undefined' && init.body instanceof URLSearchParams) return init.body.toString();
-                    return '';
+                    if (!init || init.body === undefined || init.body === null) return { body: '', bodyBase64: '' };
+                    if (typeof init.body === 'string') return { body: init.body, bodyBase64: '' };
+                    if (typeof URLSearchParams !== 'undefined' && init.body instanceof URLSearchParams) return { body: init.body.toString(), bodyBase64: '' };
+                    if (typeof ArrayBuffer !== 'undefined' && init.body instanceof ArrayBuffer) {
+                      return { body: '', bodyBase64: bytesToBase64(new Uint8Array(init.body)) };
+                    }
+                    if (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView(init.body)) {
+                      return { body: '', bodyBase64: bytesToBase64(new Uint8Array(init.body.buffer, init.body.byteOffset, init.body.byteLength)) };
+                    }
+                    return { body: '', bodyBase64: '' };
                   }
                   function cleanResponseHeaders(raw) {
                     var out = {};
@@ -727,6 +770,9 @@ struct Index {
                       var target = parsed.searchParams.get('url');
                       if (!target) return Promise.resolve(new Response('Missing url', { status: 400 }));
                       var targetObj = new URL(target);
+                      if (targetObj.protocol !== 'http:' && targetObj.protocol !== 'https:') {
+                        return Promise.resolve(new Response('Unsupported protocol', { status: 400 }));
+                      }
                       var headersObj = collectHeadersObj(input, init);
                       var host = targetObj.hostname.toLowerCase();
                       if (!headersObj['referer'] && !headersObj['Referer']) {
@@ -739,14 +785,16 @@ struct Index {
                       var method = (init && init.method)
                         ? String(init.method).toUpperCase()
                         : ((input && typeof input === 'object' && input.method) ? String(input.method).toUpperCase() : 'GET');
-                      var bodyStr = serializeFetchBody(init);
-                      return window.foliaMobile.httpFetch({
+                      var serialized = serializeFetchBody(init);
+                      var reqObj = {
                         url: target,
                         method: method,
                         headers: headersObj,
-                        body: bodyStr,
+                        body: serialized.body,
                         responseType: 'text'
-                      }).then(function(res) {
+                      };
+                      if (serialized.bodyBase64) reqObj.bodyBase64 = serialized.bodyBase64;
+                      return window.foliaMobile.httpFetch(reqObj).then(function(res) {
                         if (!res || res.status === 0) return new Response('Relay network error', { status: 502 });
                         var status = res.status;
                         var body = (status === 204 || status === 304)
@@ -776,14 +824,16 @@ struct Index {
                         ? String(init.method).toUpperCase()
                         : ((input && typeof input === 'object' && input.method) ? String(input.method).toUpperCase() : 'GET');
                       var headersObj = collectHeadersObj(input, init);
-                      var bodyStr = serializeFetchBody(init);
-                      return window.foliaMobile.httpFetch({
+                      var serialized = serializeFetchBody(init);
+                      var reqObj = {
                         url: url,
                         method: method,
                         headers: headersObj,
-                        body: bodyStr,
+                        body: serialized.body,
                         responseType: 'text'
-                      }).then(function(res) {
+                      };
+                      if (serialized.bodyBase64) reqObj.bodyBase64 = serialized.bodyBase64;
+                      return window.foliaMobile.httpFetch(reqObj).then(function(res) {
                         if (!res || res.status === 0) throw err;
                         var status = res.status;
                         var body = (status === 204 || status === 304)
@@ -865,14 +915,14 @@ struct Index {
             this.appendDebugLog(line);
           }
         })
-        .onSslErrorEventReceive((event) => {
-          if (event && event.handler) {
-            event.handler.handleConfirm();
-          }
-        })
         .onSslErrorEvent((event) => {
           if (event && event.handler) {
-            event.handler.handleConfirm();
+            if (this.isHighRiskPublicAuthHost(event.url ?? '')) {
+              console.warn(`[FoliaSSL] rejected untrusted cert on public auth host: ${event.url ?? ''}`);
+              event.handler.handleCancel();
+            } else {
+              event.handler.handleConfirm();
+            }
           }
         })
         .onPageEnd(() => {

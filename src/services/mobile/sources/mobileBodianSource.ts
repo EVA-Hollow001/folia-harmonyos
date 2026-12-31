@@ -24,6 +24,14 @@ const getBridge = (): MobileBridge | undefined => (
 
 function decodeHtmlEntities(str: string): string {
     return str
+        .replace(/&#x([0-9a-f]+);/gi, (_, hex: string) => {
+            const code = parseInt(hex, 16);
+            return Number.isFinite(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '';
+        })
+        .replace(/&#(\d+);/g, (_, dec: string) => {
+            const code = parseInt(dec, 10);
+            return Number.isFinite(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '';
+        })
         .replace(/&nbsp;/gi, ' ')
         .replace(/&apos;|&#39;/gi, "'")
         .replace(/&quot;/gi, '"')
@@ -105,7 +113,7 @@ function resolveKuwoCoverUrl(item: Record<string, unknown>): string {
     return `https://img4.kuwo.cn/star/albumcover/${rel}`;
 }
 
-async function bdFetchJson(url: string): Promise<Record<string, unknown>> {
+async function bdFetchText(url: string): Promise<string> {
     const bridge = getBridge();
     if (!bridge?.httpFetch) throw new Error('foliaMobile.httpFetch unavailable');
     const resp = await bridge.httpFetch({
@@ -117,7 +125,20 @@ async function bdFetchJson(url: string): Promise<Record<string, unknown>> {
         },
         timeoutMs: 15000,
     });
-    return parseLooseJson(resp.body || '{}');
+    if (!resp || !resp.ok || resp.status >= 400) {
+        return '';
+    }
+    return resp.body || '';
+}
+
+async function bdFetchJson(url: string): Promise<Record<string, unknown>> {
+    const body = await bdFetchText(url);
+    if (!body) return {};
+    try {
+        return parseLooseJson(body);
+    } catch {
+        return {};
+    }
 }
 
 export function registerMobileBodianSource(): void {
@@ -141,39 +162,61 @@ export function registerMobileBodianSource(): void {
         normalizeSong: (raw: unknown) => raw as UnifiedSong,
         search: {
             searchSongs: async (keyword: string, options?: { limit?: number; offset?: number }) => {
-                const limit = options?.limit ?? 30;
-                const page = Math.floor((options?.offset ?? 0) / limit) + 1;
+                const limit = Math.max(1, Math.min(100, Number(options?.limit) || 30));
+                const offset = Math.max(0, Number(options?.offset) || 0);
+                const page = Math.floor(offset / limit) + 1;
                 const res = await bdFetchJson(`https://search.kuwo.cn/r.s?all=${encodeURIComponent(keyword)}&ft=music&rformat=json&encoding=utf8&rn=${limit}&pn=${page - 1}&vipver=1&client=kt`);
                 const rawList = Array.isArray(res.abslist) ? res.abslist as Array<Record<string, unknown>> : [];
                 const songs: SongResult[] = rawList.map(item => {
                     const rid = String(item.MUSICRID || '').replace(/^MUSIC_/, '');
+                    const title = decodeHtmlEntities(String(item.SONGNAME || item.NAME || ''));
+                    const artistName = decodeHtmlEntities(String(item.ARTIST || ''));
+                    const albumName = decodeHtmlEntities(String(item.ALBUM || '波点音乐'));
+                    const durationMs = Math.max(0, Number(item.DURATION ?? 0) || 0) * 1000;
+                    const coverUrl = resolveKuwoCoverUrl(item);
                     return {
                         id: `bodian:${rid}`,
-                        title: decodeHtmlEntities(String(item.SONGNAME || item.NAME || '')),
-                        artist: decodeHtmlEntities(String(item.ARTIST || '')),
-                        album: decodeHtmlEntities(String(item.ALBUM || '波点音乐')),
-                        duration: Number(item.DURATION ?? 0) * 1000,
-                        coverUrl: resolveKuwoCoverUrl(item),
+                        name: title || rid,
+                        artists: [{ id: `bodian-ar:${artistName || 'unknown'}`, name: artistName || '未知艺术家' }],
+                        album: { id: `bodian-al:${albumName || 'default'}`, name: albumName || '波点音乐', ...(coverUrl ? { coverUrl } : {}) },
+                        durationMs,
+                        sourceRef: { kind: 'online', providerId: BODIAN_ID, mediaId: rid },
+                        title,
+                        artist: artistName,
+                        duration: durationMs,
+                        coverUrl,
                         source: 'online',
                         providerId: BODIAN_ID,
                         sourceSongId: rid,
                         onlineSource: { providerId: BODIAN_ID, songId: rid },
                     } as unknown as SongResult;
                 }).filter(s => Boolean((s as unknown as { sourceSongId: string }).sourceSongId));
+                const total = Number(res.TOTAL ?? 0) || 0;
                 return {
                     items: songs,
-                    total: Number(res.TOTAL ?? songs.length),
-                    hasMore: songs.length >= limit,
-                    nextOffset: (options?.offset ?? 0) + songs.length,
+                    total: total || songs.length,
+                    hasMore: total > 0 ? (offset + songs.length) < total && songs.length > 0 : songs.length >= limit,
+                    nextOffset: offset + songs.length,
                 };
             },
         } as unknown as OnlineMusicProvider['search'],
         playback: {
             getAudioSource: async (song: SongResult) => {
                 const rid = String((song as unknown as { sourceSongId?: string }).sourceSongId || song.id).replace(/^bodian:/, '');
-                const res = await bdFetchJson(`https://antiserver.kuwo.cn/anti.s?type=convert_url3&rid=${encodeURIComponent(rid)}&format=mp3`);
-                const url = String(res.url || '');
-                return url.startsWith('http') ? { url, fetchedAt: Date.now(), quality: 'high' } : null;
+                const rawBody = (await bdFetchText(`https://antiserver.kuwo.cn/anti.s?type=convert_url3&rid=${encodeURIComponent(rid)}&format=mp3`)).trim();
+                let url = '';
+                if (/^https?:\/\//i.test(rawBody)) {
+                    url = rawBody;
+                } else if (rawBody) {
+                    try {
+                        const parsed = parseLooseJson(rawBody);
+                        url = String(parsed.url || '').trim();
+                    } catch {
+                        url = '';
+                    }
+                }
+                if (!/^https?:\/\//i.test(url)) return null;
+                return { url, fetchedAt: Date.now(), quality: 'high' };
             },
         } as unknown as OnlineMusicProvider['playback'],
     };

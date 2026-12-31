@@ -14,10 +14,12 @@ const MAX_CACHE = 32;
 let loadError = null;
 
 let hwCapsBridge = null;
+let hwCapsTried = false;
 let cachedHwCaps = null;
 
 function loadHwCapsBridge() {
-  if (hwCapsBridge) return hwCapsBridge;
+  if (hwCapsBridge || hwCapsTried) return hwCapsBridge;
+  hwCapsTried = true;
   try {
     const m = { exports: {} };
     process.dlopen(m, '/data/storage/el1/bundle/libs/arm64/libhwcaps_bridge.so');
@@ -81,29 +83,58 @@ function toRGBA(bgra, w, h) {
   return rgba;
 }
 
-function bgraToJpegB64(bgra, w, h) {
-  const rgba = Buffer.alloc(w * h * 4);
-  for (let i = 0; i < w * h * 4; i += 4) {
-    rgba[i] = bgra[i + 2];
-    rgba[i + 1] = bgra[i + 1];
-    rgba[i + 2] = bgra[i];
-    rgba[i + 3] = 255;
-  }
-  return 'data:image/jpeg;base64,' + nativeImage.createFromBitmap(rgba, { width: w, height: h }).toJPEG(92).toString('base64');
-}
-
-function readBody(req, limit = 24 * 1024 * 1024) {
+function readBody(req, limit = 24 * 1024 * 1024, timeoutMs = 30000) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
+    let settled = false;
+    const finish = (fn, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn(val);
+    };
+    const timer = setTimeout(() => {
+      try { req.destroy(); } catch (_) {}
+      finish(reject, new Error('request body timeout'));
+    }, timeoutMs);
+    if (timer.unref) timer.unref();
     req.on('data', (c) => {
       total += c.length;
-      if (total > limit) { req.destroy(); reject(new Error('body too large')); return; }
+      if (total > limit) {
+        try { req.destroy(); } catch (_) {}
+        finish(reject, new Error('body too large'));
+        return;
+      }
       chunks.push(c);
     });
-    req.on('end', () => resolve(Buffer.concat(chunks)));
-    req.on('error', reject);
+    req.on('end', () => finish(resolve, Buffer.concat(chunks)));
+    req.on('aborted', () => finish(reject, new Error('request aborted')));
+    req.on('error', (err) => finish(reject, err));
   });
+}
+
+function getPrimaryMainWindow() {
+  const { BrowserWindow } = require('electron');
+  const wins = BrowserWindow.getAllWindows().filter((w) => {
+    if (!w || w.isDestroyed()) return false;
+    const url = w.webContents.getURL() || '';
+    return url.includes('index.html') && !url.includes('remote=1') && !url.includes('perfCheck=1');
+  });
+  return wins[0] || null;
+}
+
+function writeFileAtomic(destPath, buf) {
+  const fs = require('fs');
+  const tmpPath = `${destPath}.tmp.${process.pid}.${Date.now()}`;
+  try {
+    fs.writeFileSync(tmpPath, buf);
+    fs.renameSync(tmpPath, destPath);
+    return true;
+  } catch (e) {
+    try { fs.unlinkSync(tmpPath); } catch (_) {}
+    return false;
+  }
 }
 
 async function upscaleUrl(rawUrl, reqMode) {
@@ -195,6 +226,9 @@ async function upscaleUrl(rawUrl, reqMode) {
 
 let server = null;
 let listenPort = 0;
+let kickTimer = null;
+let kickInterval = null;
+let quitHookInstalled = false;
 
 async function downloadCoverToFile(url, destPath) {
   try {
@@ -202,13 +236,11 @@ async function downloadCoverToFile(url, destPath) {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 12000);
     try {
-      const resp = await net.fetch(url, { signal: ctrl.signal, headers: { 'User-Agent': 'Folia-HarmonyOS/0.8.4' } });
+      const resp = await net.fetch(url, { signal: ctrl.signal, headers: { 'User-Agent': 'Folia-HarmonyOS/0.8.6' } });
       if (!resp.ok) return false;
       const buf = Buffer.from(await resp.arrayBuffer());
       if (buf.length <= 1024 || buf.length > 15 * 1024 * 1024) return false;
-      const fs = require('fs');
-      fs.writeFileSync(destPath, buf);
-      return true;
+      return writeFileAtomic(destPath, buf);
     } finally {
       clearTimeout(timer);
     }
@@ -258,13 +290,17 @@ function setupOfficialSnapshotBridge() {
       try {
         const s = global.__ohosRcSnapshot;
         if (s && s.__receivedAt && (Date.now() - s.__receivedAt) < 4000) return; // already streaming
-        const wins = BrowserWindow.getAllWindows().filter(w => w && !w.isDestroyed() && w.webContents.getURL().includes('index.html') && !w.webContents.getURL().includes('perfCheck=1'));
-        if (!wins.length) return;
-        wins[0].webContents.send('playback-sync-bridge-status-changed', { remoteControlOpen: true, discordPresenceEnabled: realDiscord });
+        const win = getPrimaryMainWindow();
+        if (!win) return;
+        win.webContents.send('playback-sync-bridge-status-changed', { remoteControlOpen: true, discordPresenceEnabled: realDiscord });
       } catch (e) {}
     };
-    setTimeout(kickPublish, 2500);
-    setInterval(kickPublish, 5000).unref();
+    if (kickTimer) clearTimeout(kickTimer);
+    if (kickInterval) clearInterval(kickInterval);
+    kickTimer = setTimeout(kickPublish, 2500);
+    if (kickTimer.unref) kickTimer.unref();
+    kickInterval = setInterval(kickPublish, 5000);
+    if (kickInterval.unref) kickInterval.unref();
   } catch (e) {
     console.warn('[ohos-av] setupOfficialSnapshotBridge err: ' + String(e));
   }
@@ -296,9 +332,8 @@ function startServer() {
           try {
             const nowT = Date.now();
             if (global.__coverUrlCache && nowT - global.__coverUrlCache.ts < 2000) { sendJ(global.__coverUrlCache.data); return; }
-            const { BrowserWindow } = require('electron');
-            const wins = BrowserWindow.getAllWindows().filter(w => w && !w.isDestroyed() && w.webContents.getURL().includes('index.html') && !w.webContents.getURL().includes('remote=1') && !w.webContents.getURL().includes('perfCheck=1'));
-            if (!wins.length) { sendJ({ url: '' }); return; }
+            const win = getPrimaryMainWindow();
+            if (!win) { sendJ({ url: '' }); return; }
             const js = `(function(){
               var imgs = Array.from(document.querySelectorAll('img'));
               var best = '', bestArea = 0;
@@ -314,7 +349,7 @@ function startServer() {
               }
               return best;
             })()`;
-            wins[0].webContents.executeJavaScript(js, true).then((url) => {
+            win.webContents.executeJavaScript(js, true).then((url) => {
               const data = { url: url || '' };
               global.__coverUrlCache = { ts: Date.now(), data };
               sendJ(data);
@@ -340,7 +375,7 @@ function startServer() {
                 console.info('[ohos-theme] synced HarmonyOS colorMode -> ' + m);
               }
             } else {
-              const w0 = BrowserWindow.getAllWindows().find(x => x && !x.isDestroyed() && x.webContents.getURL().includes('index.html'));
+              const w0 = getPrimaryMainWindow();
               if (w0 && nativeTheme.themeSource !== m) {
                 w0.webContents.executeJavaScript("localStorage.getItem('follow_system_theme') === 'true'", true)
                   .then((followFlag) => {
@@ -412,9 +447,8 @@ function startServer() {
             const validModes = ['cached', 'on', 'off'];
             const bridge = require('./ohos-mnn-bridge.cjs');
             const engineOk = bridge.status().bridgeLoaded;
-            const { BrowserWindow } = require('electron');
-            const wins = BrowserWindow.getAllWindows().filter(w => w && !w.isDestroyed() && w.webContents.getURL().includes('index.html') && !w.webContents.getURL().includes('perfCheck=1'));
-            if (!wins.length) { sendS({ ok: false, mode: 'on', engineOk }); return; }
+            const win = getPrimaryMainWindow();
+            if (!win) { sendS({ ok: false, mode: 'on', engineOk }); return; }
             const wantJson = JSON.stringify(validModes.includes(modeParam) ? modeParam : '');
             const js = `(async function(){
               var want = ${wantJson};
@@ -463,7 +497,7 @@ function startServer() {
               }
               return { mode: readMode() };
             })()`;
-            const r = await wins[0].webContents.executeJavaScript(js, true).catch(() => ({ mode: modeParam || 'on' }));
+            const r = await win.webContents.executeJavaScript(js, true).catch(() => ({ mode: modeParam || 'on' }));
             sendS({ ok: true, mode: (r && r.mode) || 'on', engineOk });
           } catch (e) {
             sendS({ ok: false, error: String((e && e.message) || e) });
@@ -571,8 +605,8 @@ function startServer() {
                 supported: supQ ? supQ.split(',').map(Number).filter(n => n > 0) : [],
               };
             }
-            const wins = BrowserWindow.getAllWindows().filter(w => w && !w.isDestroyed() && w.webContents.getURL().includes('index.html') && !w.webContents.getURL().includes('remote=1') && !w.webContents.getURL().includes('perfCheck=1'));
-            if (!wins.length) { sendJ({ title: 'Folia', artist: '', playing: false }); return; }
+            const win = getPrimaryMainWindow();
+            if (!win) { sendJ({ title: 'Folia', artist: '', playing: false }); return; }
             const rcRaw = global.__ohosRcSnapshot;
             const rcSafe = (rcRaw && rcRaw.__receivedAt && (Date.now() - rcRaw.__receivedAt) < 8000) ? rcRaw : null;
             const js = `(async function(){
@@ -782,14 +816,6 @@ function startServer() {
                   }
                 }
                 if (!out.title || out.title === 'Folia') out.title = document.title || 'Folia';
-                // Clean title so it never carries "-artist" suffix that overflows the card header
-                if (out.artist) {
-                  var suffixA = '-' + out.artist;
-                  var suffixB = ' - ' + out.artist;
-                  if (out.title.endsWith(suffixA)) out.title = out.title.slice(0, -suffixA.length).trim();
-                  else if (out.title.endsWith(suffixB)) out.title = out.title.slice(0, -suffixB.length).trim();
-                }
-                out.assetId = out.title + '|' + (out.artist || '') + '|' + Math.round(out.durationSec || 0);
                 // Normal playback speed (always positive for AVSession)
                 try {
                   var auds = Array.from(document.querySelectorAll('audio')).filter(function(a){ return a.playbackRate && a.playbackRate > 0.25 && a.playbackRate !== 1; });
@@ -835,7 +861,7 @@ function startServer() {
                 return out;
               } catch (e) { return { title: 'Folia', playing: false }; }
             })()`;
-            wins[0].webContents.executeJavaScript(js, true).then(async (snap) => {
+            win.webContents.executeJavaScript(js, true).then(async (snap) => {
               const sObj = snap || { title: 'Folia' };
               if (global.__ohosOpenRateSettingsFlag) {
                 global.__ohosOpenRateSettingsFlag = false;
@@ -871,18 +897,21 @@ function startServer() {
                     } else {
                       const commaIdx = sObj.coverUrl.indexOf(',');
                       if (commaIdx > 0) {
-                        const buf = Buffer.from(sObj.coverUrl.slice(commaIdx + 1), 'base64');
-                        if (buf.length > 256) {
-                          fs.writeFileSync(fPath, buf);
-                          sObj.coverPath = fPath;
-                          pruneCoverCache();
+                        const buf = Buffer.from(sObj.coverUrl.slice(commaIdx + 1).replace(/\s+/g, ''), 'base64');
+                        if (buf.length > 256 && buf.length <= 10 * 1024 * 1024) {
+                          if (writeFileAtomic(fPath, buf)) {
+                            sObj.coverPath = fPath;
+                            pruneCoverCache();
+                          }
                         }
                       }
                     }
                   } else if (sObj.coverUrl.startsWith('file://')) {
                     try {
                       const localP = decodeURIComponent(sObj.coverUrl.replace(/^file:\/\//, ''));
-                      if (fs.existsSync(localP) && fs.statSync(localP).size > 256) sObj.coverPath = localP;
+                      if (/\.(jpe?g|png|webp|bmp|gif|avif)$/i.test(localP) && fs.existsSync(localP) && fs.statSync(localP).size > 256) {
+                        sObj.coverPath = localP;
+                      }
                     } catch (e) {}
                   } else if (fs.existsSync(fPath) && fs.statSync(fPath).size > 1024) {
                     sObj.coverPath = fPath;
@@ -908,10 +937,8 @@ function startServer() {
           const speedVal = Math.max(0.25, Math.min(4, Number(u.searchParams.get('speed') || 1) || 1));
           let resultInfo = { ok: true };
           try {
-            const { BrowserWindow } = require('electron');
-            const wins = BrowserWindow.getAllWindows().filter(w => w && !w.isDestroyed() && w.webContents.getURL().includes('index.html') && !w.webContents.getURL().includes('remote=1') && !w.webContents.getURL().includes('perfCheck=1'));
-            if (wins.length) {
-              const win = wins[0];
+            const win = getPrimaryMainWindow();
+            if (win) {
               const directMap = { play: 'play', pause: 'pause', playNext: 'next', playPrevious: 'previous' };
               if (directMap[cmd]) {
                 win.webContents.send('remote-control-command', { type: directMap[cmd] });
@@ -1083,10 +1110,16 @@ function startServer() {
         if (u.pathname === '/upscale' && req.method === 'POST') {
           await readBody(req).catch(() => null); // drain body if any
           const rawUrl = u.searchParams.get('url') || '';
+          if (!/^https?:\/\//i.test(rawUrl)) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: 'only http/https image URLs allowed' }));
+            return;
+          }
           const mode = u.searchParams.get('mode') || 'auto';
           const out = await upscaleUrl(rawUrl, mode);
+          const { jpegBuf: _omitBuf, ...jsonOut } = out;
           res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify(out));
+          res.end(JSON.stringify(jsonOut));
           console.info(`[ohos-gpu] [XEG-SR] upscaled ${out.inW}x${out.inH} -> ${out.width}x${out.height} via ${out.mode} in ${out.ms.toFixed(1)}ms`);
           return;
         }
@@ -1099,7 +1132,7 @@ function startServer() {
         res.writeHead(404); res.end('not found');
       } catch (e) {
         console.warn('[ohos-gpu] [XEG-SR] error: ' + String(e && e.message || e));
-        if (!res.headersSent) res.writeHead(200, { 'Content-Type': 'application/json' });
+        if (!res.headersSent) res.writeHead(500, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: false, error: String(e && e.message || e) }));
       }
     });
@@ -1107,6 +1140,17 @@ function startServer() {
     s.listen(port, '127.0.0.1', () => {
       server = s;
       listenPort = port;
+      if (!quitHookInstalled && app && typeof app.once === 'function') {
+        quitHookInstalled = true;
+        app.once('before-quit', () => {
+          if (kickTimer) { clearTimeout(kickTimer); kickTimer = null; }
+          if (kickInterval) { clearInterval(kickInterval); kickInterval = null; }
+          if (server) {
+            try { server.close(); } catch (_) {}
+            server = null;
+          }
+        });
+      }
       loadBridge();
       setTimeout(() => probeHwCaps(true), 4000);
       setupOfficialSnapshotBridge();

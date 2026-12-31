@@ -1,5 +1,7 @@
 import { avSession } from '@kit.AVSessionKit';
-import { common } from '@kit.AbilityKit';
+import { common, wantAgent, WantAgent } from '@kit.AbilityKit';
+import { audio } from '@kit.AudioKit';
+import { http } from '@kit.NetworkKit';
 import { image } from '@kit.ImageKit';
 import { util } from '@kit.ArkTS';
 import { BusinessError } from '@kit.BasicServicesKit';
@@ -10,13 +12,40 @@ export interface AvSessionPayload {
   artist?: string;
   album?: string;
   coverUrl?: string;
+  lyric?: string;
+  singleLyricText?: string;
   durationMs?: number;
   positionMs?: number;
   playing?: boolean;
   favorite?: boolean;
+  loopMode?: string;
+  speed?: number;
+  hasPrev?: boolean;
+  hasNext?: boolean;
 }
 
 export type AvSessionEventHandler = (event: string, dataJson: string) => void;
+
+const MAX_LYRIC_LENGTH = 65536;
+const MAX_SINGLE_LYRIC_LENGTH = 80;
+
+function mapLoopMode(mode: string | undefined): avSession.LoopMode {
+  if (mode === 'one' || mode === 'single') return avSession.LoopMode.LOOP_MODE_SINGLE;
+  if (mode === 'all' || mode === 'list') return avSession.LoopMode.LOOP_MODE_LIST;
+  return avSession.LoopMode.LOOP_MODE_SEQUENCE;
+}
+
+function clampSingleLyric(text: string | undefined): string {
+  if (!text) return '';
+  const cleaned = text.replace(/[\r\n]+/g, ' ').trim();
+  return cleaned.length > MAX_SINGLE_LYRIC_LENGTH ? cleaned.substring(0, MAX_SINGLE_LYRIC_LENGTH) : cleaned;
+}
+
+function clampLrc(text: string | undefined): string {
+  if (!text) return '';
+  const trimmed = text.trim();
+  return trimmed.length > MAX_LYRIC_LENGTH ? trimmed.substring(0, MAX_LYRIC_LENGTH) : trimmed;
+}
 
 export class AvSessionManager {
   private session: avSession.AVSession | null = null;
@@ -24,8 +53,19 @@ export class AvSessionManager {
   private context: common.UIAbilityContext | null = null;
   private onEvent: AvSessionEventHandler | null = null;
   private currentAssetId: string = 'folia_track';
-  private lastMetaKey: string = '';
+  private lastBaseMetaKey: string = '';
+  private lastSingleLyric: string = '';
+  private lastCoverKey: string = '';
+  private lastCoverUrlForFallback: string = '';
   private lastPixelMap: image.PixelMap | null = null;
+  private audioSessionActivated: boolean = false;
+  private lastPlaying: boolean | null = null;
+  private lastFav: boolean | null = null;
+  private lastLoop: avSession.LoopMode | null = null;
+  private lastSpeed: number = -1;
+  private lastPosMs: number = -1;
+  private lastDurationMs: number = -1;
+  private lastPushAtMs: number = 0;
   private base64Helper: util.Base64Helper = new util.Base64Helper();
 
   init(context: common.UIAbilityContext, onEvent: AvSessionEventHandler): void {
@@ -45,15 +85,9 @@ export class AvSessionManager {
     }
   }
 
-  private async decodeDataUrlToPixelMap(dataUrl: string): Promise<image.PixelMap | null> {
-    const commaIdx = dataUrl.indexOf(',');
-    if (commaIdx < 0) return null;
-    const b64 = dataUrl.substring(commaIdx + 1).trim();
-    if (!b64) return null;
+  private async decodeBytesToPixelMap(ab: ArrayBuffer): Promise<image.PixelMap | null> {
     let imgSource: image.ImageSource | null = null;
     try {
-      const rawBytes = this.base64Helper.decodeSync(b64);
-      const ab = rawBytes.buffer.slice(rawBytes.byteOffset, rawBytes.byteOffset + rawBytes.byteLength);
       imgSource = image.createImageSource(ab);
       const pm = await imgSource.createPixelMap({
         desiredSize: { width: 256, height: 256 },
@@ -69,6 +103,62 @@ export class AvSessionManager {
           // ignore
         }
       }
+    }
+  }
+
+  private async decodeDataUrlToPixelMap(dataUrl: string): Promise<image.PixelMap | null> {
+    const commaIdx = dataUrl.indexOf(',');
+    if (commaIdx < 0) return null;
+    const b64 = dataUrl.substring(commaIdx + 1).replace(/\s+/g, '');
+    if (!b64) return null;
+    try {
+      const rawBytes = this.base64Helper.decodeSync(b64);
+      const ab = rawBytes.buffer.slice(rawBytes.byteOffset, rawBytes.byteOffset + rawBytes.byteLength);
+      return await this.decodeBytesToPixelMap(ab);
+    } catch {
+      return null;
+    }
+  }
+
+  private async fetchCoverToPixelMap(url: string): Promise<image.PixelMap | null> {
+    const req = http.createHttp();
+    try {
+      const res = await req.request(url, {
+        method: http.RequestMethod.GET,
+        expectDataType: http.HttpDataType.ARRAY_BUFFER,
+        connectTimeout: 5000,
+        readTimeout: 6000,
+        maxLimit: 8 * 1024 * 1024,
+        header: {
+          'User-Agent': 'Folia-HarmonyOS/0.8.6',
+        },
+      });
+      if (res.responseCode >= 200 && res.responseCode < 300 && res.result instanceof ArrayBuffer) {
+        if (res.result.byteLength > 256) {
+          return await this.decodeBytesToPixelMap(res.result);
+        }
+      }
+      return null;
+    } catch {
+      return null;
+    } finally {
+      req.destroy();
+    }
+  }
+
+  private async ensureAudioSessionActivated(): Promise<void> {
+    if (this.audioSessionActivated) return;
+    if (!canIUse('SystemCapability.Multimedia.Audio.Core')) return;
+    try {
+      const sessionMgr = audio.getAudioManager().getSessionManager();
+      const strategy: audio.AudioSessionStrategy = {
+        concurrencyMode: audio.AudioConcurrencyMode.CONCURRENCY_MIX_WITH_OTHERS,
+      };
+      await sessionMgr.activateAudioSession(strategy);
+      this.audioSessionActivated = true;
+    } catch (err) {
+      const e = err as BusinessError;
+      console.warn(`[FoliaAVSession] activateAudioSession warn: ${e?.code} ${e?.message}`);
     }
   }
 
@@ -101,7 +191,46 @@ export class AvSessionManager {
         s.on('toggleFavorite', (assetId: string) => {
           if (this.onEvent) this.onEvent('toggleFavorite', JSON.stringify({ assetId }));
         });
-        await s.setExtras({ 'requireAbilityList': ['url-cast'] });
+        s.on('setLoopMode', (mode: avSession.LoopMode) => {
+          if (this.onEvent) this.onEvent('setLoopMode', JSON.stringify({ loopMode: mode }));
+        });
+        s.on('setTargetLoopMode', (mode: avSession.LoopMode) => {
+          if (this.onEvent) this.onEvent('setLoopMode', JSON.stringify({ loopMode: mode }));
+        });
+        s.on('fastForward', (time?: number) => {
+          const step = typeof time === 'number' && Number.isFinite(time) && time > 0 ? time : 15;
+          if (this.onEvent) this.onEvent('fastForward', JSON.stringify({ time: step }));
+        });
+        s.on('rewind', (time?: number) => {
+          const step = typeof time === 'number' && Number.isFinite(time) && time > 0 ? time : 15;
+          if (this.onEvent) this.onEvent('rewind', JSON.stringify({ time: step }));
+        });
+        s.on('setSpeed', (speed: number) => {
+          if (this.onEvent) this.onEvent('setSpeed', JSON.stringify({ speed }));
+        });
+
+        try {
+          const wantInfo: wantAgent.WantAgentInfo = {
+            wants: [{
+              bundleName: this.context.abilityInfo.bundleName,
+              abilityName: this.context.abilityInfo.name,
+            }],
+            actionType: wantAgent.OperationType.START_ABILITY,
+            requestCode: 0,
+            actionFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG],
+          };
+          const agent: WantAgent = await wantAgent.getWantAgent(wantInfo);
+          await s.setLaunchAbility(agent);
+        } catch (launchErr) {
+          const le = launchErr as BusinessError;
+          console.warn(`[FoliaAVSession] setLaunchAbility warn: ${le?.code} ${le?.message}`);
+        }
+
+        try {
+          await s.setExtras({ 'requireAbilityList': ['url-cast'] });
+        } catch {
+          // ignore
+        }
         await s.activate();
         this.session = s;
         return s;
@@ -120,55 +249,138 @@ export class AvSessionManager {
     const s = await this.ensureSession();
     if (!s) return false;
     try {
+      const isPlaying = payload.playing === true;
+      if (isPlaying) {
+        await this.ensureAudioSessionActivated();
+      }
+
       if (payload.title) {
         this.currentAssetId = payload.assetId ?? payload.title;
         const durMs = Math.max(0, Math.floor(payload.durationMs ?? 0));
         const rawCover = payload.coverUrl ?? '';
         const lowerCover = rawCover.toLowerCase();
-        const isPublicHttpCover = (lowerCover.startsWith('http://') || lowerCover.startsWith('https://'))
-          && lowerCover.indexOf('folia.local') < 0
+        const isHttpCover = (lowerCover.startsWith('http://') || lowerCover.startsWith('https://'))
+          && lowerCover.indexOf('folia.local') < 0;
+        const isPublicHttpCover = isHttpCover
           && lowerCover.indexOf('127.0.0.1') < 0
           && lowerCover.indexOf('localhost') < 0;
         const isDataCover = lowerCover.startsWith('data:image/') && lowerCover.indexOf(';base64,') > 0;
-        const coverKey = isPublicHttpCover
+        const coverKey = isHttpCover
           ? rawCover
           : (isDataCover ? `data:${rawCover.length}:${rawCover.substring(rawCover.length - 16)}` : '');
-        const metaKey = `${payload.title}|${payload.artist ?? ''}|${payload.album ?? ''}|${coverKey}|${durMs}`;
-        if (metaKey !== this.lastMetaKey) {
+
+        const lrc = clampLrc(payload.lyric);
+        const lrcSig = lrc.length > 0 ? `${lrc.length}:${lrc.substring(0, 24)}` : '';
+        const singleLyric = clampSingleLyric(payload.singleLyricText);
+        const hasPrev = payload.hasPrev !== false;
+        const hasNext = payload.hasNext !== false;
+
+        const baseMetaKey = `${this.currentAssetId}|${payload.title}|${payload.artist ?? ''}|${payload.album ?? ''}|${coverKey}|${durMs}|${lrcSig}|${hasPrev ? 1 : 0}|${hasNext ? 1 : 0}`;
+        const metaChanged = baseMetaKey !== this.lastBaseMetaKey || singleLyric !== this.lastSingleLyric;
+
+        if (metaChanged) {
+          let newPmToRelease: image.PixelMap | null = null;
+          let mediaImageValue: image.PixelMap | string | undefined = undefined;
+
+          if (coverKey !== this.lastCoverKey) {
+            let decoded: image.PixelMap | null = null;
+            if (isDataCover) {
+              decoded = await this.decodeDataUrlToPixelMap(rawCover);
+            } else if (isHttpCover) {
+              decoded = await this.fetchCoverToPixelMap(rawCover);
+            }
+            newPmToRelease = this.lastPixelMap;
+            this.lastPixelMap = decoded;
+            this.lastCoverKey = coverKey;
+            this.lastCoverUrlForFallback = (!decoded && isPublicHttpCover) ? rawCover : '';
+          }
+
+          if (this.lastPixelMap) {
+            mediaImageValue = this.lastPixelMap;
+          } else if (this.lastCoverUrlForFallback) {
+            mediaImageValue = this.lastCoverUrlForFallback;
+          }
+
           const meta: avSession.AVMetadata = {
             assetId: this.currentAssetId,
             title: payload.title,
             artist: payload.artist ?? '',
             album: payload.album ?? '',
             duration: durMs,
+            filter: avSession.ProtocolType.TYPE_CAST_PLUS_AUDIO,
           };
-          let newPm: image.PixelMap | null = null;
-          if (isPublicHttpCover) {
-            meta.mediaImage = rawCover;
-          } else if (isDataCover) {
-            newPm = await this.decodeDataUrlToPixelMap(rawCover);
-            if (newPm) {
-              meta.mediaImage = newPm;
+          if (mediaImageValue !== undefined) {
+            meta.mediaImage = mediaImageValue;
+          }
+          if (lrc.length > 0) {
+            meta.lyric = lrc;
+          }
+          if (singleLyric.length > 0) {
+            meta.singleLyricText = singleLyric;
+          }
+          if (hasPrev) {
+            meta.previousAssetId = 'prev_track';
+          }
+          if (hasNext) {
+            meta.nextAssetId = 'next_track';
+          }
+
+          await s.setAVMetadata(meta);
+          if (newPmToRelease) {
+            try {
+              await newPmToRelease.release();
+            } catch {
+              // ignore
             }
           }
-          await s.setAVMetadata(meta);
-          await this.releaseLastPixelMap();
-          this.lastPixelMap = newPm;
-          this.lastMetaKey = metaKey;
+          this.lastBaseMetaKey = baseMetaKey;
+          this.lastSingleLyric = singleLyric;
         }
       }
 
-      const state: avSession.AVPlaybackState = {
-        state: payload.playing ? avSession.PlaybackState.PLAYBACK_STATE_PLAY : avSession.PlaybackState.PLAYBACK_STATE_PAUSE,
-        speed: payload.playing ? 1.0 : 0.0,
-        position: {
-          elapsedTime: Math.max(0, Math.floor(payload.positionMs ?? 0)),
-          updateTime: Date.now(),
-        },
-        duration: Math.max(0, Math.floor(payload.durationMs ?? 0)),
-        isFavorite: payload.favorite === true,
-      };
-      await s.setAVPlaybackState(state);
+      const nowMs = Date.now();
+      const curPosMs = Math.max(0, Math.floor(payload.positionMs ?? 0));
+      const curDurMs = Math.max(0, Math.floor(payload.durationMs ?? 0));
+      const isFav = payload.favorite === true;
+      const loopMode = mapLoopMode(payload.loopMode);
+      const speedVal = isPlaying
+        ? (typeof payload.speed === 'number' && Number.isFinite(payload.speed) && payload.speed > 0 ? payload.speed : 1.0)
+        : 0.0;
+
+      const discreteChanged = isPlaying !== this.lastPlaying
+        || isFav !== this.lastFav
+        || loopMode !== this.lastLoop
+        || Math.abs(speedVal - this.lastSpeed) > 0.01
+        || curDurMs !== this.lastDurationMs;
+
+      const elapsedSincePush = this.lastPushAtMs > 0 ? Math.max(0, nowMs - this.lastPushAtMs) : 0;
+      const expectedPosMs = (this.lastPlaying === true && this.lastPosMs >= 0)
+        ? this.lastPosMs + elapsedSincePush * (this.lastSpeed > 0 ? this.lastSpeed : 1.0)
+        : this.lastPosMs;
+      const positionDrifted = this.lastPosMs < 0 || Math.abs(curPosMs - expectedPosMs) > 1500;
+      const heartbeatDue = this.lastPushAtMs === 0 || (nowMs - this.lastPushAtMs) > 5000;
+
+      if (discreteChanged || positionDrifted || heartbeatDue) {
+        const state: avSession.AVPlaybackState = {
+          state: isPlaying ? avSession.PlaybackState.PLAYBACK_STATE_PLAY : avSession.PlaybackState.PLAYBACK_STATE_PAUSE,
+          speed: speedVal,
+          position: {
+            elapsedTime: curPosMs,
+            updateTime: nowMs,
+          },
+          duration: curDurMs,
+          isFavorite: isFav,
+          loopMode,
+        };
+        await s.setAVPlaybackState(state);
+        this.lastPlaying = isPlaying;
+        this.lastFav = isFav;
+        this.lastLoop = loopMode;
+        this.lastSpeed = speedVal;
+        this.lastPosMs = curPosMs;
+        this.lastDurationMs = curDurMs;
+        this.lastPushAtMs = nowMs;
+      }
       return true;
     } catch (err) {
       const e = err as BusinessError;
@@ -187,7 +399,17 @@ export class AvSessionManager {
     }
     const s = this.session;
     this.session = null;
-    this.lastMetaKey = '';
+    this.lastBaseMetaKey = '';
+    this.lastSingleLyric = '';
+    this.lastCoverKey = '';
+    this.lastCoverUrlForFallback = '';
+    this.lastPlaying = null;
+    this.lastFav = null;
+    this.lastLoop = null;
+    this.lastSpeed = -1;
+    this.lastPosMs = -1;
+    this.lastDurationMs = -1;
+    this.lastPushAtMs = 0;
     if (s) {
       try { s.off('play'); } catch { /* ignore */ }
       try { s.off('pause'); } catch { /* ignore */ }
@@ -196,11 +418,27 @@ export class AvSessionManager {
       try { s.off('playPrevious'); } catch { /* ignore */ }
       try { s.off('seek'); } catch { /* ignore */ }
       try { s.off('toggleFavorite'); } catch { /* ignore */ }
+      try { s.off('setLoopMode'); } catch { /* ignore */ }
+      try { s.off('setTargetLoopMode'); } catch { /* ignore */ }
+      try { s.off('fastForward'); } catch { /* ignore */ }
+      try { s.off('rewind'); } catch { /* ignore */ }
+      try { s.off('setSpeed'); } catch { /* ignore */ }
       try {
         await s.deactivate();
         await s.destroy();
       } catch {
         // ignore
+      }
+    }
+    if (this.audioSessionActivated) {
+      this.audioSessionActivated = false;
+      if (canIUse('SystemCapability.Multimedia.Audio.Core')) {
+        try {
+          const sessionMgr = audio.getAudioManager().getSessionManager();
+          await sessionMgr.deactivateAudioSession();
+        } catch {
+          // ignore
+        }
       }
     }
     await this.releaseLastPixelMap();

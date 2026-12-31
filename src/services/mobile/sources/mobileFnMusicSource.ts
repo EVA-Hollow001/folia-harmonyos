@@ -289,12 +289,21 @@ function mapTrack(t: Record<string, unknown>, baseUrl: string): SongResult {
     const guid = String(t.guid || t.id || '');
     const coverId = String(t.coverId || t.albumCoverId || '');
     const pic = coverId && baseUrl ? `${baseUrl}/music/api/v1/static/cover?coverId=${encodeURIComponent(coverId)}` : '';
+    const title = String(t.title || t.name || '未知曲目');
+    const artistName = String(t.artistName || t.artist || '未知艺术家');
+    const albumName = String(t.albumTitle || t.album || '飞牛音乐');
+    const rawDur = Number(t.duration ?? 0) || 0;
+    const durationMs = Math.max(0, rawDur * (rawDur < 86400 ? 1000 : 1));
     return {
         id: `fnmusic:${guid}`,
-        title: String(t.title || t.name || '未知曲目'),
-        artist: String(t.artistName || t.artist || '未知艺术家'),
-        album: String(t.albumTitle || t.album || '飞牛音乐'),
-        duration: Number(t.duration ?? 0) * (Number(t.duration ?? 0) < 86400 ? 1000 : 1),
+        name: title,
+        artists: [{ id: `fnmusic-ar:${artistName}`, name: artistName }],
+        album: { id: `fnmusic-al:${albumName}`, name: albumName, ...(pic ? { coverUrl: pic } : {}) },
+        durationMs,
+        sourceRef: { kind: 'online', providerId: FNMUSIC_ID, mediaId: guid },
+        title,
+        artist: artistName,
+        duration: durationMs,
         coverUrl: pic,
         picUrl: pic,
         source: 'online',

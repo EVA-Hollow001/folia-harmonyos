@@ -138,7 +138,7 @@ const applySpectrumSourceNow = (source: HifiTrackSource) => {
     const mobileBridge = typeof window !== 'undefined'
         ? (window as unknown as { foliaMobile?: { registerHifiProxy?: (url: string, headers?: Record<string, string>) => Promise<{ proxyUrl?: string }> } }).foliaMobile
         : undefined;
-    if (mobileBridge?.registerHifiProxy && /^https:\/\//i.test(source.streamUrl)) {
+    if (mobileBridge?.registerHifiProxy && /^https?:\/\//i.test(source.streamUrl)) {
         const headers = (source as { headers?: Record<string, string> }).headers;
         void mobileBridge.registerHifiProxy(source.streamUrl, headers).then((res) => {
             if (currentIdentity !== identity) return;
@@ -157,6 +157,10 @@ const applySpectrumSourceNow = (source: HifiTrackSource) => {
 
 /** 起播/无缝换曲/冷启动接管时换上当前 HiFi 音轨的旁路源；手机端暂停恢复时延迟到首次播放才注册代理并加载，消灭冷启动 -2 ERR_FAILED。 */
 export const setHifiSpectrumSource = (source: HifiTrackSource) => {
+    const identity = source.kind === 'local' ? source.file : source.streamUrl;
+    if (isMobileHost() && identity !== currentIdentity) {
+        mobileTapErrorUntil = 0;
+    }
     if (isMobileHost() && performance.now() < mobileTapErrorUntil) return;
     if (isMobileHost() && lastPaused) {
         pendingMobileSource = source;
@@ -254,6 +258,10 @@ export const frameHifiSpectrum = (positionSec: number, paused: boolean): HifiSpe
     const el = audioEl;
     const an = analyser;
     const now = performance.now();
+
+    if (isExclusiveOutput() && el && !el.paused) {
+        try { el.pause(); } catch { /* noop */ }
+    }
 
     if (el && an && !isExclusiveOutput()) {
         try {

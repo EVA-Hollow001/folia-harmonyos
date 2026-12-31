@@ -196,7 +196,7 @@ export class NetProxyService {
       const upperMethod = (req.method ?? 'GET').toUpperCase();
       if (upperMethod !== 'GET' && upperMethod !== 'HEAD') {
         if (req.bodyBase64 !== undefined && req.bodyBase64.length > 0) {
-          const rawBytes = this.base64Helper.decodeSync(req.bodyBase64);
+          const rawBytes = this.base64Helper.decodeSync(req.bodyBase64.replace(/\s+/g, ''));
           options.extraData = rawBytes.buffer.slice(rawBytes.byteOffset, rawBytes.byteOffset + rawBytes.byteLength);
         } else if (req.body !== undefined && req.body.length > 0) {
           options.extraData = req.body;

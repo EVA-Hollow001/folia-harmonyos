@@ -1,4 +1,4 @@
-import React, { useId } from 'react';
+import React, { useEffect, useId } from 'react';
 import { motion } from 'framer-motion';
 import { kitTransition, useKitReducedMotion } from '../../modal/settings/kit/motion';
 import { Tooltip } from '../../modal/settings/kit/Tooltip';
@@ -54,6 +54,22 @@ export const Segments = <T extends string>({ value, options, onChange, size = 'm
             if (nextVal !== undefined && nextVal !== value) onChange(nextVal);
         },
     });
+    // 当 Tab 超出宽度横向溢出时，自动把当前选中项滑入可见区
+    useEffect(() => {
+        const container = stripRef.current;
+        if (!container || container.scrollWidth <= container.clientWidth + 2) return;
+        const buttons = container.querySelectorAll<HTMLButtonElement>('button[data-segment-value]');
+        for (let i = 0; i < buttons.length; i += 1) {
+            if (buttons[i].dataset.segmentValue === value) {
+                buttons[i].scrollIntoView({
+                    behavior: reduced ? 'auto' : 'smooth',
+                    inline: 'nearest',
+                    block: 'nearest',
+                });
+                break;
+            }
+        }
+    }, [reduced, stripRef, value]);
     // Where some options show only an icon, they share the room and the named ones take what they need.
     const hasIconOnly = options.some(option => option.iconOnly);
 
@@ -62,15 +78,15 @@ export const Segments = <T extends string>({ value, options, onChange, size = 'm
             ref={stripRef}
             {...stripHandlers}
             role="group"
-            className={`ohos-immersive-strip ohos-immersive-clip ${fill ? 'flex w-full' : 'inline-flex'} bg-[var(--st-fill)] p-0.5 ${look.box}`}
+            className={`ohos-immersive-strip ohos-immersive-clip ${fill ? 'flex w-full' : 'inline-flex'} overflow-x-auto hide-scrollbar bg-[var(--st-fill)] p-0.5 ${look.box}`}
         >
             {options.map((option) => {
                 const selected = option.value === value;
                 const share = !fill
                     ? `shrink-0${option.iconOnly ? ' w-[30px]' : ''}`
                     : option.iconOnly
-                        ? 'min-w-0 flex-[1_1_36px]'
-                        : `min-w-0 ${hasIconOnly ? 'flex-[0_1_auto]' : 'flex-[1_1_auto]'}`;
+                        ? 'min-w-[34px] flex-[1_0_34px]'
+                        : (hasIconOnly ? 'shrink-0' : 'min-w-0 flex-[1_1_auto]');
                 return (
                     <Tooltip key={option.value} text={option.tip ?? (option.iconOnly ? option.label : undefined)} className={`relative z-10 flex ${share}`}>
                         <button

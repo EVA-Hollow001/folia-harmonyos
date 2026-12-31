@@ -69,6 +69,13 @@ function extractMobileLocalAudioId(req: HifiLoadRequest): string | null {
     if (req.songKey.startsWith('mobile-local:')) {
         return req.songKey.slice('mobile-local:'.length);
     }
+    const sk = req.source.sourceKey || '';
+    if (sk.startsWith('local:mobile-local:')) {
+        return sk.slice('local:mobile-local:'.length);
+    }
+    if (sk.startsWith('mobile-local:')) {
+        return sk.slice('mobile-local:'.length);
+    }
     return null;
 }
 
@@ -96,7 +103,7 @@ export function getMobileHifiApi(): HifiApi | undefined {
                 dsdMode: cfg.dsdMode,
                 softwareVolume: cfg.softwareVolume,
                 // cfg.volume 已经是 0–100，严禁再乘 100
-                volume: Number.isFinite(cfg.volume) ? cfg.volume : 100,
+                volume: Number.isFinite(cfg.volume) ? Math.max(0, Math.min(100, cfg.volume)) : 100,
                 muted: cfg.muted,
                 replayGainMode: cfg.replayGainMode ?? 'off',
                 replayGainDb: cfg.replayGainDb ?? 0,
@@ -160,6 +167,9 @@ export function getMobileHifiApi(): HifiApi | undefined {
             exclusive: false,
             spdif: null,
             volume: 100,
+            replayGainMode: 'off',
+            replayGainDb: 0,
+            replayGainBackend: 'off',
             track: null,
             next: null,
             errorCode: null,

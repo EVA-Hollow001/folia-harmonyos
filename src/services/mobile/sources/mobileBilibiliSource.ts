@@ -99,20 +99,29 @@ async function biliFetchJson(url: string): Promise<Record<string, unknown>> {
 
 let cachedWbiKey = '';
 let cachedWbiAt = 0;
+let wbiPromise: Promise<string> | null = null;
 
 async function getWbiMixinKey(): Promise<string> {
     if (cachedWbiKey && Date.now() - cachedWbiAt < 3600_000) return cachedWbiKey;
-    const nav = await biliFetchJson('https://api.bilibili.com/x/web-interface/nav');
-    const wbi = ((nav.data as Record<string, unknown> | undefined)?.wbi_img as Record<string, unknown> | undefined) ?? {};
-    const imgUrl = String(wbi.img_url || '');
-    const subUrl = String(wbi.sub_url || '');
-    const imgKey = imgUrl.slice(imgUrl.lastIndexOf('/') + 1, imgUrl.lastIndexOf('.'));
-    const subKey = subUrl.slice(subUrl.lastIndexOf('/') + 1, subUrl.lastIndexOf('.'));
-    if (!imgKey || !subKey) return '';
-    const orig = imgKey + subKey;
-    cachedWbiKey = MIXIN_KEY_ENC_TAB.map(n => orig[n] ?? '').join('').slice(0, 32);
-    cachedWbiAt = Date.now();
-    return cachedWbiKey;
+    if (wbiPromise) return wbiPromise;
+    wbiPromise = (async () => {
+        try {
+            const nav = await biliFetchJson('https://api.bilibili.com/x/web-interface/nav');
+            const wbi = ((nav.data as Record<string, unknown> | undefined)?.wbi_img as Record<string, unknown> | undefined) ?? {};
+            const imgUrl = String(wbi.img_url || '');
+            const subUrl = String(wbi.sub_url || '');
+            const imgKey = imgUrl.slice(imgUrl.lastIndexOf('/') + 1, imgUrl.lastIndexOf('.'));
+            const subKey = subUrl.slice(subUrl.lastIndexOf('/') + 1, subUrl.lastIndexOf('.'));
+            if (!imgKey || !subKey) return '';
+            const orig = imgKey + subKey;
+            cachedWbiKey = MIXIN_KEY_ENC_TAB.map(n => orig[n] ?? '').join('').slice(0, 32);
+            cachedWbiAt = Date.now();
+            return cachedWbiKey;
+        } finally {
+            wbiPromise = null;
+        }
+    })();
+    return wbiPromise;
 }
 
 async function signWbi(params: Record<string, string | number>): Promise<string> {
@@ -132,14 +141,31 @@ async function signWbi(params: Record<string, string | number>): Promise<string>
 }
 
 function stripTags(html: string): string {
-    return html.replace(/<[^>]+>/g, '').replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;/g, "'");
+    return html
+        .replace(/<[^>]+>/g, '')
+        .replace(/&#x([0-9a-f]+);/gi, (_, hex: string) => {
+            const code = parseInt(hex, 16);
+            return Number.isFinite(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '';
+        })
+        .replace(/&#(\d+);/g, (_, dec: string) => {
+            const code = parseInt(dec, 10);
+            return Number.isFinite(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '';
+        })
+        .replace(/&nbsp;/gi, ' ')
+        .replace(/&lt;/gi, '<')
+        .replace(/&gt;/gi, '>')
+        .replace(/&apos;|&#39;/gi, "'")
+        .replace(/&quot;/gi, '"')
+        .replace(/&amp;/gi, '&');
 }
 
 function parseDurationSec(dur: string | number | undefined): number {
-    if (typeof dur === 'number') return dur;
-    const parts = String(dur || '').split(':').map(Number).filter(n => Number.isFinite(n));
+    if (typeof dur === 'number') return Number.isFinite(dur) && dur > 0 ? dur : 0;
+    const parts = String(dur || '').split(':').map(s => s.trim()).filter(Boolean).map(Number);
+    if (parts.some(n => !Number.isFinite(n) || n < 0)) return 0;
     if (parts.length === 2) return parts[0] * 60 + parts[1];
     if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+    if (parts.length === 1) return parts[0];
     return 0;
 }
 
@@ -166,8 +192,12 @@ export async function biliPollQr(qrcodeKey: string): Promise<{ code: number; mes
 }
 
 export async function biliLogout(): Promise<void> {
+    cachedWbiKey = '';
+    cachedWbiAt = 0;
     clearDomainCookies(BILI_COOKIE_DOMAIN);
 }
+
+const upgradeHttpUrl = (url: string): string => (url.startsWith('http://') ? `https://${url.slice(7)}` : url);
 
 export async function biliGetAudioUrl(bvid: string): Promise<string | null> {
     const view = await biliFetchJson(`https://api.bilibili.com/x/web-interface/view?bvid=${encodeURIComponent(bvid)}`);
@@ -180,15 +210,15 @@ export async function biliGetAudioUrl(bvid: string): Promise<string | null> {
     const dash = (playData.dash as Record<string, unknown> | undefined) ?? {};
     const flacAudio = ((dash.flac as Record<string, unknown> | undefined)?.audio as { baseUrl?: string; base_url?: string } | undefined);
     const flacUrl = flacAudio?.baseUrl || flacAudio?.base_url || '';
-    if (flacUrl) return flacUrl;
+    if (flacUrl) return upgradeHttpUrl(flacUrl);
     const audios = Array.isArray(dash.audio) ? dash.audio as Array<{ baseUrl?: string; base_url?: string; bandwidth?: number }> : [];
     if (audios.length > 0) {
         audios.sort((a, b) => Number(b.bandwidth ?? 0) - Number(a.bandwidth ?? 0));
         const dashUrl = audios[0].baseUrl || audios[0].base_url || '';
-        if (dashUrl) return dashUrl;
+        if (dashUrl) return upgradeHttpUrl(dashUrl);
     }
     const durl = Array.isArray(playData.durl) ? playData.durl as Array<{ url?: string }> : [];
-    return durl[0]?.url || null;
+    return durl[0]?.url ? upgradeHttpUrl(durl[0].url) : null;
 }
 
 export function registerMobileBilibiliSource(): void {
@@ -233,7 +263,9 @@ export function registerMobileBilibiliSource(): void {
         } as unknown as OnlineMusicProvider['auth'],
         search: {
             searchSongs: async (keyword: string, options?: { limit?: number; offset?: number }) => {
-                const page = Math.floor((options?.offset ?? 0) / (options?.limit ?? 20)) + 1;
+                const limit = Math.max(1, Math.min(50, Number(options?.limit) || 20));
+                const offset = Math.max(0, Number(options?.offset) || 0);
+                const page = Math.floor(offset / limit) + 1;
                 const q = await signWbi({ search_type: 'video', keyword, page });
                 const res = await biliFetchJson(`https://api.bilibili.com/x/web-interface/wbi/search/type?${q}`);
                 const data = (res.data as Record<string, unknown> | undefined) ?? {};
@@ -243,12 +275,19 @@ export function registerMobileBilibiliSource(): void {
                     .map(item => {
                         const bvid = String(item.bvid);
                         const pic = normalizeCover(String(item.pic || ''));
+                        const title = stripTags(String(item.title || bvid));
+                        const author = String(item.author || 'UP主');
+                        const durationMs = parseDurationSec(item.duration as string | number | undefined) * 1000;
                         return {
                             id: `bilibili:${bvid}`,
-                            title: stripTags(String(item.title || bvid)),
-                            artist: String(item.author || 'UP主'),
-                            album: '哔哩哔哩',
-                            duration: parseDurationSec(item.duration as string | number | undefined) * 1000,
+                            name: title,
+                            artists: [{ id: `bilibili-ar:${author}`, name: author }],
+                            album: { id: 'bilibili-al:default', name: '哔哩哔哩', ...(pic ? { coverUrl: pic } : {}) },
+                            durationMs,
+                            sourceRef: { kind: 'online', providerId: BILI_PROVIDER_ID, mediaId: bvid },
+                            title,
+                            artist: author,
+                            duration: durationMs,
                             coverUrl: pic,
                             picUrl: pic,
                             source: 'online',
@@ -257,18 +296,24 @@ export function registerMobileBilibiliSource(): void {
                             onlineSource: { providerId: BILI_PROVIDER_ID, songId: bvid },
                         } as unknown as SongResult;
                     });
+                const total = Number(data.numResults ?? 0) || 0;
                 return {
                     items: songs,
-                    total: Number(data.numResults ?? songs.length),
-                    hasMore: songs.length >= 20,
-                    nextOffset: (options?.offset ?? 0) + songs.length,
+                    total: total || songs.length,
+                    hasMore: total > 0 ? (offset + songs.length) < total && songs.length > 0 : songs.length >= 20,
+                    nextOffset: offset + songs.length,
                 };
             },
         } as unknown as OnlineMusicProvider['search'],
         library: {
             getPlaylists: async (): Promise<ProviderCollection[]> => {
                 await ensureMobileCookieJarHydrated();
-                const mid = getCookieValue(BILI_COOKIE_DOMAIN, 'DedeUserID');
+                let mid = getCookieValue(BILI_COOKIE_DOMAIN, 'DedeUserID');
+                if (!mid) {
+                    const nav = await biliFetchJson('https://api.bilibili.com/x/web-interface/nav');
+                    const navData = (nav.data as Record<string, unknown> | undefined) ?? {};
+                    if (navData.isLogin && navData.mid) mid = String(navData.mid);
+                }
                 if (!mid) return [];
                 const res = await biliFetchJson(`https://api.bilibili.com/x/v3/fav/folder/created/list-all?up_mid=${encodeURIComponent(mid)}`);
                 const list = Array.isArray((res.data as Record<string, unknown> | undefined)?.list)
@@ -298,12 +343,19 @@ export function registerMobileBilibiliSource(): void {
                     .map(m => {
                         const bvid = String(m.bvid);
                         const pic = normalizeCover(String(m.cover || ''));
+                        const title = String(m.title || bvid);
+                        const author = String((m.upper as Record<string, unknown> | undefined)?.name || 'UP主');
+                        const durationMs = Math.max(0, Number(m.duration ?? 0) || 0) * 1000;
                         return {
                             id: `bilibili:${bvid}`,
-                            title: String(m.title || bvid),
-                            artist: String((m.upper as Record<string, unknown> | undefined)?.name || 'UP主'),
-                            album: 'B站收藏夹',
-                            duration: Number(m.duration ?? 0) * 1000,
+                            name: title,
+                            artists: [{ id: `bilibili-ar:${author}`, name: author }],
+                            album: { id: 'bilibili-al:fav', name: 'B站收藏夹', ...(pic ? { coverUrl: pic } : {}) },
+                            durationMs,
+                            sourceRef: { kind: 'online', providerId: BILI_PROVIDER_ID, mediaId: bvid },
+                            title,
+                            artist: author,
+                            duration: durationMs,
                             coverUrl: pic,
                             picUrl: pic,
                             source: 'online',

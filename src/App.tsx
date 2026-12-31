@@ -122,6 +122,7 @@ import { useLocalLibraryAutoScan } from './hooks/useLocalLibraryAutoScan';
 import { useElectronVideoExportController } from './hooks/useElectronVideoExportController';
 import { useElectronWindowPlaybackHandoff } from './components/app/playback/restore/useElectronWindowPlaybackHandoff';
 import { useMediaSessionBridge } from './hooks/useMediaSessionBridge';
+import { useMobileAvSessionSync } from './hooks/useMobileAvSessionSync';
 import { usePlayerChromeAutoHide } from './hooks/usePlayerChromeAutoHide';
 import { useMacWallpaperHitRegions } from './hooks/useMacWallpaperHitRegions';
 import { useWallpaperTextInput } from './components/app/wallpaper-text-input/useWallpaperTextInput';
@@ -1463,6 +1464,16 @@ export default function App() {
         isNowPlayingControlDisabledRef,
     };
     useMediaSessionBridge(mediaSessionOptions);
+    useMobileAvSessionSync({
+        audioRef,
+        getDisplayAudioElement: automix.getDisplayElement,
+        effectiveLoopMode,
+        isLiked: resolveSongLiked(displaySong, { isFoliaSongLiked, starredNavidromeSongIds }),
+        onLike: handleLike,
+        onRemoteTransitionSeek: seekDuringTransition,
+        unknownArtistLabel: t('player.unknownArtist'),
+        isNowPlayingStageActive,
+    });
     // Linux: on the HiFi route the system media controls come from main's MPRIS, fed the same.
     useHifiMpris(mediaSessionOptions);
     // Windows, opt-in (#1506): main's own SMTC, on both routes, fed the same.
