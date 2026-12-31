@@ -102,7 +102,8 @@ const MOBILE_VAULT_SYNC_KEYS = new Set([
     'folia_mobile_qq_cred_v2',
     'folia_mobile_cookie_jar_v1',
     'folia_mobile_lx_scripts_v2',
-    'folia_mobile_fnmusic_cfg_v1',
+    'folia_mobile_fnmusic_config_v1',
+    'folia_mobile_fnmusic_device_id',
 ]);
 
 const isMobileVaultKey = (key: string): boolean => (

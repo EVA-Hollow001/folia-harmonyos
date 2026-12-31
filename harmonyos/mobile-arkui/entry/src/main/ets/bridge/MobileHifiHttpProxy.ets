@@ -122,7 +122,11 @@ export class MobileHifiHttpProxy {
   }
 
   private sendBytes(conn: socket.TCPSocketConnection, buf: ArrayBuffer): Promise<void> {
-    return conn.send({ data: buf }).then(() => undefined);
+    try {
+      return conn.send({ data: buf }).then(() => undefined);
+    } catch {
+      return Promise.resolve();
+    }
   }
 
   private sendText(conn: socket.TCPSocketConnection, text: string): Promise<void> {

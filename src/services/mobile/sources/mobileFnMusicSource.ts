@@ -177,7 +177,7 @@ export function resolveFnServerCandidates(input: string): string[] {
             if (host.endsWith('.5ddd.com') || host.endsWith('.fnos.net')) {
                 return [`https://${u.host}`];
             }
-            return [`${u.origin}${u.pathname}`.replace(/\/+$/, '')];
+            return [`${u.origin}${u.pathname}`.replace(/\/(?:music\/api\/v1|music)\/?$/i, '').replace(/\/+$/, '')];
         } catch {
             return [s.replace(/\/+$/, '')];
         }
@@ -198,7 +198,7 @@ export function resolveFnServerCandidates(input: string): string[] {
         if (host.endsWith('.5ddd.com') || host.endsWith('.fnos.net')) {
             return [`https://${u.host}`];
         }
-        const cleaned = `${u.host}${u.pathname}`.replace(/\/+$/, '');
+        const cleaned = `${u.host}${u.pathname}`.replace(/\/(?:music\/api\/v1|music)\/?$/i, '').replace(/\/+$/, '');
         if (isPrivateIpOrLocal(host) || u.port === '5666') {
             return [`http://${cleaned}`, `https://${cleaned}`];
         }
@@ -273,7 +273,16 @@ export async function loginFnMusic(serverInput: string, username: string, passwo
 }
 
 export function logoutFnMusic(): void {
-    saveFnMusicConfig({ baseUrl: readFnMusicConfig().baseUrl, token: '', username: '' });
+    const prev = readFnMusicConfig();
+    const bridge = getBridge();
+    if (bridge?.setWebCookie && prev.baseUrl) {
+        const extra = prev.baseUrl.toLowerCase().startsWith('https://') ? '; SameSite=None; Secure' : '';
+        void bridge.setWebCookie(prev.baseUrl, `music-token=; Path=/; Max-Age=0${extra}`).catch(() => undefined);
+        if (prev.baseUrl.includes('.fnos.net')) {
+            void bridge.setWebCookie(prev.baseUrl, `mode=; Path=/; Max-Age=0${extra}`).catch(() => undefined);
+        }
+    }
+    saveFnMusicConfig({ baseUrl: prev.baseUrl, token: '', username: '' });
 }
 
 function mapTrack(t: Record<string, unknown>, baseUrl: string): SongResult {
@@ -331,11 +340,12 @@ export function registerMobileFnMusicSource(): void {
             },
         } as unknown as OnlineMusicProvider['auth'],
         search: {
-            searchSongs: async (keyword: string) => {
+            searchSongs: async (keyword: string, options?: { limit?: number }) => {
                 await ensureFnMusicHydrated();
                 const cfg = readFnMusicConfig();
                 if (!cfg.baseUrl || !cfg.token) return { items: [], total: 0, hasMore: false, nextOffset: 0 };
-                const { json } = await fnRequest(cfg.baseUrl, `/search?keyword=${encodeURIComponent(keyword)}&type=track&limit=50`, cfg.token);
+                const limit = Math.max(1, Math.min(100, Number(options?.limit) || 50));
+                const { json } = await fnRequest(cfg.baseUrl, `/search?keyword=${encodeURIComponent(keyword)}&type=track&limit=${limit}`, cfg.token);
                 const tracks = Array.isArray((json.data as Record<string, unknown> | undefined)?.tracks)
                     ? (json.data as Record<string, unknown>).tracks as Array<Record<string, unknown>>
                     : [];
@@ -356,15 +366,19 @@ export function registerMobileFnMusicSource(): void {
                 const list = Array.isArray((json.data as Record<string, unknown> | undefined)?.list)
                     ? (json.data as Record<string, unknown>).list as Array<Record<string, unknown>>
                     : [];
-                return list.map(p => ({
-                    id: String(p.guid || p.id || ''),
-                    providerId: FNMUSIC_ID,
-                    kind: 'playlist',
-                    name: String(p.name || '歌单'),
-                    trackCount: Number(p.trackCount ?? 0),
-                    coverUrl: '',
-                    owned: true,
-                } as unknown as ProviderCollection));
+                return list.map(p => {
+                    const coverId = String(p.coverId || p.cover || '');
+                    const coverUrl = coverId && cfg.baseUrl ? `${cfg.baseUrl}/music/api/v1/static/cover?coverId=${encodeURIComponent(coverId)}` : '';
+                    return {
+                        id: String(p.guid || p.id || ''),
+                        providerId: FNMUSIC_ID,
+                        kind: 'playlist',
+                        name: String(p.name || '歌单'),
+                        trackCount: Number(p.trackCount ?? 0),
+                        coverUrl,
+                        owned: true,
+                    } as unknown as ProviderCollection;
+                });
             },
             getPlaylistTracks: async (playlistId: string) => {
                 await ensureFnMusicHydrated();

@@ -454,6 +454,7 @@ export async function testCloudSyncConnection(cfg: CloudSyncConfig): Promise<{ o
 
     // LAN
     const host = cfg.lanHost.trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+    if (!host) return { ok: false, message: '请先填写局域网平板 IP 与端口（例如 192.168.1.10:18923）' };
     const res = await cloudHttp(`http://${host}/folia-sync/ping`, { method: 'GET', timeoutMs: 8000 });
     if (res.ok && res.body.includes('"Folia"')) return { ok: true, message: `局域网平板直连成功 (${host})` };
     return { ok: false, message: `连接平板失败 (${host}): ${res.error || `HTTP ${res.status}`}` };
@@ -501,6 +502,10 @@ async function uploadToBaidu(token: string, remotePath: string, gzBytes: Uint8Ar
             timeoutMs: 180000,
         });
         if (!upRes.ok) return { ok: false, message: `百度网盘分片 ${i + 1} 上传失败: HTTP ${upRes.status}` };
+        const upJson = safeJsonParse<{ error_code?: number; error_msg?: string; errno?: number }>(upRes.body);
+        if (upJson && ((upJson.error_code && upJson.error_code !== 0) || (upJson.errno && upJson.errno !== 0))) {
+            return { ok: false, message: `百度网盘分片 ${i + 1} 错误: ${upJson.error_msg || upJson.error_code || upJson.errno}` };
+        }
     }
     onProgress?.('百度网盘：正在合并文件…');
     const createBody = `path=${encodeURIComponent(fullPath)}&size=${gzBytes.length}&isdir=0&rtype=3&uploadid=${encodeURIComponent(uploadId)}&block_list=${encodeURIComponent(JSON.stringify(blockList))}`;
@@ -536,7 +541,7 @@ async function downloadFromBaidu(token: string, remotePath: string): Promise<{ o
     const metaJson = safeJsonParse<{ list?: Array<{ dlink?: string }> }>(metaRes.body);
     const dlink = metaJson?.list?.[0]?.dlink;
     if (!dlink) return { ok: false, message: '百度网盘未返回 dlink' };
-    const dlRes = await cloudHttp(`${dlink}&access_token=${encodeURIComponent(token)}`, {
+    const dlRes = await cloudHttp(`${dlink}${dlink.includes('?') ? '&' : '?'}access_token=${encodeURIComponent(token)}`, {
         method: 'GET',
         headers: { 'User-Agent': 'pan.baidu.com' },
         responseType: 'base64',
@@ -604,6 +609,7 @@ async function uploadToQuark(cookie: string, remotePath: string, gzBytes: Uint8A
     const partSize = preJson?.metadata?.part_size || 10 * 1024 * 1024;
     const totalParts = Math.max(1, Math.ceil(gzBytes.length / partSize));
     const ossHost = new URL(d.upload_url).host;
+    const uploadHost = ossHost.toLowerCase().startsWith(`${d.bucket.toLowerCase()}.`) ? ossHost : `${d.bucket}.${ossHost}`;
     const etags: Array<{ part: number; etag: string }> = [];
     for (let i = 0; i < totalParts; i++) {
         onProgress?.(`夸克网盘：上传分片 ${i + 1}/${totalParts}…`);
@@ -619,7 +625,7 @@ async function uploadToQuark(cookie: string, remotePath: string, gzBytes: Uint8A
         if (!authRes.ok) return { ok: false, message: `夸克分片 ${partNumber} 鉴权失败: HTTP ${authRes.status}` };
         const authJson = safeJsonParse<{ data?: { auth_key?: string } }>(authRes.body);
         const authKey = authJson?.data?.auth_key || '';
-        const putRes = await cloudHttp(`https://${d.bucket}.${ossHost}/${d.obj_key}?partNumber=${partNumber}&uploadId=${d.upload_id}`, {
+        const putRes = await cloudHttp(`https://${uploadHost}/${d.obj_key}?partNumber=${partNumber}&uploadId=${d.upload_id}`, {
             method: 'PUT',
             headers: {
                 Authorization: authKey,
@@ -631,16 +637,19 @@ async function uploadToQuark(cookie: string, remotePath: string, gzBytes: Uint8A
             timeoutMs: 180000,
         });
         if (!putRes.ok) return { ok: false, message: `夸克分片 ${partNumber} 上传失败: HTTP ${putRes.status}` };
-        const etag = putRes.headers?.etag || '';
-        if (!etag) return { ok: false, message: `夸克分片 ${partNumber} 未返回 ETag` };
-        etags.push({ part: partNumber, etag });
+        const rawEtag = (putRes.headers?.etag || '').trim();
+        if (!rawEtag) return { ok: false, message: `夸克分片 ${partNumber} 未返回 ETag` };
+        const quotedEtag = rawEtag.startsWith('"') && rawEtag.endsWith('"') ? rawEtag : `"${rawEtag.replace(/^"+|"+$/g, '')}"`;
+        etags.push({ part: partNumber, etag: quotedEtag });
     }
 
     onProgress?.('夸克网盘：合并分片并完成上传…');
-    const xml = `<CompleteMultipartUpload>${etags.map(x => `<Part><PartNumber>${x.part}</PartNumber><ETag>${x.etag}</ETag></Part>`).join('')}</CompleteMultipartUpload>`;
+    const escXml = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const xml = `<CompleteMultipartUpload>${etags.map(x => `<Part><PartNumber>${x.part}</PartNumber><ETag>${escXml(x.etag)}</ETag></Part>`).join('')}</CompleteMultipartUpload>`;
     const cbB64 = d.callback ? utf8ToBase64(JSON.stringify(d.callback)) : '';
     const cDate = new Date().toUTCString();
-    const cMeta = `POST\n\napplication/xml\n${cDate}\nx-oss-callback:${cbB64}\nx-oss-date:${cDate}\n/${d.bucket}/${d.obj_key}?uploadId=${d.upload_id}`;
+    const cbHeaderLine = cbB64 ? `x-oss-callback:${cbB64}\n` : '';
+    const cMeta = `POST\n\napplication/xml\n${cDate}\n${cbHeaderLine}x-oss-date:${cDate}\n/${d.bucket}/${d.obj_key}?uploadId=${d.upload_id}`;
     const cAuthRes = await cloudHttp('https://drive-pc.quark.cn/1/clouddrive/file/upload/auth?pr=ucpro&fr=pc', {
         method: 'POST',
         headers,
@@ -648,14 +657,15 @@ async function uploadToQuark(cookie: string, remotePath: string, gzBytes: Uint8A
     });
     if (!cAuthRes.ok) return { ok: false, message: `夸克合并鉴权失败: HTTP ${cAuthRes.status}` };
     const cAuthJson = safeJsonParse<{ data?: { auth_key?: string } }>(cAuthRes.body);
-    const completeRes = await cloudHttp(`https://${d.bucket}.${ossHost}/${d.obj_key}?uploadId=${d.upload_id}`, {
+    const completeHeaders: Record<string, string> = {
+        Authorization: cAuthJson?.data?.auth_key || '',
+        'Content-Type': 'application/xml',
+        'x-oss-date': cDate,
+    };
+    if (cbB64) completeHeaders['x-oss-callback'] = cbB64;
+    const completeRes = await cloudHttp(`https://${uploadHost}/${d.obj_key}?uploadId=${d.upload_id}`, {
         method: 'POST',
-        headers: {
-            Authorization: cAuthJson?.data?.auth_key || '',
-            'Content-Type': 'application/xml',
-            'x-oss-callback': cbB64,
-            'x-oss-date': cDate,
-        },
+        headers: completeHeaders,
         body: xml,
     });
     if (!completeRes.ok) return { ok: false, message: `夸克合并分片失败: HTTP ${completeRes.status}` };
@@ -751,6 +761,7 @@ async function uploadTo115(token: string, remotePath: string, gzBytes: Uint8Arra
     if (!sts?.AccessKeyId || !bucket || !objectKey) return { ok: false, message: '115 未返回完整 STS 上传凭证' };
 
     const epHost = sts.endpoint.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+    const targetHost = epHost.toLowerCase().startsWith(`${bucket.toLowerCase()}.`) ? epHost : `${bucket}.${epHost}`;
     const date = new Date().toUTCString();
     const cbB64 = initJson.data?.callback?.callback ? utf8ToBase64(initJson.data.callback.callback) : '';
     const cbVarB64 = initJson.data?.callback?.callback_var ? utf8ToBase64(initJson.data.callback.callback_var) : '';
@@ -762,7 +773,7 @@ async function uploadTo115(token: string, remotePath: string, gzBytes: Uint8Arra
     const canonHeaders = Object.keys(ossHeaders).sort().map(k => `${k}:${ossHeaders[k]}\n`).join('');
     const strToSign = `PUT\n\napplication/gzip\n${date}\n${canonHeaders}/${bucket}/${objectKey}`;
     const sig = await hmacSha1Base64(sts.AccessKeySecret, strToSign);
-    const putRes = await cloudHttp(`https://${bucket}.${epHost}/${objectKey}`, {
+    const putRes = await cloudHttp(`https://${targetHost}/${objectKey}`, {
         method: 'PUT',
         headers: {
             ...ossHeaders,
@@ -814,6 +825,7 @@ export async function uploadCloudSync(
     const kb = Math.round(gzBytes.length / 1024);
 
     if (cfg.provider === 'webdav') {
+        if (!cfg.webdavUrl.trim()) return { ok: false, message: '请填写 WebDAV 地址' };
         const fullUrl = joinUrl(cfg.webdavUrl, cfg.remotePath);
         const headers: Record<string, string> = {};
         if (cfg.webdavUser) headers.Authorization = basicAuthHeader(cfg.webdavUser, cfg.webdavPass);
@@ -832,12 +844,20 @@ export async function uploadCloudSync(
     }
 
     if (cfg.provider === 'huaweicloud-obs') {
+        if (!cfg.obsEndpoint.trim() || !cfg.obsBucket.trim() || !cfg.obsAccessKey.trim() || !cfg.obsSecretKey.trim()) {
+            return { ok: false, message: '请填写 OBS Endpoint、Bucket 与 AK/SK' };
+        }
         onProgress?.('华为云 OBS：正在上传全量快照…');
-        const { url, canonicalResource } = buildObsUrl(cfg);
+        let obsTarget: { url: string; canonicalResource: string };
+        try {
+            obsTarget = buildObsUrl(cfg);
+        } catch (err) {
+            return { ok: false, message: `OBS 地址格式无效：${err instanceof Error ? err.message : String(err)}` };
+        }
         const date = new Date().toUTCString();
         const ct = 'application/gzip';
-        const sig = await hmacSha1Base64(cfg.obsSecretKey, `PUT\n\n${ct}\n${date}\n${canonicalResource}`);
-        const res = await cloudHttp(url, {
+        const sig = await hmacSha1Base64(cfg.obsSecretKey, `PUT\n\n${ct}\n${date}\n${obsTarget.canonicalResource}`);
+        const res = await cloudHttp(obsTarget.url, {
             method: 'PUT',
             headers: { Date: date, 'Content-Type': ct, Authorization: `OBS ${cfg.obsAccessKey}:${sig}` },
             bodyBase64: bytesToBase64(gzBytes),
@@ -848,8 +868,16 @@ export async function uploadCloudSync(
     }
 
     if (cfg.provider === 's3') {
+        if (!cfg.s3Endpoint.trim() || !cfg.s3Bucket.trim() || !cfg.s3AccessKey.trim() || !cfg.s3SecretKey.trim()) {
+            return { ok: false, message: '请填写 S3 Endpoint、Bucket、AK 与 SK' };
+        }
         onProgress?.('S3 兼容存储：正在上传全量快照…');
-        const res = await s3SignedRequest(cfg, 'PUT', cfg.remotePath, gzBytes, 'application/gzip');
+        let res: HttpResult;
+        try {
+            res = await s3SignedRequest(cfg, 'PUT', cfg.remotePath, gzBytes, 'application/gzip');
+        } catch (err) {
+            return { ok: false, message: `S3 地址格式无效：${err instanceof Error ? err.message : String(err)}` };
+        }
         if (res.ok) return { ok: true, sizeBytes: gzBytes.length, message: `已上传至 S3 兼容存储（${kb} KB）` };
         return { ok: false, message: `S3 上传失败: HTTP ${res.status} ${res.error || ''}`.trim() };
     }
@@ -857,6 +885,7 @@ export async function uploadCloudSync(
     if (cfg.provider === 'lan') {
         onProgress?.('局域网快传：正在推送到平板端…');
         const host = cfg.lanHost.trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+        if (!host) return { ok: false, message: '请先填写局域网平板 IP 与端口（例如 192.168.1.10:18923）' };
         const res = await cloudHttp(`http://${host}/folia-sync/push`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/gzip', 'X-Folia-Sync-Pin': cfg.lanPin.trim() },
@@ -897,6 +926,7 @@ export async function downloadCloudSync(
     };
 
     if (cfg.provider === 'webdav') {
+        if (!cfg.webdavUrl.trim()) return { ok: false, message: '请填写 WebDAV 地址' };
         onProgress?.('WebDAV：正在拉取全量快照…');
         const headers: Record<string, string> = {};
         if (cfg.webdavUser) headers.Authorization = basicAuthHeader(cfg.webdavUser, cfg.webdavPass);
@@ -910,11 +940,19 @@ export async function downloadCloudSync(
     }
 
     if (cfg.provider === 'huaweicloud-obs') {
+        if (!cfg.obsEndpoint.trim() || !cfg.obsBucket.trim() || !cfg.obsAccessKey.trim() || !cfg.obsSecretKey.trim()) {
+            return { ok: false, message: '请填写 OBS Endpoint、Bucket 与 AK/SK' };
+        }
         onProgress?.('华为云 OBS：正在拉取全量快照…');
-        const { url, canonicalResource } = buildObsUrl(cfg);
+        let obsTarget: { url: string; canonicalResource: string };
+        try {
+            obsTarget = buildObsUrl(cfg);
+        } catch (err) {
+            return { ok: false, message: `OBS 地址格式无效：${err instanceof Error ? err.message : String(err)}` };
+        }
         const date = new Date().toUTCString();
-        const sig = await hmacSha1Base64(cfg.obsSecretKey, `GET\n\n\n${date}\n${canonicalResource}`);
-        let res = await cloudHttp(url, {
+        const sig = await hmacSha1Base64(cfg.obsSecretKey, `GET\n\n\n${date}\n${obsTarget.canonicalResource}`);
+        let res = await cloudHttp(obsTarget.url, {
             method: 'GET',
             headers: { Date: date, Authorization: `OBS ${cfg.obsAccessKey}:${sig}` },
             responseType: 'base64',
@@ -930,8 +968,16 @@ export async function downloadCloudSync(
     }
 
     if (cfg.provider === 's3') {
+        if (!cfg.s3Endpoint.trim() || !cfg.s3Bucket.trim() || !cfg.s3AccessKey.trim() || !cfg.s3SecretKey.trim()) {
+            return { ok: false, message: '请填写 S3 Endpoint、Bucket、AK 与 SK' };
+        }
         onProgress?.('S3 兼容存储：正在拉取全量快照…');
-        const res = await s3SignedRequest(cfg, 'GET', cfg.remotePath, undefined, undefined, 'base64');
+        let res: HttpResult;
+        try {
+            res = await s3SignedRequest(cfg, 'GET', cfg.remotePath, undefined, undefined, 'base64');
+        } catch (err) {
+            return { ok: false, message: `S3 地址格式无效：${err instanceof Error ? err.message : String(err)}` };
+        }
         if (!res.ok || !res.body) return { ok: false, message: `S3 拉取失败: HTTP ${res.status}` };
         return parseBytes(base64ToBytes(res.body), 'S3 拉取成功');
     }
@@ -939,6 +985,7 @@ export async function downloadCloudSync(
     if (cfg.provider === 'lan') {
         onProgress?.('局域网快传：正在从平板拉取…');
         const host = cfg.lanHost.trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+        if (!host) return { ok: false, message: '请先填写局域网平板 IP 与端口（例如 192.168.1.10:18923）' };
         const res = await cloudHttp(`http://${host}/folia-sync/pull`, {
             method: 'GET',
             headers: { 'X-Folia-Sync-Pin': cfg.lanPin.trim(), 'X-Folia-Sync-Gzip': '1' },

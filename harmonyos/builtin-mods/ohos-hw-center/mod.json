@@ -1,0 +1,11 @@
+{
+  "folium": 1,
+  "id": "ohos-hw-center",
+  "name": "鸿蒙软硬件协作中心",
+  "version": "1.0.0",
+  "author": "自定义构建",
+  "description": "统一调控手写鸿蒙毛玻璃、马良 X 引擎超分/插帧、NPU 算力、HiFi 音频直通与触控/系统协作特性。",
+  "main": "index.cjs",
+  "client": "client.mjs",
+  "permissions": []
+}

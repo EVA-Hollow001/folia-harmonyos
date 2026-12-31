@@ -468,6 +468,39 @@ async function callMusicuRpc(
     return (req0.data as Record<string, unknown> | undefined) ?? {};
 }
 
+async function callMusicuRpcWithAutoRefresh(
+    module: string,
+    method: string,
+    param: Record<string, unknown>,
+    opts: { cred: QqMobileCredential; android?: boolean; loginTypeOverride?: number },
+): Promise<Record<string, unknown>> {
+    try {
+        return await callMusicuRpc(module, method, param, opts);
+    } catch (err) {
+        if (isCredentialRejected(err)) {
+            const refreshed = await refreshStoredCredential(opts.cred);
+            if (refreshed) {
+                try {
+                    return await callMusicuRpc(module, method, param, { ...opts, cred: refreshed });
+                } catch (err2) {
+                    if (isCredentialRejected(err2)) saveCredential(null);
+                    throw err2;
+                }
+            }
+            saveCredential(null);
+        }
+        throw err;
+    }
+}
+
+function safeDecode(raw: string): string {
+    try {
+        return decodeURIComponent(raw);
+    } catch {
+        return raw;
+    }
+}
+
 async function refreshStoredCredential(cred: QqMobileCredential): Promise<QqMobileCredential | null> {
     if (!cred.refresh_token && !cred.refresh_key) return null;
     try {
@@ -585,7 +618,7 @@ async function exchangePtloginCredential(checkSigUrl: string): Promise<QqMobileC
     if (authorized.status !== 302 || !backLoc) {
         throw new Error(`OAuth authorize 未返回 302 (status=${authorized.status})`);
     }
-    const backUrl = new URL(backLoc);
+    const backUrl = new URL(backLoc, AUTHORIZE_URL);
     const code = backUrl.searchParams.get('code') || '';
     const backState = backUrl.searchParams.get('state') || '';
     if (!code || backState !== state) {
@@ -604,7 +637,7 @@ async function exchangePtloginCredential(checkSigUrl: string): Promise<QqMobileC
             req: { module: 'QQConnectLogin.LoginServer', method: 'QQLogin', param: { code } },
         }),
     });
-    const parsed = JSON.parse(exchanged.body || '{}') as {
+    const parsed = safeParseQqJson(exchanged.body || '{}') as {
         code?: number;
         req?: { code?: number; data?: Record<string, unknown> };
     };
@@ -805,17 +838,43 @@ function withPlaylistCover(item: Record<string, unknown>): Record<string, unknow
     return cover ? { ...item, bigpicUrl: cover, picUrl: cover } : item;
 }
 
+function hydrateCredIdentityFromProfile(cred: QqMobileCredential, info: Record<string, unknown>): QqMobileCredential {
+    const nextEncryptUin = String(info.encryptUin || info.euin || '').trim();
+    const nextNick = String(info.nick || info.nickname || '').trim();
+    const nextLogo = String(info.logo || info.avatarUrl || info.headurl || '').trim();
+    let changed = false;
+    const updated: QqMobileCredential = { ...cred };
+    if (nextEncryptUin && nextEncryptUin !== cred.encryptUin) {
+        updated.encryptUin = nextEncryptUin;
+        changed = true;
+    }
+    if (nextNick && nextNick !== cred.nick) {
+        updated.nick = nextNick;
+        changed = true;
+    }
+    if (nextLogo && nextLogo !== cred.logo) {
+        updated.logo = nextLogo;
+        changed = true;
+    }
+    if (changed) {
+        saveCredential(updated);
+    }
+    return updated;
+}
+
 async function resolveProfileWithRefresh(cred: QqMobileCredential): Promise<{ profile: Record<string, unknown> | null; rejected: boolean }> {
     try {
         const info = await callMusicuRpc('music.UserInfo.userInfoServer', 'GetLoginUserInfo', {}, { cred, android: true });
-        return { profile: { ...publicProfileFromCred(cred), ...info }, rejected: false };
+        const updated = hydrateCredIdentityFromProfile(cred, info);
+        return { profile: { ...publicProfileFromCred(updated), ...info }, rejected: false };
     } catch (err) {
         if (isCredentialRejected(err)) {
             const refreshed = await refreshStoredCredential(cred);
             if (refreshed) {
                 try {
                     const info = await callMusicuRpc('music.UserInfo.userInfoServer', 'GetLoginUserInfo', {}, { cred: refreshed, android: true });
-                    return { profile: { ...publicProfileFromCred(refreshed), ...info }, rejected: false };
+                    const updated = hydrateCredIdentityFromProfile(refreshed, info);
+                    return { profile: { ...publicProfileFromCred(updated), ...info }, rejected: false };
                 } catch (err2) {
                     if (isCredentialRejected(err2)) return { profile: null, rejected: true };
                 }
@@ -831,8 +890,8 @@ async function resolveProfileWithRefresh(cred: QqMobileCredential): Promise<{ pr
 }
 
 async function handleMusicPlay(songmid: string, quality: string, mediaMidHint = ''): Promise<Record<string, unknown>> {
-    const cred = getEffectiveCredential();
-    const uin = cred ? credMusicId(cred) : '0';
+    let cred = getEffectiveCredential();
+    let uin = cred ? credMusicId(cred) : '0';
     let mediaMid = mediaMidHint.trim();
     let sizeTry = 0;
 
@@ -874,7 +933,7 @@ async function handleMusicPlay(songmid: string, quality: string, mediaMidHint = 
     const guid = '7391482650';
     // 与 qq-music-api playbackFiles.js 严格一致：完整音质为 prefix + songmid + (media_mid || songmid) + ext
     const fullSecondId = mediaMid || songmid;
-    const requestVkey = async (filename: string): Promise<string> => {
+    const requestVkey = async (filename: string, activeCred: QqMobileCredential | null, activeUin: string): Promise<string> => {
         const { body: raw } = await callMusicuRaw({
             req_0: {
                 module: 'music.vkey.GetVkeyServer',
@@ -883,13 +942,13 @@ async function handleMusicPlay(songmid: string, quality: string, mediaMidHint = 
                     guid,
                     songmid: [songmid],
                     songtype: [0],
-                    uin,
-                    loginflag: uin !== '0' ? 1 : 0,
+                    uin: activeUin,
+                    loginflag: activeUin !== '0' ? 1 : 0,
                     platform: '20',
                     filename: [filename],
                 },
             },
-        }, { cred, android: false });
+        }, { cred: activeCred, android: false });
         const data = (raw.req_0 as Record<string, unknown> | undefined)?.data as Record<string, unknown> | undefined;
         const list = Array.isArray(data?.midurlinfo) ? data.midurlinfo as Array<Record<string, unknown>> : [];
         const purl = String(list[0]?.purl || '');
@@ -899,16 +958,33 @@ async function handleMusicPlay(songmid: string, quality: string, mediaMidHint = 
         return `${domain.replace(/\/+$/, '')}/${purl.replace(/^\/+/, '')}`;
     };
 
-    for (const c of candidates) {
-        const playUrl = await requestVkey(`${c.prefix}${songmid}${fullSecondId}.${c.ext}`);
-        if (playUrl) {
-            return { data: { playUrl: { [songmid]: { url: playUrl, quality: c.key, mediaMid: fullSecondId } } } };
+    const tryCandidates = async (activeCred: QqMobileCredential | null, activeUin: string): Promise<Record<string, unknown> | null> => {
+        for (const c of candidates) {
+            const playUrl = await requestVkey(`${c.prefix}${songmid}${fullSecondId}.${c.ext}`, activeCred, activeUin);
+            if (playUrl) {
+                return { data: { playUrl: { [songmid]: { url: playUrl, quality: c.key, mediaMid: fullSecondId } } } };
+            }
+        }
+        return null;
+    };
+
+    const firstHit = await tryCandidates(cred, uin);
+    if (firstHit) return firstHit;
+
+    // 若主音质均未拿到 purl 且存在可续签凭据，刷新凭据后重查一次 Vkey
+    if (cred && (cred.refresh_token || cred.refresh_key)) {
+        const refreshed = await refreshStoredCredential(cred);
+        if (refreshed) {
+            cred = refreshed;
+            uin = credMusicId(refreshed);
+            const retryHit = await tryCandidates(cred, uin);
+            if (retryHit) return retryHit;
         }
     }
 
     // 完整音质均不可用且存在试听文件时，使用 RS02 + 真实 media_mid 试听兜底（不能用 songmid 替代）
     if (sizeTry > 0 && mediaMid && mediaMid !== songmid) {
-        const previewUrl = await requestVkey(`RS02${mediaMid}.mp3`);
+        const previewUrl = await requestVkey(`RS02${mediaMid}.mp3`, cred, uin);
         if (previewUrl) {
             return { data: { playUrl: { [songmid]: { url: previewUrl, quality: 'preview', isPreview: true, mediaMid } } } };
         }
@@ -1070,7 +1146,7 @@ export async function handleMobileQqInternalRequest(urlStr: string, init?: Reque
             const cred = getEffectiveCredential();
             if (!cred) return jsonResponse({ message: 'unauthorized' }, 401);
             const uin = credMusicId(cred);
-            const data = await callMusicuRpc(
+            const data = await callMusicuRpcWithAutoRefresh(
                 'userInfo.VipQueryServer',
                 'SRFVipQuery_V2',
                 { uin_list: [uin] },
@@ -1087,7 +1163,7 @@ export async function handleMobileQqInternalRequest(urlStr: string, init?: Reque
             const cred = getEffectiveCredential();
             if (!cred) return jsonResponse({ message: 'unauthorized' }, 401);
             const uin = credMusicId(cred);
-            const createdData = await callMusicuRpc(
+            const createdData = await callMusicuRpcWithAutoRefresh(
                 'music.musicasset.PlaylistBaseRead',
                 'GetPlaylistByUin',
                 { uin },
@@ -1096,13 +1172,14 @@ export async function handleMobileQqInternalRequest(urlStr: string, init?: Reque
             const createdList = (Array.isArray(createdData.v_playlist) ? createdData.v_playlist : [])
                 .map(x => withPlaylistCover((x ?? {}) as Record<string, unknown>));
             let favList: Array<Record<string, unknown>> = [];
-            if (cred.encryptUin) {
+            const activeCred = getEffectiveCredential() || cred;
+            if (activeCred.encryptUin) {
                 try {
-                    const favData = await callMusicuRpc(
+                    const favData = await callMusicuRpcWithAutoRefresh(
                         'music.musicasset.PlaylistFavRead',
                         'CgiGetPlaylistFavInfo',
-                        { uin: cred.encryptUin, offset: 0, size: 100 },
-                        { cred, android: true },
+                        { uin: activeCred.encryptUin, offset: 0, size: 100 },
+                        { cred: activeCred, android: true },
                     );
                     favList = (Array.isArray(favData.v_list) ? favData.v_list : [])
                         .map(x => withPlaylistCover((x ?? {}) as Record<string, unknown>));
@@ -1124,9 +1201,12 @@ export async function handleMobileQqInternalRequest(urlStr: string, init?: Reque
             const cred = getEffectiveCredential();
             if (!cred) return jsonResponse({ message: 'unauthorized' }, 401);
             const disstid = Number(sp.get('tid') || sp.get('disstid') || 0);
+            if (!Number.isFinite(disstid) || disstid <= 0) {
+                return jsonResponse({ songs: [], total: 0, more: false });
+            }
             const offset = Math.max(0, Number(sp.get('offset') || 0) || 0);
             const limit = Math.min(1000, Math.max(1, Number(sp.get('limit') || 100) || 100));
-            const data = await callMusicuRpc(
+            const data = await callMusicuRpcWithAutoRefresh(
                 'music.srfDissInfo.aiDissInfo',
                 'uniform_get_Dissinfo',
                 { disstid, userinfo: 1, tag: 1, orderlist: 1, song_begin: offset, song_num: limit, onlysonglist: 0, enc_host_uin: '' },
@@ -1147,7 +1227,7 @@ export async function handleMobileQqInternalRequest(urlStr: string, init?: Reque
             const offset = Math.max(0, Number(sp.get('offset') || 0) || 0);
             const limit = Math.min(100, Math.max(1, Number(sp.get('limit') || 100) || 100));
             if (cred.encryptUin) {
-                const data = await callMusicuRpc(
+                const data = await callMusicuRpcWithAutoRefresh(
                     'music.srfDissInfo.DissInfo',
                     'CgiGetDiss',
                     { disstid: 0, dirid: 201, tag: true, song_begin: offset, song_num: limit, userinfo: true, orderlist: true, enc_host_uin: cred.encryptUin },
@@ -1188,13 +1268,13 @@ export async function handleMobileQqInternalRequest(urlStr: string, init?: Reque
             return jsonResponse(await handleSearch(q, page, limit));
         }
         if (path.startsWith('/getMusicPlay/')) {
-            const songmid = decodeURIComponent(path.slice('/getMusicPlay/'.length));
+            const songmid = safeDecode(path.slice('/getMusicPlay/'.length));
             const quality = sp.get('quality') || 'flac';
             const mediaMidHint = sp.get('mediaMid') || sp.get('media_mid') || '';
             return jsonResponse(await handleMusicPlay(songmid, quality, mediaMidHint));
         }
         if (path.startsWith('/getSongListDetail/')) {
-            const disstid = decodeURIComponent(path.slice('/getSongListDetail/'.length));
+            const disstid = safeDecode(path.slice('/getSongListDetail/'.length));
             const resp = await nativeFetch(`https://c.y.qq.com/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg?type=1&json=1&utf8=1&onlysong=0&disstid=${encodeURIComponent(disstid)}&format=json`, {
                 headers: { Referer: 'https://y.qq.com/', Cookie: credentialCookieHeader(getEffectiveCredential()) },
             });
@@ -1202,7 +1282,7 @@ export async function handleMobileQqInternalRequest(urlStr: string, init?: Reque
         }
         if (path.startsWith('/getSongInfo/')) {
             const segs = path.slice('/getSongInfo/'.length).split('/').filter(Boolean);
-            const songmid = decodeURIComponent(segs[0] || '');
+            const songmid = safeDecode(segs[0] || '');
             const data = await callMusicuRpc(
                 'music.pf_song_detail_svr',
                 'get_song_detail_yqq',
@@ -1234,7 +1314,8 @@ export async function handleMobileQqInternalRequest(urlStr: string, init?: Reque
         if (path === '/getSingerAlbum') {
             const singermid = sp.get('singermid') || '';
             const limit = Math.max(1, Math.min(100, Number(sp.get('limit') || 30) || 30));
-            const begin = Math.max(0, Number(sp.get('page') || 0) || 0);
+            const page = Math.max(1, Number(sp.get('page') || 1) || 1);
+            const begin = sp.has('begin') ? Math.max(0, Number(sp.get('begin') || 0) || 0) : (page - 1) * limit;
             const data = await callMusicuRpc(
                 'music.web_singer_info_svr',
                 'get_singer_album',
@@ -1258,6 +1339,10 @@ export async function handleMobileQqInternalRequest(urlStr: string, init?: Reque
         }
         return jsonResponse({ message: `mobile-qq route ${path} not implemented` }, 404);
     } catch (err) {
+        if (isCredentialRejected(err)) {
+            saveCredential(null);
+            return jsonResponse({ code: 401, message: 'credential rejected' }, 401);
+        }
         return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 502);
     }
 }
