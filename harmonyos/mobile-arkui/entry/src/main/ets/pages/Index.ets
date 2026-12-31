@@ -558,13 +558,17 @@ struct Index {
                   // Fallback background keep-alive directly from HTMLMediaElement play/pause events
                   document.addEventListener('play', function(ev) {
                     if (ev.target && ev.target.tagName === 'AUDIO') {
+                      if (ev.target.dataset && ev.target.dataset.ohosSpectrumTap === '1') return;
                       lastPlaying = true;
                       try { window.foliaMobile.setBackgroundPlaying(true); } catch (e) {}
                     }
                   }, true);
                   document.addEventListener('pause', function(ev) {
                     if (ev.target && ev.target.tagName === 'AUDIO') {
-                      var anyPlaying = Array.from(document.querySelectorAll('audio')).some(function(a) { return !a.paused && !a.ended; });
+                      if (ev.target.dataset && ev.target.dataset.ohosSpectrumTap === '1') return;
+                      var anyPlaying = Array.from(document.querySelectorAll('audio')).some(function(a) {
+                        return !(a.dataset && a.dataset.ohosSpectrumTap === '1') && !a.paused && !a.ended;
+                      });
                       if (!anyPlaying) {
                         lastPlaying = false;
                         try { window.foliaMobile.setBackgroundPlaying(false); } catch (e) {}
@@ -618,18 +622,44 @@ struct Index {
                     for (var i = 0; i < len; i++) out[i] = bin.charCodeAt(i);
                     return out;
                   }
-                  function relayProxyRequest(fullUrl, init) {
+                  function collectHeadersObj(input, init) {
+                    var headersObj = {};
+                    try {
+                      if (input && typeof input === 'object' && input.headers) {
+                        new Headers(input.headers).forEach(function(v, k) { headersObj[k] = v; });
+                      }
+                    } catch (e) {}
+                    try {
+                      if (init && init.headers) {
+                        new Headers(init.headers).forEach(function(v, k) { headersObj[k] = v; });
+                      }
+                    } catch (e) {}
+                    return headersObj;
+                  }
+                  function serializeFetchBody(init) {
+                    if (!init || init.body === undefined || init.body === null) return '';
+                    if (typeof init.body === 'string') return init.body;
+                    if (typeof URLSearchParams !== 'undefined' && init.body instanceof URLSearchParams) return init.body.toString();
+                    return '';
+                  }
+                  function cleanResponseHeaders(raw) {
+                    var out = {};
+                    if (raw && typeof raw === 'object') {
+                      Object.keys(raw).forEach(function(k) {
+                        var lk = k.toLowerCase();
+                        if (lk === 'content-encoding' || lk === 'transfer-encoding' || lk === 'content-length') return;
+                        out[k] = raw[k];
+                      });
+                    }
+                    return out;
+                  }
+                  function relayProxyRequest(fullUrl, input, init) {
                     try {
                       var parsed = new URL(fullUrl, 'https://folia.local');
                       var target = parsed.searchParams.get('url');
                       if (!target) return Promise.resolve(new Response('Missing url', { status: 400 }));
                       var targetObj = new URL(target);
-                      var headersObj = {};
-                      if (init && init.headers) {
-                        try {
-                          new Headers(init.headers).forEach(function(v, k) { headersObj[k] = v; });
-                        } catch (e) {}
-                      }
+                      var headersObj = collectHeadersObj(input, init);
                       var host = targetObj.hostname.toLowerCase();
                       if (!headersObj['referer'] && !headersObj['Referer']) {
                         if (host.indexOf('qq.com') >= 0) headersObj['Referer'] = 'https://y.qq.com/';
@@ -638,8 +668,10 @@ struct Index {
                       if (!headersObj['user-agent'] && !headersObj['User-Agent']) {
                         headersObj['User-Agent'] = 'Mozilla/5.0 (Linux; HarmonyOS) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36';
                       }
-                      var method = (init && init.method) ? String(init.method).toUpperCase() : 'GET';
-                      var bodyStr = (init && typeof init.body === 'string') ? init.body : '';
+                      var method = (init && init.method)
+                        ? String(init.method).toUpperCase()
+                        : ((input && typeof input === 'object' && input.method) ? String(input.method).toUpperCase() : 'GET');
+                      var bodyStr = serializeFetchBody(init);
                       return window.foliaMobile.httpFetch({
                         url: target,
                         method: method,
@@ -654,7 +686,7 @@ struct Index {
                           : (res.isBase64 ? decodeBase64ToBytes(res.body || '') : (res.body || ''));
                         return new Response(body, {
                           status: status,
-                          headers: res.headers || {}
+                          headers: cleanResponseHeaders(res.headers)
                         });
                       });
                     } catch (e) {
@@ -664,7 +696,7 @@ struct Index {
                   window.fetch = function(input, init) {
                     var url = (typeof input === 'string') ? input : (input && input.url ? input.url : '');
                     if (url.indexOf('/api/lyric-proxy') === 0 || url.indexOf('https://folia.local/api/lyric-proxy') === 0) {
-                      return relayProxyRequest(url, init);
+                      return relayProxyRequest(url, input, init);
                     }
                     var isExternal = url.indexOf('http://') === 0 || url.indexOf('https://') === 0;
                     var isLocalOrigin = url.indexOf('https://folia.local') === 0;
@@ -672,14 +704,11 @@ struct Index {
                       return origFetch(input, init);
                     }
                     return origFetch(input, init).catch(function(err) {
-                      var method = (init && init.method) ? String(init.method).toUpperCase() : 'GET';
-                      var headersObj = {};
-                      if (init && init.headers) {
-                        try {
-                          new Headers(init.headers).forEach(function(v, k) { headersObj[k] = v; });
-                        } catch (e) {}
-                      }
-                      var bodyStr = (init && typeof init.body === 'string') ? init.body : '';
+                      var method = (init && init.method)
+                        ? String(init.method).toUpperCase()
+                        : ((input && typeof input === 'object' && input.method) ? String(input.method).toUpperCase() : 'GET');
+                      var headersObj = collectHeadersObj(input, init);
+                      var bodyStr = serializeFetchBody(init);
                       return window.foliaMobile.httpFetch({
                         url: url,
                         method: method,
@@ -694,7 +723,7 @@ struct Index {
                           : (res.isBase64 ? decodeBase64ToBytes(res.body || '') : (res.body || ''));
                         return new Response(body, {
                           status: status,
-                          headers: res.headers || {}
+                          headers: cleanResponseHeaders(res.headers)
                         });
                       });
                     });

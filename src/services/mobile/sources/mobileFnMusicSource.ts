@@ -84,12 +84,42 @@ export function readFnMusicConfig(): FnConfig {
 function syncFnCookiesToWeb(cfg: FnConfig): void {
     const bridge = getBridge();
     if (!bridge?.setWebCookie || !cfg.baseUrl) return;
+    const extra = cfg.baseUrl.toLowerCase().startsWith('https://') ? '; SameSite=None; Secure' : '';
     if (cfg.token) {
-        void bridge.setWebCookie(cfg.baseUrl, `music-token=${encodeURIComponent(cfg.token)}; Path=/`).catch(() => undefined);
+        void bridge.setWebCookie(cfg.baseUrl, `music-token=${encodeURIComponent(cfg.token)}; Path=/${extra}`).catch(() => undefined);
     }
     if (cfg.baseUrl.includes('.fnos.net')) {
-        void bridge.setWebCookie(cfg.baseUrl, 'mode=relay; Path=/').catch(() => undefined);
+        void bridge.setWebCookie(cfg.baseUrl, `mode=relay; Path=/${extra}`).catch(() => undefined);
     }
+}
+
+let fnHydratePromise: Promise<void> | null = null;
+function ensureFnMusicHydrated(): Promise<void> {
+    if (!fnHydratePromise) {
+        fnHydratePromise = (async () => {
+            const bridge = getBridge();
+            if (!bridge?.vaultGet) return;
+            try {
+                const raw = await bridge.vaultGet(CONFIG_KEY);
+                if (!raw) return;
+                const cur = readFnMusicConfig();
+                if (!cur.baseUrl || !cur.token) {
+                    const parsed = JSON.parse(raw) as Partial<FnConfig>;
+                    if (parsed.baseUrl) {
+                        try { localStorage.setItem(CONFIG_KEY, raw); } catch { /* ignore */ }
+                        syncFnCookiesToWeb({
+                            baseUrl: String(parsed.baseUrl || ''),
+                            token: String(parsed.token || ''),
+                            username: String(parsed.username || ''),
+                        });
+                    }
+                }
+            } catch {
+                // ignore
+            }
+        })();
+    }
+    return fnHydratePromise;
 }
 
 function saveFnMusicConfig(cfg: FnConfig): void {
@@ -255,7 +285,7 @@ function mapTrack(t: Record<string, unknown>, baseUrl: string): SongResult {
         title: String(t.title || t.name || '未知曲目'),
         artist: String(t.artistName || t.artist || '未知艺术家'),
         album: String(t.albumTitle || t.album || '飞牛音乐'),
-        duration: Number(t.duration ?? 0) * (Number(t.duration ?? 0) < 1000 ? 1000 : 1),
+        duration: Number(t.duration ?? 0) * (Number(t.duration ?? 0) < 86400 ? 1000 : 1),
         coverUrl: pic,
         picUrl: pic,
         source: 'online',
@@ -291,6 +321,7 @@ export function registerMobileFnMusicSource(): void {
         normalizeSong: (raw: unknown) => raw as UnifiedSong,
         auth: {
             getLoginStatus: async () => {
+                await ensureFnMusicHydrated();
                 const cfg = readFnMusicConfig();
                 if (!cfg.baseUrl || !cfg.token) return { status: 'anonymous', user: null };
                 return { status: 'authenticated', user: { id: cfg.username, nickname: cfg.username || 'fnOS 用户', avatarUrl: '' } };
@@ -301,6 +332,7 @@ export function registerMobileFnMusicSource(): void {
         } as unknown as OnlineMusicProvider['auth'],
         search: {
             searchSongs: async (keyword: string) => {
+                await ensureFnMusicHydrated();
                 const cfg = readFnMusicConfig();
                 if (!cfg.baseUrl || !cfg.token) return { items: [], total: 0, hasMore: false, nextOffset: 0 };
                 const { json } = await fnRequest(cfg.baseUrl, `/search?keyword=${encodeURIComponent(keyword)}&type=track&limit=50`, cfg.token);
@@ -317,6 +349,7 @@ export function registerMobileFnMusicSource(): void {
         } as unknown as OnlineMusicProvider['search'],
         library: {
             getPlaylists: async (): Promise<ProviderCollection[]> => {
+                await ensureFnMusicHydrated();
                 const cfg = readFnMusicConfig();
                 if (!cfg.baseUrl || !cfg.token) return [];
                 const { json } = await fnRequest(cfg.baseUrl, '/playlist/list', cfg.token);
@@ -334,6 +367,7 @@ export function registerMobileFnMusicSource(): void {
                 } as unknown as ProviderCollection));
             },
             getPlaylistTracks: async (playlistId: string) => {
+                await ensureFnMusicHydrated();
                 const cfg = readFnMusicConfig();
                 if (!cfg.baseUrl || !cfg.token) return [];
                 const { json } = await fnRequest(cfg.baseUrl, `/playlist/tracks?guid=${encodeURIComponent(playlistId)}&limit=500`, cfg.token);
@@ -345,6 +379,7 @@ export function registerMobileFnMusicSource(): void {
         } as unknown as OnlineMusicProvider['library'],
         playback: {
             getAudioSource: async (song: SongResult) => {
+                await ensureFnMusicHydrated();
                 const cfg = readFnMusicConfig();
                 if (!cfg.baseUrl || !cfg.token) return null;
                 syncFnCookiesToWeb(cfg);
@@ -361,25 +396,5 @@ export function registerMobileFnMusicSource(): void {
         } as unknown as OnlineMusicProvider['playback'],
     };
     registerOnlineMusicProvider(provider);
-    // 启动异步从 PreferencesVault 回读飞牛配置（防 WebView 清理 localStorage 丢登录态）
-    const bridge = getBridge();
-    if (bridge?.vaultGet) {
-        void bridge.vaultGet(CONFIG_KEY).then((raw) => {
-            if (!raw) return;
-            const cur = readFnMusicConfig();
-            if (!cur.baseUrl || !cur.token) {
-                try {
-                    const parsed = JSON.parse(raw) as Partial<FnConfig>;
-                    if (parsed.baseUrl) {
-                        localStorage.setItem(CONFIG_KEY, raw);
-                        syncFnCookiesToWeb({
-                            baseUrl: String(parsed.baseUrl || ''),
-                            token: String(parsed.token || ''),
-                            username: String(parsed.username || ''),
-                        });
-                    }
-                } catch { /* ignore */ }
-            }
-        }).catch(() => undefined);
-    }
+    void ensureFnMusicHydrated();
 }

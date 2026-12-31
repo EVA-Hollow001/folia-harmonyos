@@ -152,11 +152,12 @@ export const CloudSyncGroup: React.FC = () => {
             });
             const gz = encodeSyncSnapshotGzip(snap);
             const blob = new Blob([gz.buffer.slice(gz.byteOffset, gz.byteOffset + gz.byteLength) as ArrayBuffer], { type: 'application/gzip' });
+            const blobUrl = URL.createObjectURL(blob);
             const a = document.createElement('a');
-            a.href = URL.createObjectURL(blob);
+            a.href = blobUrl;
             a.download = `folia-sync-${new Date().toISOString().slice(0, 10)}.folia-sync.gz`;
             a.click();
-            URL.revokeObjectURL(a.href);
+            window.setTimeout(() => URL.revokeObjectURL(blobUrl), 10000);
             const summary = summarizeSyncSnapshot(snap);
             setMsg(`已导出 ${Math.round(gz.length / 1024)} KB · ${summary}`);
             setStatusMessage({ type: 'success', text: `已导出全量快照（${Math.round(gz.length / 1024)} KB）` });
@@ -166,22 +167,31 @@ export const CloudSyncGroup: React.FC = () => {
     };
 
     const handleCopyJson = async () => {
-        const snap = await exportCloudSyncSnapshot({
-            includeSecrets: cfg.includeSecrets,
-            includeMods: cfg.includeMods,
-            includeDesktopMods: false,
-            includeModsData: cfg.includeModsData,
-            includeThemes: false,
-        });
-        const text = JSON.stringify(snap);
+        setBusy(true);
         try {
-            await navigator.clipboard.writeText(text);
-            setMsg(`已复制轻量快照 JSON（${Math.round(text.length / 1024)} KB）`);
-            setStatusMessage({ type: 'success', text: '已复制快照 JSON' });
-        } catch {
-            setShowPaste(true);
-            setPasteText(text);
-            setMsg('无法自动写入剪贴板，已填入下方文本框供手动复制');
+            const snap = await exportCloudSyncSnapshot({
+                includeSecrets: cfg.includeSecrets,
+                includeMods: cfg.includeMods,
+                includeDesktopMods: false,
+                includeModsData: cfg.includeModsData,
+                includeThemes: false,
+            });
+            const text = JSON.stringify(snap);
+            try {
+                await navigator.clipboard.writeText(text);
+                setMsg(`已复制轻量快照 JSON（${Math.round(text.length / 1024)} KB）`);
+                setStatusMessage({ type: 'success', text: '已复制快照 JSON' });
+            } catch {
+                setShowPaste(true);
+                setPasteText(text);
+                setMsg('无法自动写入剪贴板，已填入下方文本框供手动复制');
+            }
+        } catch (err) {
+            const text = err instanceof Error ? err.message : String(err);
+            setMsg(`复制失败：${text}`);
+            setStatusMessage({ type: 'error', text: `复制失败：${text}` });
+        } finally {
+            setBusy(false);
         }
     };
 

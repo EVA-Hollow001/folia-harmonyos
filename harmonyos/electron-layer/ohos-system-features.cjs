@@ -370,7 +370,8 @@ async function handleAction(action, payload) {
         return null;
       };
       const electronConfig = safeReadJson(path.join(filesDir, 'config.json'));
-      const hwPrefs = safeReadJson(path.join(filesDir, 'ohos-hw-prefs.json'));
+      const hwPrefs = safeReadJson(path.join(filesDir, 'ohos_hw_center_prefs.json'))
+        || safeReadJson(path.join(filesDir, 'ohos-hw-prefs.json'));
       const modSystem = safeReadJson(path.join(filesDir, 'mod-system.json'));
 
       const readFileAsEntry = (fullPath) => {
@@ -521,9 +522,11 @@ async function handleAction(action, payload) {
         try { fs.writeFileSync(cfgPath, JSON.stringify(merged, null, 2), 'utf8'); restoredConfig = true; } catch (_) {}
       }
 
-      // 2) 还原 ohos-hw-prefs.json
+      // 2) 同时还原 ohos_hw_center_prefs.json 与兼容旧文件名 ohos-hw-prefs.json
       if (p.hwPrefs && typeof p.hwPrefs === 'object') {
-        try { fs.writeFileSync(path.join(filesDir, 'ohos-hw-prefs.json'), JSON.stringify(p.hwPrefs, null, 2), 'utf8'); } catch (_) {}
+        const hwJson = JSON.stringify(p.hwPrefs, null, 2);
+        try { fs.writeFileSync(path.join(filesDir, 'ohos_hw_center_prefs.json'), hwJson, 'utf8'); } catch (_) {}
+        try { fs.writeFileSync(path.join(filesDir, 'ohos-hw-prefs.json'), hwJson, 'utf8'); } catch (_) {}
       }
 
       // 3) 还原 mods-data / mod-data

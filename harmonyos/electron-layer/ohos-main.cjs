@@ -220,13 +220,15 @@ function installSingleWindowPerfCheck() {
         if (!target) return false;
         if (target.webContents.getURL().includes('perfCheck=1')) return true;
         homeUrl = target.webContents.getURL();
-        target.webContents.removeAllListeners('before-input-event');
-        target.webContents.on('before-input-event', (ev, input) => {
-          if (input && input.key === 'Escape' && target.webContents.getURL().includes('perfCheck=1') && homeUrl) {
-            ev.preventDefault();
-            target.loadURL(homeUrl).catch(() => {});
-          }
-        });
+        if (!target.webContents.__ohosPerfCheckEscAttached) {
+          target.webContents.__ohosPerfCheckEscAttached = true;
+          target.webContents.on('before-input-event', (ev, input) => {
+            if (input && input.key === 'Escape' && target.webContents.getURL().includes('perfCheck=1') && homeUrl) {
+              ev.preventDefault();
+              target.loadURL(homeUrl).catch(() => {});
+            }
+          });
+        }
         const indexPath = path.join(__dirname, 'dist', 'index.html');
         log('SingleWindowPerfCheck: loading perfCheck=1 in main window, Esc to return to ' + homeUrl);
         target.loadFile(indexPath, { query: { perfCheck: '1' } }).catch((e) => {

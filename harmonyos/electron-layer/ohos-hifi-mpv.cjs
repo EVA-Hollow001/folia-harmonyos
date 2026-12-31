@@ -276,6 +276,12 @@ function nodeHttpFetchOnce(url, init) {
       settled = true;
       if (res.socket) res.socket.setTimeout(0);
       const status = res.statusCode || 502;
+      if ((status === 301 || status === 302 || status === 303 || status === 307 || status === 308) && res.headers && res.headers.location) {
+        cleanupSignal();
+        res.resume();
+        resolve({ __redirectLocation: String(res.headers.location), status });
+        return;
+      }
       if (status === 502 || status === 503 || status === 504) {
         cleanupSignal();
         res.resume();
@@ -321,6 +327,35 @@ function nodeHttpFetchOnce(url, init) {
   });
 }
 
+async function nodeHttpFetchWithRedirects(url, init, maxRedirects = 5) {
+  let curUrl = String(url);
+  let curHeaders = Object.assign({}, (init && init.headers) || {});
+  let curMethod = (init && init.method) || 'GET';
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    const res = await nodeHttpFetchOnce(curUrl, Object.assign({}, init || {}, { method: curMethod, headers: curHeaders }));
+    if (res && res.__redirectLocation) {
+      if (hop === maxRedirects) throw new Error('too many redirects (' + maxRedirects + ')');
+      const prevOrigin = new URL(curUrl).origin;
+      const nextUrl = new URL(res.__redirectLocation, curUrl).href;
+      const nextOrigin = new URL(nextUrl).origin;
+      if (nextOrigin !== prevOrigin) {
+        const stripped = {};
+        for (const k of Object.keys(curHeaders)) {
+          const lk = k.toLowerCase();
+          if (lk === 'authorization' || lk === 'cookie') continue;
+          stripped[k] = curHeaders[k];
+        }
+        curHeaders = stripped;
+      }
+      if (res.status === 303 && curMethod !== 'GET' && curMethod !== 'HEAD') curMethod = 'GET';
+      curUrl = nextUrl;
+      continue;
+    }
+    return res;
+  }
+  throw new Error('too many redirects');
+}
+
 async function netFetchWithRetry(url, init) {
   const { net } = require('electron');
   let lastErr = null;
@@ -352,7 +387,7 @@ async function robustFetchFn(url, init) {
     if (signal && signal.aborted) throw new Error('aborted');
     try {
       const t0 = Date.now();
-      const r = await nodeHttpFetchOnce(url, init);
+      const r = await nodeHttpFetchWithRedirects(url, init);
       console.info('[ohos-hifi-bridge] fetch ok status=' + r.status + ' range=' + JSON.stringify(range) + ' try=' + (attempt + 1) + ' ms=' + (Date.now() - t0));
       return r;
     } catch (e) {
@@ -444,6 +479,26 @@ function ohosSpawnMpv(cmd, args, opts) {
   let directCachedLoop = false;
   let directDeviceLabel = 'USB-DAC';
   let directCachedMpvVol = 100;
+  let cachedHttpHeadersJson = '';
+  let directInitialPaused = false;
+
+  const parseMpvHttpHeadersToJson = (val) => {
+    if (val === null || val === undefined) return '';
+    const items = Array.isArray(val)
+      ? val.map((x) => String(x || ''))
+      : String(val).split(/[\r\n,]+/);
+    const map = {};
+    for (const raw of items) {
+      const s = raw.trim();
+      if (!s) continue;
+      const idx = s.indexOf(':');
+      if (idx <= 0) continue;
+      const k = s.slice(0, idx).trim();
+      const v = s.slice(idx + 1).trim();
+      if (k) map[k] = v;
+    }
+    return Object.keys(map).length > 0 ? JSON.stringify(map) : '';
+  };
 
   const stopDirectTimers = () => {
     if (directPollTimer) { clearInterval(directPollTimer); directPollTimer = null; }
@@ -613,21 +668,27 @@ function ohosSpawnMpv(cmd, args, opts) {
     };
 
     try {
+      if (c0 === 'set_property' && cmdArr.length >= 3 && String(cmdArr[1] || '') === 'http-header-fields') {
+        cachedHttpHeadersJson = parseMpvHttpHeadersToJson(cmdArr[2]);
+      }
       const usbDac = global.__ohosUsbDacApi;
       if (c0 === 'loadfile' && cmdArr.length >= 2) {
         const loadUrl = String(cmdArr[1] || '');
         const loadMode = cmdArr.length >= 3 ? String(cmdArr[2] || 'replace') : 'replace';
         const isAppend = loadMode.startsWith('append');
         if (!isAppend && usbDac && typeof usbDac.isDirectReady === 'function' && usbDac.isDirectReady()) {
-          // Parse optional start=<sec> from loadfile options (arg 4 or 5)
+          // Parse optional start=<sec> and pause=yes|true|1 from loadfile options (arg 4 or 5)
           let startSec = 0;
+          let initPaused = false;
           for (let i = 3; i < cmdArr.length; i++) {
             const opt = cmdArr[i];
             if (typeof opt === 'string') {
               const m = /(?:^|,)start=([\d.]+)/.exec(opt);
               if (m) startSec = Number(m[1]) || 0;
-            } else if (opt && typeof opt === 'object' && opt.start !== undefined) {
-              startSec = Number(opt.start) || 0;
+              if (/(?:^|,)pause=(?:yes|true|1)(?:,|$)/i.test(opt)) initPaused = true;
+            } else if (opt && typeof opt === 'object') {
+              if (opt.start !== undefined) startSec = Number(opt.start) || 0;
+              if (opt.pause === true || opt.pause === 'yes' || opt.pause === 1 || opt.pause === 'true') initPaused = true;
             }
           }
           cleanupDirect();
@@ -637,17 +698,22 @@ function ohosSpawnMpv(cmd, args, opts) {
           directPendingUrl = loadUrl;
           directStarting = true;
           directStartedSent = false;
+          directInitialPaused = initPaused;
           const myEntryId = ++directEntryId;
           const stBefore = usbDac.getStatus ? usbDac.getStatus() : {};
           const devLabel = stBefore.productName || stBefore.deviceName || 'USB-DAC';
           directDeviceLabel = devLabel;
           reply('success', { playlist_entry_id: myEntryId });
           setTimeout(() => {
-            if (destroyed || exited || !directStarting || directPendingUrl !== loadUrl) return;
-            const r = usbDac.directPlayUrl(loadUrl, '', startSec);
+            if (destroyed || exited || !directStarting || directEntryId !== myEntryId) return;
+            const r = usbDac.directPlayUrl(loadUrl, cachedHttpHeadersJson, startSec);
             if (!r || !r.ok) {
               fallbackToOhaudio((r && r.error) || 'directPlayUrl failed');
               return;
+            }
+            if (directInitialPaused) {
+              try { usbDac.directSetPaused(true); } catch (_) {}
+              directLastPaused = true;
             }
             startDirectPolling(usbDac, myEntryId, devLabel);
           }, 80);
@@ -1022,4 +1088,4 @@ function install() {
   };
 }
 
-module.exports = { install, runtimeStatus, ohosSpawnMpv, robustFetchFn, loadAudioRoute, getOhosOutputDevices, applyOhosDeviceAndExclusive, setLiveVolume };
+module.exports = { install, runtimeStatus, ohosSpawnMpv, robustFetchFn, nodeHttpFetchWithRedirects, loadAudioRoute, getOhosOutputDevices, applyOhosDeviceAndExclusive, setLiveVolume };

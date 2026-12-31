@@ -637,7 +637,31 @@ async function exchangeWechatCredential(wxCode: string): Promise<QqMobileCredent
     return cred;
 }
 
+function safeParseQqJson(raw: string): Record<string, unknown> {
+    const text = String(raw || '').trim();
+    if (!text) return {};
+    try {
+        const direct = JSON.parse(text);
+        return direct && typeof direct === 'object' ? direct as Record<string, unknown> : {};
+    } catch {
+        const m = /^[a-zA-Z0-9_$.]+\s*\(([\s\S]*)\)\s*;?$/.exec(text);
+        if (m) {
+            try {
+                const unwrapped = JSON.parse(m[1]);
+                return unwrapped && typeof unwrapped === 'object' ? unwrapped as Record<string, unknown> : {};
+            } catch {
+                return {};
+            }
+        }
+        return {};
+    }
+}
+
 async function handleQrCreate(key: string): Promise<Record<string, unknown>> {
+    const now = Date.now();
+    for (const [k, s] of qrSessions.entries()) {
+        if (now - s.createdAt > 10 * 60 * 1000) qrSessions.delete(k);
+    }
     const existing = qrSessions.get(key);
     const channel: 'qq' | 'wechat' = existing?.channel === 'wechat' ? 'wechat' : 'qq';
     if (channel === 'wechat') {
@@ -1144,7 +1168,7 @@ export async function handleMobileQqInternalRequest(urlStr: string, init?: Reque
                 `https://c.y.qq.com/fav/fcgi-bin/fcg_get_profile_order_asset.fcg?ct=20&cid=205360956&userid=${encodeURIComponent(credMusicId(cred))}&reqtype=2&sin=${offset}&ein=${offset + limit - 1}&format=json`,
                 { headers: { Referer: 'https://y.qq.com/', Cookie: credentialCookieHeader(cred) } },
             );
-            const parsed = JSON.parse(resp.body || '{}') as { code?: number; data?: { albumlist?: unknown[]; totalalbum?: number } };
+            const parsed = safeParseQqJson(resp.body || '{}') as { code?: number; data?: { albumlist?: unknown[]; totalalbum?: number } };
             if (parsed.code && parsed.code !== 0) {
                 if (CRED_REJECT_CODES.has(parsed.code)) return jsonResponse({ message: 'unauthorized' }, 401);
                 return jsonResponse({ albums: [], total: 0, more: false });
@@ -1174,7 +1198,7 @@ export async function handleMobileQqInternalRequest(urlStr: string, init?: Reque
             const resp = await nativeFetch(`https://c.y.qq.com/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg?type=1&json=1&utf8=1&onlysong=0&disstid=${encodeURIComponent(disstid)}&format=json`, {
                 headers: { Referer: 'https://y.qq.com/', Cookie: credentialCookieHeader(getEffectiveCredential()) },
             });
-            return jsonResponse({ response: JSON.parse(resp.body || '{}') });
+            return jsonResponse({ response: safeParseQqJson(resp.body || '{}') });
         }
         if (path.startsWith('/getSongInfo/')) {
             const segs = path.slice('/getSongInfo/'.length).split('/').filter(Boolean);
@@ -1193,7 +1217,7 @@ export async function handleMobileQqInternalRequest(urlStr: string, init?: Reque
                 `https://c.y.qq.com/v8/fcg-bin/fcg_v8_album_info_cp.fcg?albummid=${encodeURIComponent(albummid)}&format=json&outCharset=utf-8`,
                 { headers: { Referer: 'https://y.qq.com/' } },
             );
-            return jsonResponse({ response: JSON.parse(resp.body || '{}') });
+            return jsonResponse({ response: safeParseQqJson(resp.body || '{}') });
         }
         if (path === '/getSingerHotsong') {
             const singermid = sp.get('singermid') || '';

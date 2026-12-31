@@ -40,7 +40,9 @@ function getMasterKey() {
   const key = crypto.randomBytes(32);
   try {
     fs.mkdirSync(path.dirname(keyFile), { recursive: true });
-    fs.writeFileSync(keyFile, key.toString('hex'), { encoding: 'utf8', mode: 0o600 });
+    const tmpFile = keyFile + '.tmp';
+    fs.writeFileSync(tmpFile, key.toString('hex'), { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmpFile, keyFile);
   } catch (e) {
     console.warn('[ohos-safe-storage] persist key failed:', e && e.message);
   }

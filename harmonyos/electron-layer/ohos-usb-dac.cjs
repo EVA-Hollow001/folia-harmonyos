@@ -249,9 +249,18 @@ function installMediaKeyFallback() {
     try { attach(w.webContents); } catch (_) {}
   }
   if (!autoHidTimer) {
-    setTimeout(autoAttachAuthorizedHid, 3500);
+    const startTimer = setTimeout(autoAttachAuthorizedHid, 3500);
+    if (startTimer && typeof startTimer.unref === 'function') startTimer.unref();
     autoHidTimer = setInterval(autoAttachAuthorizedHid, 5000);
+    if (autoHidTimer && typeof autoHidTimer.unref === 'function') autoHidTimer.unref();
   }
+  app.once('before-quit', () => {
+    if (autoHidTimer) {
+      clearInterval(autoHidTimer);
+      autoHidTimer = null;
+    }
+    try { release({ keepDirectPref: true }); } catch (_) {}
+  });
   console.info('[ohos-usb-dac] MediaKey fallback & auto HID attach installed');
 }
 

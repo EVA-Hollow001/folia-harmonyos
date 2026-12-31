@@ -3,6 +3,11 @@ import { window } from '@kit.ArkUI';
 import { BusinessError } from '@kit.BasicServicesKit';
 
 export default class EntryAbility extends UIAbility {
+  private mainWin: window.Window | null = null;
+  private avoidAreaCb: ((area: window.AvoidAreaOptions) => void) | null = null;
+  private winEventCb: ((ev: window.WindowEventType) => void) | null = null;
+  private winSizeCb: ((size: window.Size) => void) | null = null;
+
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     AppStorage.setOrCreate<number>('safeAreaTop', 0);
     AppStorage.setOrCreate<number>('safeAreaBottom', 0);
@@ -71,6 +76,7 @@ export default class EntryAbility extends UIAbility {
       }
       try {
         const mainWin = windowStage.getMainWindowSync();
+        this.mainWin = mainWin;
         this.applyImmersive(mainWin);
 
         const updateSafeArea = (): void => {
@@ -91,24 +97,43 @@ export default class EntryAbility extends UIAbility {
         };
 
         updateSafeArea();
-        mainWin.on('avoidAreaChange', () => {
+        this.avoidAreaCb = () => {
           updateSafeArea();
-        });
-        mainWin.on('windowEvent', (ev: window.WindowEventType) => {
+        };
+        this.winEventCb = (ev: window.WindowEventType) => {
           if (ev === window.WindowEventType.WINDOW_ACTIVE || ev === window.WindowEventType.WINDOW_SHOWN) {
             this.applyImmersive(mainWin);
             updateSafeArea();
           }
-        });
-        mainWin.on('windowSizeChange', () => {
+        };
+        this.winSizeCb = () => {
           updateSafeArea();
           this.applyImmersive(mainWin);
-        });
+        };
+        mainWin.on('avoidAreaChange', this.avoidAreaCb);
+        mainWin.on('windowEvent', this.winEventCb);
+        mainWin.on('windowSizeChange', this.winSizeCb);
       } catch (e) {
         const be = e as BusinessError;
         console.warn(`[FoliaMobile] window setup warning: ${be?.code} ${be?.message}`);
       }
     });
+  }
+
+  onWindowStageDestroy(): void {
+    if (this.mainWin) {
+      try {
+        if (this.avoidAreaCb) this.mainWin.off('avoidAreaChange', this.avoidAreaCb);
+        if (this.winEventCb) this.mainWin.off('windowEvent', this.winEventCb);
+        if (this.winSizeCb) this.mainWin.off('windowSizeChange', this.winSizeCb);
+      } catch {
+        // ignore
+      }
+      this.avoidAreaCb = null;
+      this.winEventCb = null;
+      this.winSizeCb = null;
+      this.mainWin = null;
+    }
   }
 
   onDestroy(): void {

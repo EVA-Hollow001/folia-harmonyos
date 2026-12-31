@@ -173,7 +173,12 @@ export const mobileSaveSettings = async (key: string, value: unknown) => {
         const clean = String(value ?? '').trim();
         s.OPENAI_API_KEY = clean;
         s.OPENAI_API_KEY_ENDPOINT = clean ? openAIEndpointOf(s.OPENAI_API_URL || 'https://api.openai.com/v1') : null;
-    } else if (key === 'OPENAI_API_URL') s.OPENAI_API_URL = String(value ?? '').trim();
+    } else if (key === 'OPENAI_API_URL') {
+        s.OPENAI_API_URL = String(value ?? '').trim();
+        if (s.OPENAI_API_KEY.trim()) {
+            s.OPENAI_API_KEY_ENDPOINT = openAIEndpointOf(s.OPENAI_API_URL || 'https://api.openai.com/v1');
+        }
+    }
     else if (key === 'OPENAI_API_MODEL') s.OPENAI_API_MODEL = String(value ?? '').trim();
     else if (key === 'GEMINI_API_MODEL') s.GEMINI_API_MODEL = String(value ?? '').trim();
     else if (key === 'OPENAI_API_TEMPERATURE') s.OPENAI_API_TEMPERATURE = String(value ?? '0.7').trim() || '0.7';
@@ -241,7 +246,16 @@ const extractJsonBlock = (text: string): unknown => {
     }
 };
 
+const safeJsonParse = <T>(raw: string): T | null => {
+    try {
+        return JSON.parse(raw) as T;
+    } catch {
+        return null;
+    }
+};
+
 export const mobileListAiModels = async (payload: AiConnectionTestPayload): Promise<AiModelListResult> => {
+    await hydrateMobileSettingsFromVault();
     const stored = readStored();
     const isGemini = payload.provider === 'gemini';
     const apiKey = payload.apiKey.trim() || (isGemini ? stored.GEMINI_API_KEY : stored.OPENAI_API_KEY).trim();
@@ -255,7 +269,8 @@ export const mobileListAiModels = async (payload: AiConnectionTestPayload): Prom
             });
             if (res.status === 401 || res.status === 403) return { ok: false, errorKind: 'auth', status: res.status };
             if (!res.ok) return { ok: false, errorKind: res.status ? 'http' : 'network', status: res.status };
-            const data = JSON.parse(res.body) as { models?: Array<{ name?: string; displayName?: string }> };
+            const data = safeJsonParse<{ models?: Array<{ name?: string; displayName?: string }> }>(res.body);
+            if (!data) return { ok: false, errorKind: 'http', status: res.status };
             const models = (data.models ?? [])
                 .map(m => ({ id: String(m.name ?? '').replace(/^models\//, ''), name: String(m.displayName || m.name || '').replace(/^models\//, '') }))
                 .filter(m => m.id.length > 0);
@@ -270,7 +285,8 @@ export const mobileListAiModels = async (payload: AiConnectionTestPayload): Prom
         });
         if (res.status === 401 || res.status === 403) return { ok: false, errorKind: 'auth', status: res.status };
         if (!res.ok) return { ok: false, errorKind: res.status ? 'http' : 'network', status: res.status };
-        const data = JSON.parse(res.body) as { data?: Array<{ id?: string }> };
+        const data = safeJsonParse<{ data?: Array<{ id?: string }> }>(res.body);
+        if (!data) return { ok: false, errorKind: 'http', status: res.status };
         const models = (data.data ?? [])
             .map(m => ({ id: String(m.id ?? ''), name: String(m.id ?? '') }))
             .filter(m => m.id.length > 0);
@@ -281,6 +297,7 @@ export const mobileListAiModels = async (payload: AiConnectionTestPayload): Prom
 };
 
 export const mobileTestAiConnection = async (payload: AiConnectionTestPayload): Promise<AiConnectionTestResult> => {
+    await hydrateMobileSettingsFromVault();
     const start = Date.now();
     const stored = readStored();
     const isGemini = payload.provider === 'gemini';
@@ -303,7 +320,10 @@ export const mobileTestAiConnection = async (payload: AiConnectionTestPayload): 
             if (!res.ok) {
                 return { ok: false, status: res.status, durationMs, model, errorKind: res.status ? 'http' : 'network', error: (res.body || res.error || '请求失败').slice(0, 240) };
             }
-            const parsed = JSON.parse(res.body) as { candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }> };
+            const parsed = safeJsonParse<{ candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }> }>(res.body);
+            if (!parsed) {
+                return { ok: false, status: res.status, durationMs, model, errorKind: 'http', error: '服务返回非 JSON 响应' };
+            }
             const text = parsed.candidates?.[0]?.content?.parts?.[0]?.text?.trim() ?? '';
             return { ok: true, status: res.status, durationMs, model, text: text || 'ok' };
         }
@@ -327,7 +347,10 @@ export const mobileTestAiConnection = async (payload: AiConnectionTestPayload): 
         if (!res.ok) {
             return { ok: false, status: res.status, durationMs, model, errorKind: res.status ? 'http' : 'network', error: (res.body || res.error || '请求失败').slice(0, 240) };
         }
-        const parsed = JSON.parse(res.body) as { choices?: Array<{ message?: { content?: string } }> };
+        const parsed = safeJsonParse<{ choices?: Array<{ message?: { content?: string } }> }>(res.body);
+        if (!parsed) {
+            return { ok: false, status: res.status, durationMs, model, errorKind: 'http', error: '服务返回非 JSON 响应' };
+        }
         const text = parsed.choices?.[0]?.message?.content?.trim() ?? '';
         return { ok: true, status: res.status, durationMs, model, text: text || 'ok' };
     } catch (err) {
@@ -336,6 +359,7 @@ export const mobileTestAiConnection = async (payload: AiConnectionTestPayload): 
 };
 
 const callStoredAiText = async (systemPrompt: string, userPrompt: string): Promise<string> => {
+    await hydrateMobileSettingsFromVault();
     const s = readStored();
     const isGemini = s.AI_PROVIDER === 'gemini';
     const apiKey = (isGemini ? s.GEMINI_API_KEY : s.OPENAI_API_KEY).trim();
@@ -354,7 +378,8 @@ const callStoredAiText = async (systemPrompt: string, userPrompt: string): Promi
             timeoutMs: 60000,
         });
         if (!res.ok) throw new Error(`Gemini HTTP ${res.status}: ${(res.body || res.error || '').slice(0, 200)}`);
-        const parsed = JSON.parse(res.body) as { candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }> };
+        const parsed = safeJsonParse<{ candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }> }>(res.body);
+        if (!parsed) throw new Error('Gemini returned non-JSON response');
         return parsed.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
     }
 
@@ -378,18 +403,50 @@ const callStoredAiText = async (systemPrompt: string, userPrompt: string): Promi
         timeoutMs: 60000,
     });
     if (!res.ok) throw new Error(`AI HTTP ${res.status}: ${(res.body || res.error || '').slice(0, 200)}`);
-    const parsed = JSON.parse(res.body) as { choices?: Array<{ message?: { content?: string } }> };
+    const parsed = safeJsonParse<{ choices?: Array<{ message?: { content?: string } }> }>(res.body);
+    if (!parsed) throw new Error('AI returned non-JSON response');
     return parsed.choices?.[0]?.message?.content ?? '';
+};
+
+const normalizeMobileThemeVariant = (raw: unknown, providerLabel: string): Record<string, unknown> => {
+    const obj = (raw && typeof raw === 'object' && !Array.isArray(raw)) ? { ...(raw as Record<string, unknown>) } : {};
+    if (Array.isArray(obj.colors)) {
+        const colors = obj.colors.map(c => (typeof c === 'string' ? c.trim() : '')).filter(Boolean);
+        if (!obj.backgroundColor && colors[0]) obj.backgroundColor = colors[0];
+        if (!obj.primaryColor && colors[1]) obj.primaryColor = colors[1];
+        if (!obj.accentColor && colors[2]) obj.accentColor = colors[2];
+        if (!obj.secondaryColor && colors[3]) obj.secondaryColor = colors[3];
+    }
+    if (!obj.description && typeof obj.mood === 'string' && obj.mood.trim()) {
+        obj.description = obj.mood.trim();
+    }
+    obj.fontStyle = obj.fontStyle === 'serif' || obj.fontStyle === 'mono' || obj.fontStyle === 'sans' ? obj.fontStyle : 'sans';
+    obj.animationIntensity = obj.animationIntensity === 'calm' || obj.animationIntensity === 'chaotic' || obj.animationIntensity === 'normal'
+        ? obj.animationIntensity
+        : 'normal';
+    obj.provider = typeof obj.provider === 'string' && obj.provider.trim() ? obj.provider.trim() : providerLabel;
+    return obj;
 };
 
 export const mobileGenerateThemeFromLyrics = async (
     lyricsText: string,
     options?: { isPureMusic?: boolean; songTitle?: string },
 ): Promise<DualTheme> => {
-    const sys = 'You are a music visual theme designer. Return ONLY valid JSON matching {"dark":{"name":"...","colors":["#hex","#hex","#hex","#hex","#hex"],"mood":"..."},"light":{"name":"...","colors":["#hex","#hex","#hex","#hex","#hex"],"mood":"..."}}.';
+    const s = readStored();
+    const providerLabel = s.AI_PROVIDER === 'gemini' ? 'Google Gemini (Mobile)' : 'OpenAI (Mobile)';
+    const sys = [
+        'You are a music visual theme designer.',
+        'Return ONLY valid JSON matching exactly:',
+        '{"light":{"name":"主题中文或英文名","description":"一句简短意境描述","backgroundColor":"#hex","primaryColor":"#hex","accentColor":"#hex","secondaryColor":"#hex","fontStyle":"sans","animationIntensity":"normal","wordColors":[{"word":"关键词","color":"#hex"}],"lyricsIcons":["sparkle"]},"dark":{"name":"主题中文或英文名","description":"一句简短意境描述","backgroundColor":"#hex","primaryColor":"#hex","accentColor":"#hex","secondaryColor":"#hex","fontStyle":"sans","animationIntensity":"normal","wordColors":[{"word":"关键词","color":"#hex"}],"lyricsIcons":["sparkle"]}}',
+    ].join(' ');
     const usr = `Song: ${options?.songTitle || 'Untitled'}\nPureMusic: ${options?.isPureMusic ? 'yes' : 'no'}\nLyrics:\n${lyricsText.slice(0, 2500)}`;
     const text = await callStoredAiText(sys, usr);
-    return extractJsonBlock(text) as DualTheme;
+    const parsed = extractJsonBlock(text);
+    const root = (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) ? parsed as Record<string, unknown> : {};
+    return {
+        light: normalizeMobileThemeVariant(root.light, providerLabel),
+        dark: normalizeMobileThemeVariant(root.dark, providerLabel),
+    } as unknown as DualTheme;
 };
 
 export const mobileSegmentLyrics = async (lines: string[]): Promise<string[][]> => {
@@ -398,5 +455,11 @@ export const mobileSegmentLyrics = async (lines: string[]): Promise<string[][]> 
     const text = await callStoredAiText(sys, usr);
     const parsed = extractJsonBlock(text);
     if (!Array.isArray(parsed)) throw new Error('Invalid segmentation response');
-    return parsed as string[][];
+    return lines.map((line, i) => {
+        const row = parsed[i];
+        if (Array.isArray(row) && row.every(item => typeof item === 'string')) {
+            return row as string[];
+        }
+        return [line];
+    });
 };

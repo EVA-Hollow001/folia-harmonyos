@@ -83,6 +83,7 @@ export class FoliaMobileBridge {
   private onCastAnchorChange: (rect: CastAnchorRect) => void;
   private onDebugLog: ((line: string) => void) | null = null;
   private bgStopTimer: number = -1;
+  private initPromise: Promise<void>;
 
   constructor(
     context: common.UIAbilityContext,
@@ -101,7 +102,9 @@ export class FoliaMobileBridge {
     this.mnn.init(context);
     this.mods.init(context);
     this.bgTask.init(context);
-    void this.vault.init(context).then(() => {
+    this.initPromise = this.vault.init(context).then(() => {
+      this.localAudio.init(context, this.vault);
+    }).catch(() => {
       this.localAudio.init(context, this.vault);
     });
     this.avSession.init(context, (event: string, dataJson: string) => {
@@ -194,18 +197,21 @@ export class FoliaMobileBridge {
         return;
       }
       if (action === 'pickLocalAudio') {
+        await this.initPromise;
         const p: PickPayload = payloadJson ? (JSON.parse(payloadJson) as PickPayload) : { maxSelect: 50 };
         const items = await this.localAudio.pickAudioFiles(p.maxSelect ?? 50);
         this.resolveCall(callId, { ok: true, data: items as Object });
         return;
       }
       if (action === 'pickLocalAudioFolder') {
+        await this.initPromise;
         const p: PickPayload = payloadJson ? (JSON.parse(payloadJson) as PickPayload) : { maxSelect: 1000 };
         const items = await this.localAudio.pickAudioFolder(p.maxSelect ?? 1000);
         this.resolveCall(callId, { ok: true, data: items as Object });
         return;
       }
       if (action === 'pickTextFiles') {
+        await this.initPromise;
         const p: PickPayload = payloadJson ? (JSON.parse(payloadJson) as PickPayload) : { maxSelect: 50 };
         const items = await this.localAudio.pickTextFiles(p.maxSelect ?? 50, p.extensions);
         this.resolveCall(callId, { ok: true, data: items as Object });
@@ -220,35 +226,41 @@ export class FoliaMobileBridge {
         return;
       }
       if (action === 'listLocalAudio') {
+        await this.initPromise;
         const items = this.localAudio.listEntries();
         this.resolveCall(callId, { ok: true, data: items as Object });
         return;
       }
       if (action === 'readLocalAudioSlice') {
+        await this.initPromise;
         const p = JSON.parse(payloadJson) as ReadSlicePayload;
         const b64 = this.localAudio.readSliceBase64(p.id ?? '', p.offset ?? 0, p.length ?? 262144);
         this.resolveCall(callId, { ok: b64 !== null, data: b64, error: b64 === null ? 'read failed' : undefined });
         return;
       }
       if (action === 'vaultGet') {
+        await this.initPromise;
         const p = JSON.parse(payloadJson) as VaultPayload;
         const v = await this.vault.get(p.key ?? '');
         this.resolveCall(callId, { ok: true, data: v });
         return;
       }
       if (action === 'vaultSet') {
+        await this.initPromise;
         const p = JSON.parse(payloadJson) as VaultPayload;
         const ok = await this.vault.set(p.key ?? '', p.value ?? '');
         this.resolveCall(callId, { ok, data: null });
         return;
       }
       if (action === 'vaultRemove') {
+        await this.initPromise;
         const p = JSON.parse(payloadJson) as VaultPayload;
         const ok = await this.vault.remove(p.key ?? '');
         this.resolveCall(callId, { ok, data: null });
         return;
       }
       if (action === 'vaultGetAll') {
+        await this.initPromise;
         const all = await this.vault.getAll();
         this.resolveCall(callId, { ok: true, data: all as Object });
         return;
@@ -324,6 +336,7 @@ export class FoliaMobileBridge {
       if (action === 'hifiLoad') {
         const req = JSON.parse(payloadJson) as MobileHifiLoadReq;
         if (req.localAudioId) {
+          await this.initPromise;
           const localPath = this.localAudio.copyToPlayablePath(req.localAudioId);
           if (!localPath) {
             this.resolveCall(callId, { ok: false, error: 'local audio copy failed' });
