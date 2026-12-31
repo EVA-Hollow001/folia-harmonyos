@@ -1,6 +1,7 @@
 import React, { useEffect, useRef } from 'react';
 import type { FoliumMount, FoliumTheme } from '../folium/contract';
 import { resolveThemeFontStack } from '@/utils/fontStacks';
+import { isHarmonyMobile } from '@/services/mobile/harmonyMobileHost';
 import { callFoliumMod } from './guard';
 import { createFoliumMountScope, type FoliumHostContext } from '../folium/helpers';
 import type { FoliumEntryKind } from '../folium/kinds';
@@ -118,6 +119,7 @@ export function FoliumMountHost<Ctx>({
         if (!host) return undefined;
         let container: HTMLElement = host;
         let shadowRoot: ShadowRoot | null = null;
+        let mobileClearanceStyle: HTMLStyleElement | null = null;
         const shouldApplyNativePanelMotion = !isFoliumSceneMod(modId, entryId) && !NON_PANEL_KINDS.has(entryKind);
         let panelObserver: MutationObserver | null = null;
         if (shadow) {
@@ -150,6 +152,16 @@ export function FoliumMountHost<Ctx>({
             } else {
                 shadowRoot.replaceChildren(container);
             }
+            if (modId === 'album-wall-folia' && isHarmonyMobile()) {
+                mobileClearanceStyle = document.createElement('style');
+                mobileClearanceStyle.setAttribute('data-folia-mobile-clearance', '1');
+                mobileClearanceStyle.textContent = `@media (max-width: 640px) {
+                    .aw-root:not(.aw-fs) .aw-fs-btn { left: 26px !important; top: 52px !important; bottom: auto !important; padding: 6px 11px !important; font-size: 11px !important; }
+                    .aw-root.aw-fs .aw-title { top: calc(22px + var(--safe-area-top, 0px)) !important; }
+                    .aw-root.aw-fs .aw-count { top: calc(24px + var(--safe-area-top, 0px)) !important; }
+                }`;
+                shadowRoot.appendChild(mobileClearanceStyle);
+            }
         } else {
             container = document.createElement('div');
             container.style.cssText = `position: relative; width: 100%;${fill ? ' height: 100%;' : ''} pointer-events: ${pointerEvents};`;
@@ -177,6 +189,7 @@ export function FoliumMountHost<Ctx>({
         return () => {
             // The mod's own disposers first, then what it left behind.
             panelObserver?.disconnect();
+            mobileClearanceStyle?.remove();
             scope.end();
             container.remove();
         };

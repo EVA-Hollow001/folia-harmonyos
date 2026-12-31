@@ -442,5 +442,20 @@
     .bravais-seam .bravais-seam-home-row { gap: 8px; padding: 0 12px; }
     .bravais-seam .bravais-seam-home-row > .bravais-seam-home-filter { width: 150px; }
     .bravais-seam .bravais-seam-home-row .bravais-seam-tools { gap: 2px; }
+    .bravais-seam .bravais-seam-home-row > .bravais-seam-home-row-nav {
+        gap: 8px;
+        touch-action: pan-x;
+        -webkit-overflow-scrolling: touch;
+    }
+    .bravais-seam .bravais-seam-home-row > .bravais-seam-home-row-nav.is-overflowing {
+        padding-right: 18px;
+        mask-image: linear-gradient(to right, #000 calc(100% - 22px), transparent);
+        -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 22px), transparent);
+    }
+    .bravais-seam .bravais-seam-home-row .bravais-seam-home-tab {
+        padding: 6px 10px;
+        font-size: 13px;
+        letter-spacing: 0.04em;
+    }
 }
 

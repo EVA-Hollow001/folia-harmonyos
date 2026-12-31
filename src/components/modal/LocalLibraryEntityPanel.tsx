@@ -72,6 +72,7 @@ export const LocalLibraryEntityPanel = ({
     <div
       data-folia-keyboard-window="true"
       className="fixed inset-0 z-[120] flex items-center justify-center bg-black/60 p-3 backdrop-blur-xl md:p-6"
+      style={{ paddingTop: 'calc(var(--safe-area-top, 0px) + 12px)', paddingBottom: 'calc(var(--safe-area-bottom, 0px) + 12px)' }}
       onMouseDown={event => {
         if (event.target === event.currentTarget) onClose();
       }}
@@ -88,7 +89,7 @@ export const LocalLibraryEntityPanel = ({
         aria-labelledby="local-library-entity-title"
         className={`${panelTheme} flex max-h-[80vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border shadow-2xl backdrop-blur-md`}
       >
-        <header className={`flex shrink-0 items-center justify-between gap-5 border-b px-8 py-6 ${borderTheme}`}>
+        <header className={`flex shrink-0 items-center justify-between gap-5 border-b px-4 py-4 sm:px-8 sm:py-6 ${borderTheme}`}>
           <div className="min-w-0">
             <div className="mb-2 flex items-center gap-2 text-xs font-bold uppercase tracking-[0.25em] opacity-50">
               <span>{entity.kind === 'artist' ? t('localMusic.artistLabel') : t('localMusic.albumLabel')}</span>

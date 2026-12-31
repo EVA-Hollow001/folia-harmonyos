@@ -121,6 +121,7 @@ const CompactCapsuleContent: React.FC<CompactCapsuleContentProps> = ({
             disabled={controlsDisabled}
             collapsed={collapsed}
             hideModButtons={collapsed}
+            stackModButtons={!collapsed}
             variant={variant === 'line' ? 'line' : 'default'}
         />
     );
@@ -186,7 +187,7 @@ const CompactCapsuleContent: React.FC<CompactCapsuleContentProps> = ({
                 : { label: null, primary: cardSong.album ?? null, secondary: null }
         : null;
     const progressRow = isHifiRoute
-        ? <HifiProgressRow className="w-full" isDaylight={isDaylight} disabled={controlsDisabled}>{progressBar('full', false)}</HifiProgressRow>
+        ? <HifiProgressRow className="w-full" isDaylight={isDaylight} disabled={controlsDisabled} stackBadge>{progressBar('full', false)}</HifiProgressRow>
         : progressBar('full', false);
 
     return (

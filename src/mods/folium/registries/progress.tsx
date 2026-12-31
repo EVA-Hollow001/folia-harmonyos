@@ -109,6 +109,11 @@ const keepClickInside = (event: React.MouseEvent) => event.stopPropagation();
  * A leading/trailing button slot. Renders nothing while no mod has a button
  * there. On a collapsed bar, buttons that asked for hideWhenCollapsed are left out.
  */
+export const useHasFoliumProgressButtons = (collapsed = false): boolean => {
+    const entries = useFoliumRegistryEntries(progressButtonsRegistry);
+    return entries.some((entry) => !(collapsed && entry.def.hideWhenCollapsed));
+};
+
 export const FoliumProgressButtons: React.FC<{ slot: FoliumProgressButtonSlot; ctx: FoliumHostContext<FoliumProgressContext>; collapsed?: boolean }> = ({ slot, ctx, collapsed = false }) => {
     const entries = useFoliumRegistryEntries(progressButtonsRegistry);
     const buttons = entries

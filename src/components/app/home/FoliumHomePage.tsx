@@ -130,10 +130,6 @@ export function FoliumHomePage({ entry, extraTabs, account, surfaceProps }: Foli
         const page = sectionRef.current;
         return page ? claimHomePageFocus(page, () => activeTabRef.current) : undefined;
     }, [entry.id]);
-    // 打开或切换模组首页签时，将当前激活项滚动到横向导航栏可视区域中央
-    useEffect(() => {
-        activeTabRef.current?.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
-    }, [entry.id]);
     useEffect(() => {
         const page = sectionRef.current;
         return () => {
@@ -195,8 +191,8 @@ export function FoliumHomePage({ entry, extraTabs, account, surfaceProps }: Foli
             </button>
             <div ref={bindNavGlowHost} className="ohos-immersive-strip ohos-immersive-underline relative flex min-w-0 flex-1">
                 <nav ref={navSwipeRef} {...navSwipeHandlers}
-                    className="relative z-10 flex min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto py-0.5 pr-3 [scrollbar-width:none]"
-                    style={isHarmonyMobile() ? { maskImage: 'linear-gradient(to right, #000 calc(100% - 16px), transparent)', WebkitMaskImage: 'linear-gradient(to right, #000 calc(100% - 16px), transparent)' } : undefined}
+                    className="relative z-10 flex min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto py-0.5 pr-7 [scrollbar-width:none]"
+                    style={isHarmonyMobile() ? { maskImage: 'linear-gradient(to right, #000 calc(100% - 28px), transparent)', WebkitMaskImage: 'linear-gradient(to right, #000 calc(100% - 28px), transparent)' } : undefined}
                     aria-label={t('mods.homePageNavigation')}>
                     {twoLevel ? nativeSources.groups.map(group => <button key={group.key} type="button" data-folium-nav-item="1"
                         disabled={group.target === null}

@@ -136,6 +136,8 @@ type HifiProgressRowProps = {
     className: string;
     isDaylight?: boolean;
     disabled?: boolean;
+    /** 紧凑展开胶囊里把 HiFi 徽标折到进度条下方，避免挤压进度条。 */
+    stackBadge?: boolean;
     /** 进度条（两头的时间加中间的条）。 */
     children: React.ReactNode;
 };
@@ -144,11 +146,20 @@ type HifiProgressRowProps = {
  * HiFi 路线上胶囊的进度行：进度条在前、小牌子在后。这一行是小牌子量宽度的容器；进度条至少留 10rem（两头的时间
  * 共 88px，条本身至少 72px），小牌子在更窄的地方自己截断，挤不掉进度条。
  */
-export const HifiProgressRow: React.FC<HifiProgressRowProps> = ({ className, isDaylight, disabled, children }) => (
-    <div className={`${className} flex items-center gap-2`}>
-        <div className="min-w-40 flex-1">{children}</div>
-        <HifiBadge isDaylight={isDaylight} disabled={disabled} />
-    </div>
+export const HifiProgressRow: React.FC<HifiProgressRowProps> = ({ className, isDaylight, disabled, stackBadge = false, children }) => (
+    stackBadge ? (
+        <div className={`${className} flex flex-col gap-1.5`}>
+            <div className="min-w-0 w-full">{children}</div>
+            <div className="flex justify-center">
+                <HifiBadge isDaylight={isDaylight} disabled={disabled} />
+            </div>
+        </div>
+    ) : (
+        <div className={`${className} flex items-center gap-2`}>
+            <div className="min-w-40 flex-1">{children}</div>
+            <HifiBadge isDaylight={isDaylight} disabled={disabled} />
+        </div>
+    )
 );
 
 export default HifiBadge;

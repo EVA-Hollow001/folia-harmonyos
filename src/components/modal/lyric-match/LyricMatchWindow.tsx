@@ -119,7 +119,8 @@ export const LyricMatchWindow: React.FC<LyricMatchWindowProps> = ({
     return (
         <div
             data-folia-keyboard-window={keepsHotkeys ? undefined : 'true'}
-            className={`fixed inset-0 ${overAllLayers ? 'z-[200]' : 'z-50'} bg-black/60 backdrop-blur-xl flex items-center justify-center p-6`}
+            className={`fixed inset-0 ${overAllLayers ? 'z-[200]' : 'z-50'} bg-black/60 backdrop-blur-xl flex items-center justify-center p-3 sm:p-6`}
+            style={{ paddingTop: 'calc(var(--safe-area-top, 0px) + 12px)', paddingBottom: 'calc(var(--safe-area-bottom, 0px) + 12px)' }}
             onMouseDown={closesOnBackdropClick ? event => { isMouseDownOnOverlayRef.current = event.target === event.currentTarget; } : undefined}
             onClick={closesOnBackdropClick ? event => { if (event.target === event.currentTarget && isMouseDownOnOverlayRef.current) onClose(); } : undefined}
         >
@@ -129,7 +130,7 @@ export const LyricMatchWindow: React.FC<LyricMatchWindowProps> = ({
                 onClick={closesOnBackdropClick ? event => event.stopPropagation() : undefined}
             >
                 {/* Header */}
-                <div className={`px-6 py-4 border-b ${borderColor} flex items-center justify-between`}>
+                <div className={`px-4 py-3 sm:px-6 sm:py-4 border-b ${borderColor} flex items-center justify-between`}>
                     <div className="min-w-0">
                         <h2 className={`text-lg font-bold ${textPrimary}`}>{t('localMusic.matchLyrics')}{titleNote ? ` ${titleNote}` : ''}</h2>
                         {songLine !== undefined && <p className={`mt-1 truncate text-xs ${textSecondary}`}>{songLine}</p>}

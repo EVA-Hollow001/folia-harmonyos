@@ -162,6 +162,8 @@ const SearchWorkspace: React.FC<SearchWorkspaceProps> = ({
                         color: theme.primaryColor,
                         backgroundColor: paperColor,
                         backdropFilter: 'blur(24px)',
+                        paddingTop: 'calc(var(--safe-area-top, 0px) + 16px)',
+                        paddingBottom: 'calc(var(--safe-area-bottom, 0px) + 16px)',
                         '--search-ink': theme.primaryColor,
                         '--search-accent': theme.accentColor,
                         '--search-paper': isDaylight ? '#fafafa' : '#08080a',

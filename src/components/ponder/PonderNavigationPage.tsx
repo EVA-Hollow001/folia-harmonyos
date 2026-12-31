@@ -148,7 +148,11 @@ const PonderNavigationPage: React.FC<PonderNavigationPageProps> = ({ theme, isDa
                     data-folia-keyboard-window="true"
                     data-testid="ponder-navigation"
                     className="fixed inset-0 z-[195] flex items-center justify-center bg-[var(--pd-scrim)] px-4 py-8 backdrop-blur-[18px] sm:px-5 sm:py-12"
-                    style={ponderLayerTokens(isDaylight, theme)}
+                    style={{
+                        ...ponderLayerTokens(isDaylight, theme),
+                        paddingTop: 'calc(var(--safe-area-top, 0px) + 12px)',
+                        paddingBottom: 'calc(var(--safe-area-bottom, 0px) + 12px)',
+                    }}
                     role="dialog"
                     aria-modal="true"
                     aria-label={t('ponder.navigation.title')}
@@ -164,7 +168,7 @@ const PonderNavigationPage: React.FC<PonderNavigationPageProps> = ({ theme, isDa
                         {...layer.panel}
                         ref={panelRef}
                         tabIndex={-1}
-                        className="st-window relative flex h-[90vh] w-full flex-col overflow-hidden rounded-2xl bg-[var(--st-win)] text-[color:var(--st-t1)] shadow-[0_36px_90px_rgba(0,0,0,0.5),0_0_0_1px_var(--st-line2)] md:grid md:h-[86vh] md:w-[960px] md:grid-cols-[216px_minmax(0,1fr)] md:grid-rows-[minmax(0,1fr)]"
+                        className="st-window relative flex h-full max-h-full w-full flex-col overflow-hidden rounded-2xl bg-[var(--st-win)] text-[color:var(--st-t1)] shadow-[0_36px_90px_rgba(0,0,0,0.5),0_0_0_1px_var(--st-line2)] md:grid md:h-[86vh] md:w-[960px] md:grid-cols-[216px_minmax(0,1fr)] md:grid-rows-[minmax(0,1fr)]"
                         // 窗口本身拿着焦点时不画焦点框。
                         style={{ outline: 'none', ...ponderWindowTokens(isDaylight, theme, calm) }}
                     >

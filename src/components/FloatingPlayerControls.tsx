@@ -42,6 +42,8 @@ import CompactCapsuleContent from './floating-player/compact/CompactCapsuleConte
 import { useNowPlayingCardVisibility } from './app/overlays/now-playing-toast/useNowPlayingCardVisibility';
 import { useTransitionBorderCue } from './app/overlays/now-playing-toast/useTransitionBorderCue';
 import { OhosHarmonyCastButton } from './ohos/OhosHarmonyCastButton';
+import { useFoliumHomeTabStore } from '../mods/folium/registries/homeTabs';
+import { isHarmonyMobile } from '../services/mobile/harmonyMobileHost';
 import './floating-player/bottomDock.css';
 
 export interface TrackNavigation {
@@ -194,8 +196,9 @@ const FloatingPlayerControls: React.FC<FloatingPlayerControlsProps> = ({
     const isCompanionOpen = useBottomDockStore(state => Object.keys(state.openCompanions).length > 0);
     const wallLocate = useBottomDockStore(selectWallLocate);
     const hasCompanion = isCompact && companionCount > 0;
-    // 首页上没有挂件（网格集合页右下角是它自己的按钮）时胶囊照旧让出两边，底距也照旧。
-    const isCompactWide = isCompact && (currentView !== 'home' || hasCompanion);
+    const hasFoliumHomeTab = useFoliumHomeTabStore(state => state.activeId !== null);
+    // 紧凑档在模组整页（3D 专辑墙等）或手机竖屏上始终占满可用宽度，避免落入 calc(100vw-120px) 被压窄截断。
+    const isCompactWide = isCompact && (currentView !== 'home' || hasCompanion || hasFoliumHomeTab || isHarmonyMobile());
     const capsuleBaseBottomPx = isCompactWide ? COMPACT_CAPSULE_BASE_BOTTOM_PX : PLAYER_BOTTOM_BAR_BASE_OFFSET_PX;
     // 挂件的面板开着：胶囊不再悬停展开，两块玻璃不叠在一起。
     const isHoverSuppressed = isCompact && isCompanionOpen;
@@ -729,7 +732,7 @@ const FloatingPlayerControls: React.FC<FloatingPlayerControlsProps> = ({
                         // 紧凑档：两侧各留 12，最宽 520（再加模组的加宽量）；bottomDock.css 里挂件的位置按同一组数算。
                         ? 'max-w-[min(calc(544px_+_var(--folium-player-bar-extra,0px)),100vw)] px-3'
                         : currentView === 'home'
-                            ? 'max-w-[calc(100vw-120px)] md:max-w-[min(calc(32rem_+_var(--folium-player-bar-extra,0px)),calc(100vw-120px))]'
+                            ? 'max-w-[min(calc(544px_+_var(--folium-player-bar-extra,0px)),100vw)] px-3 sm:px-0 sm:max-w-[calc(100vw-120px)] md:max-w-[min(calc(32rem_+_var(--folium-player-bar-extra,0px)),calc(100vw-120px))]'
                             : 'max-w-[min(calc(32rem_+_var(--folium-player-bar-extra,0px)),100vw)] px-4'}`}
                 style={{ bottom: bottomBarBottomPx }}
                 onUpdate={invalidateLayout}

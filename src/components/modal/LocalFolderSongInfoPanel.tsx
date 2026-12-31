@@ -33,9 +33,13 @@ export const LocalFolderSongInfoPanel = ({ folderName, songs, assignments, isDay
     const panelTheme = isDaylight ? 'border-black/10 bg-white/90 text-zinc-900' : 'border-white/10 bg-zinc-950/90 text-white';
 
     return (
-        <div data-folia-keyboard-window="true" className="fixed inset-0 z-[120] flex items-center justify-center bg-black/60 p-3 backdrop-blur-xl md:p-6">
+        <div
+            data-folia-keyboard-window="true"
+            className="fixed inset-0 z-[120] flex items-center justify-center bg-black/60 p-3 backdrop-blur-xl md:p-6"
+            style={{ paddingTop: 'calc(var(--safe-area-top, 0px) + 12px)', paddingBottom: 'calc(var(--safe-area-bottom, 0px) + 12px)' }}
+        >
             <div role="dialog" aria-modal="true" className={`${panelTheme} flex max-h-[88vh] w-full max-w-5xl flex-col overflow-hidden rounded-2xl border shadow-2xl`}>
-                <header className="flex items-center justify-between gap-4 border-b border-current/10 px-6 py-5">
+                <header className="flex items-center justify-between gap-4 border-b border-current/10 px-4 py-3.5 sm:px-6 sm:py-5">
                     <div className="min-w-0">
                         <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-[0.18em] opacity-45"><Tags size={14} />{t('localMusic.organizeSongInfo')}</div>
                         <h2 className="mt-1 truncate text-xl font-bold">{folderName}</h2>
@@ -43,7 +47,7 @@ export const LocalFolderSongInfoPanel = ({ folderName, songs, assignments, isDay
                     </div>
                     <button type="button" onClick={onClose} className="rounded-full p-2.5 hover:bg-current/10"><X size={21} /></button>
                 </header>
-                <main className="min-h-0 flex-1 overflow-y-auto p-6 custom-scrollbar">
+                <main className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-6 custom-scrollbar">
                     <FolderAutoMatchEditor
                         songs={songs}
                         assignments={assignments}

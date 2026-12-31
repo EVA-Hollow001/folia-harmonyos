@@ -216,19 +216,20 @@ const LyricsTimelineModal: React.FC<LyricsTimelineModalProps> = ({
                     animate={{ opacity: 1 }}
                     exit={{ opacity: 0 }}
                     data-folia-keyboard-window="true"
-                    className="fixed inset-0 z-[100] flex items-center justify-center bg-black/60 backdrop-blur-md"
+                    className="fixed inset-0 z-[100] flex items-center justify-center bg-black/60 backdrop-blur-md px-3"
+                    style={{ paddingTop: 'calc(var(--safe-area-top, 0px) + 12px)', paddingBottom: 'calc(var(--safe-area-bottom, 0px) + 12px)' }}
                     onClick={onClose}
                 >
                     <motion.div
                         initial={{ scale: 0.9, opacity: 0 }}
                         animate={{ scale: 1, opacity: 1 }}
                         exit={{ scale: 0.9, opacity: 0 }}
-                        className={`w-[90vw] max-w-4xl h-[80vh] ${glassBg} border ${borderColor} rounded-2xl p-8 relative flex flex-col`}
+                        className={`w-full max-w-4xl h-[82vh] ${glassBg} border ${borderColor} rounded-2xl p-4 sm:p-8 relative flex flex-col`}
                         onClick={(e) => e.stopPropagation()}
                     >
                         {/* Header */}
-                        <div className="flex justify-between items-center mb-8 flex-shrink-0">
-                            <h2 className={`text-2xl font-bold ${headerText}`}>{t('timeline.title')}</h2>
+                        <div className="flex justify-between items-center mb-4 sm:mb-6 flex-shrink-0">
+                            <h2 className={`text-lg sm:text-2xl font-bold ${headerText}`}>{t('timeline.title')}</h2>
                             <button
                                 onClick={onClose}
                                 className={`p-2 ${closeBtnHover} rounded-full transition-colors`}
@@ -242,7 +243,7 @@ const LyricsTimelineModal: React.FC<LyricsTimelineModalProps> = ({
                             ref={scrollContainerRef}
                             onScroll={handleScroll}
                             onTouchMove={handleScroll}
-                            className="flex-1 overflow-y-auto overflow-x-hidden px-8 scrollbar-thin scrollbar-thumb-white/20 scrollbar-track-transparent"
+                            className="flex-1 overflow-y-auto overflow-x-hidden px-2 sm:px-8 scrollbar-thin scrollbar-thumb-white/20 scrollbar-track-transparent"
                             style={{
                                 scrollbarWidth: 'thin',
                                 scrollbarColor: 'rgba(255,255,255,0.2) transparent'
