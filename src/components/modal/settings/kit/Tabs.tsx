@@ -38,7 +38,7 @@ export const Tabs: React.FC<TabsProps> = ({ tabs, activeId, onSelect, action, co
     const reduced = useKitReducedMotion();
     const stripRef = useRef<HTMLDivElement>(null);
     const activeRef = useRef<HTMLButtonElement>(null);
-    const { bindRef: bindSwipeRef, handlers: swipeHandlers } = useOhosSwipeSelect<HTMLDivElement>({
+    const { bindRef: bindSwipeRef, bindGlowHost, handlers: swipeHandlers } = useOhosSwipeSelect<HTMLDivElement>({
         axis: 'x',
         itemSelector: 'button[data-tab-id]',
         onSelectByEl: (el) => {
@@ -84,49 +84,51 @@ export const Tabs: React.FC<TabsProps> = ({ tabs, activeId, onSelect, action, co
 
     return (
         <div className="flex border-b border-[var(--st-line)]">
-            {/* layoutScroll: the line is measured inside a strip that may be scrolled sideways. */}
-            <motion.div
-                ref={setStripRefs}
-                {...swipeHandlers}
-                layoutScroll
-                role={contents ? undefined : 'tablist'}
-                aria-label={label}
-                onKeyDown={handleKeyDown}
-                className={`ohos-immersive-strip relative flex min-w-0 flex-1 gap-[18px] overflow-x-auto [scrollbar-width:none] md:gap-[22px] ${className}`}
-            >
-                {tabs.map((tab) => {
-                    const current = tab.id === activeId;
-                    return (
-                        <button
-                            key={tab.id}
-                            data-tab-id={tab.id}
-                            ref={current ? activeRef : undefined}
-                            type="button"
-                            // The mark is a line and a colour; assistive tech and tests need the state said out loud.
-                            role={contents ? undefined : 'tab'}
-                            aria-selected={contents ? undefined : current}
-                            aria-current={contents && current ? 'true' : undefined}
-                            tabIndex={contents || tab.id === stopId ? 0 : -1}
-                            onClick={() => onSelect(tab.id)}
-                            className={`st-focus-inside st-t-fast relative -mx-1 h-9 shrink-0 whitespace-nowrap rounded-md px-1 text-[13px] transition-colors hover:text-[color:var(--st-t1)] ${current ? 'text-[color:var(--st-t1)]' : 'text-[color:var(--st-t2)]'}`}
-                        >
-                            {tab.label}
-                            {tab.dot && <span aria-hidden className="ml-1.5 inline-block h-1.5 w-1.5 rounded-full bg-[var(--st-warn)] align-middle" />}
-                            {current && (
-                                // One line shared by the tabs: framer-motion moves it to the new one,
-                                // and only when the choice changes.
-                                <motion.span
-                                    layoutId={markId}
-                                    layoutDependency={activeId}
-                                    transition={kitTransition('move', reduced)}
-                                    className="absolute inset-x-1 bottom-0 h-0.5 bg-[var(--st-accent)]"
-                                    style={{ borderTopLeftRadius: 2, borderTopRightRadius: 2 }}
-                                />
-                            )}
-                        </button>
-                    );
-                })}
-            </motion.div>
+            <div ref={bindGlowHost} className="ohos-immersive-strip ohos-immersive-underline relative flex min-w-0 flex-1">
+                {/* layoutScroll: the line is measured inside a strip that may be scrolled sideways. */}
+                <motion.div
+                    ref={setStripRefs}
+                    {...swipeHandlers}
+                    layoutScroll
+                    role={contents ? undefined : 'tablist'}
+                    aria-label={label}
+                    onKeyDown={handleKeyDown}
+                    className={`relative z-10 flex min-w-0 flex-1 gap-[18px] overflow-x-auto [scrollbar-width:none] md:gap-[22px] ${className}`}
+                >
+                    {tabs.map((tab) => {
+                        const current = tab.id === activeId;
+                        return (
+                            <button
+                                key={tab.id}
+                                data-tab-id={tab.id}
+                                ref={current ? activeRef : undefined}
+                                type="button"
+                                // The mark is a line and a colour; assistive tech and tests need the state said out loud.
+                                role={contents ? undefined : 'tab'}
+                                aria-selected={contents ? undefined : current}
+                                aria-current={contents && current ? 'true' : undefined}
+                                tabIndex={contents || tab.id === stopId ? 0 : -1}
+                                onClick={() => onSelect(tab.id)}
+                                className={`st-focus-inside st-t-fast relative -mx-1 h-9 shrink-0 whitespace-nowrap rounded-md px-1 text-[13px] transition-colors hover:text-[color:var(--st-t1)] ${current ? 'text-[color:var(--st-t1)]' : 'text-[color:var(--st-t2)]'}`}
+                            >
+                                {tab.label}
+                                {tab.dot && <span aria-hidden className="ml-1.5 inline-block h-1.5 w-1.5 rounded-full bg-[var(--st-warn)] align-middle" />}
+                                {current && (
+                                    // One line shared by the tabs: framer-motion moves it to the new one,
+                                    // and only when the choice changes.
+                                    <motion.span
+                                        layoutId={markId}
+                                        layoutDependency={activeId}
+                                        transition={kitTransition('move', reduced)}
+                                        className="absolute inset-x-1 bottom-0 h-0.5 bg-[var(--st-accent)]"
+                                        style={{ borderTopLeftRadius: 2, borderTopRightRadius: 2 }}
+                                    />
+                                )}
+                            </button>
+                        );
+                    })}
+                </motion.div>
+            </div>
             {/* On the line of the tabs, whatever padding the strip has above them. */}
             {action !== undefined && <div className="flex h-9 shrink-0 items-center self-end pl-3">{action}</div>}
         </div>

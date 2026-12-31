@@ -32,7 +32,7 @@ export const Grid3DHomeTabs: React.FC<Grid3DHomeTabsProps> = ({
     lattice,
 }) => {
     const { t } = useTranslation();
-    const { ref: stripRef, handlers: stripHandlers } = useOhosSwipeSelect<HTMLDivElement>({
+    const { ref: stripRef, bindGlowHost, handlers: stripHandlers } = useOhosSwipeSelect<HTMLDivElement>({
         axis: 'x',
         itemSelector: 'button',
         onSelectByEl: (el) => {
@@ -57,12 +57,11 @@ export const Grid3DHomeTabs: React.FC<Grid3DHomeTabsProps> = ({
 
     return (
         <div
-            ref={stripRef}
-            {...stripHandlers}
+            ref={bindGlowHost}
             className={`ohos-immersive-strip ohos-immersive-clip relative ${navPillBg} backdrop-blur-md p-1 rounded-3xl scale-90 md:scale-100 origin-center max-w-full`}
         >
             {/* 窄屏改为单行顺滑横滚，防止多模组折成多行撑爆顶部；桌面宽度照旧折行居中。 */}
-            <div className="relative z-10 flex max-w-full flex-nowrap items-center gap-0 overflow-x-auto [scrollbar-width:none] sm:inline-flex sm:flex-wrap sm:justify-center sm:overflow-visible" role="navigation">
+            <div ref={stripRef} {...stripHandlers} className="relative z-10 flex max-w-full flex-nowrap items-center gap-0 overflow-x-auto [scrollbar-width:none] sm:inline-flex sm:flex-wrap sm:justify-center sm:overflow-visible" role="navigation">
                 {groups.map((group) => {
                     return (
                         <span key={group.key} title={group.disabledReason || group.label} className="inline-flex">
@@ -78,7 +77,7 @@ export const Grid3DHomeTabs: React.FC<Grid3DHomeTabsProps> = ({
                                 {group.active && (
                                     <motion.span
                                         layoutId={HIGHLIGHT_LAYOUT_ID}
-                                        className="absolute inset-0 rounded-full bg-white shadow-sm"
+                                        className="ohos-immersive-pill absolute inset-0 rounded-full bg-white shadow-sm"
                                         transition={{ type: 'spring', stiffness: 460, damping: 36, mass: 0.9 }}
                                     />
                                 )}

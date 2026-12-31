@@ -40,7 +40,7 @@ const SearchTabs: React.FC<SearchTabsProps> = ({ sources, source, kinds, kind, o
     const getSourceLabel = useSearchSourceLabel();
     const calm = useReducedMotionFor('uiMicroMotion');
     const transition = calm ? { duration: 0 } : MARK_SPRING;
-    const { ref: sourceSwipeRef, handlers: sourceSwipeHandlers } = useOhosSwipeSelect<HTMLElement>({
+    const { ref: sourceSwipeRef, bindGlowHost: bindSourceGlowHost, handlers: sourceSwipeHandlers } = useOhosSwipeSelect<HTMLElement>({
         axis: 'x',
         itemSelector: 'button[data-search-source]',
         onSelectByEl: (el) => {
@@ -48,7 +48,7 @@ const SearchTabs: React.FC<SearchTabsProps> = ({ sources, source, kinds, kind, o
             if (next && next !== source) onSelectSource(next);
         },
     });
-    const { ref: kindSwipeRef, handlers: kindSwipeHandlers } = useOhosSwipeSelect<HTMLDivElement>({
+    const { ref: kindSwipeRef, bindGlowHost: bindKindGlowHost, handlers: kindSwipeHandlers } = useOhosSwipeSelect<HTMLDivElement>({
         axis: 'x',
         itemSelector: 'button[data-search-kind]',
         onSelectByEl: (el) => {
@@ -59,58 +59,62 @@ const SearchTabs: React.FC<SearchTabsProps> = ({ sources, source, kinds, kind, o
 
     return (
         <>
-            <nav
-                ref={sourceSwipeRef}
-                {...sourceSwipeHandlers}
-                className="search-sources ohos-immersive-strip"
-                aria-label={t('search.sources')}
-            >
-                {sources.map(item => (
-                    <button
-                        type="button"
-                        key={item}
-                        data-search-source={item}
-                        onClick={() => {
-                            if (item !== source) onSelectSource(item);
-                        }}
-                        className={`search-source relative z-10 ${item === source ? 'is-active' : ''}`}
-                        aria-current={item === source ? 'true' : undefined}
-                    >
-                        {getSourceLabel(item)}
-                        {item === source && (
-                            <motion.span layoutId="search-source-mark" className="search-source-mark" transition={transition} />
-                        )}
-                    </button>
-                ))}
-            </nav>
-
-            {kinds.length > 1 && (
-                <div
-                    ref={kindSwipeRef}
-                    {...kindSwipeHandlers}
-                    className="search-kinds ohos-immersive-strip"
-                    role="tablist"
-                    aria-label={t('search.kinds')}
+            <div ref={bindSourceGlowHost} className="ohos-immersive-strip ohos-immersive-underline min-w-0">
+                <nav
+                    ref={sourceSwipeRef}
+                    {...sourceSwipeHandlers}
+                    className="search-sources relative z-10"
+                    aria-label={t('search.sources')}
                 >
-                    {kinds.map((item, index) => (
+                    {sources.map(item => (
                         <button
                             type="button"
-                            role="tab"
                             key={item}
-                            data-search-kind={item}
-                            aria-selected={item === kind}
+                            data-search-source={item}
                             onClick={() => {
-                                if (item !== kind) onSelectKind(item);
+                                if (item !== source) onSelectSource(item);
                             }}
-                            className={`search-kind relative z-10 ${item === kind ? 'is-active' : ''}`}
+                            className={`search-source relative z-10 ${item === source ? 'is-active' : ''}`}
+                            aria-current={item === source ? 'true' : undefined}
                         >
-                            {item === kind && (
-                                <motion.span layoutId="search-kind-mark" className="search-kind-mark" transition={transition} />
+                            {getSourceLabel(item)}
+                            {item === source && (
+                                <motion.span layoutId="search-source-mark" className="search-source-mark" transition={transition} />
                             )}
-                            <span className="search-kind-number" aria-hidden="true">{String(index + 1).padStart(2, '0')}</span>
-                            <span className="search-kind-label">{t(KIND_LABEL_KEYS[item])}</span>
                         </button>
                     ))}
+                </nav>
+            </div>
+
+            {kinds.length > 1 && (
+                <div ref={bindKindGlowHost} className="ohos-immersive-strip ohos-immersive-underline min-w-0">
+                    <div
+                        ref={kindSwipeRef}
+                        {...kindSwipeHandlers}
+                        className="search-kinds relative z-10"
+                        role="tablist"
+                        aria-label={t('search.kinds')}
+                    >
+                        {kinds.map((item, index) => (
+                            <button
+                                type="button"
+                                role="tab"
+                                key={item}
+                                data-search-kind={item}
+                                aria-selected={item === kind}
+                                onClick={() => {
+                                    if (item !== kind) onSelectKind(item);
+                                }}
+                                className={`search-kind relative z-10 ${item === kind ? 'is-active' : ''}`}
+                            >
+                                {item === kind && (
+                                    <motion.span layoutId="search-kind-mark" className="search-kind-mark" transition={transition} />
+                                )}
+                                <span className="search-kind-number" aria-hidden="true">{String(index + 1).padStart(2, '0')}</span>
+                                <span className="search-kind-label">{t(KIND_LABEL_KEYS[item])}</span>
+                            </button>
+                        ))}
+                    </div>
                 </div>
             )}
         </>

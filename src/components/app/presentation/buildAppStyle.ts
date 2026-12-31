@@ -1,6 +1,7 @@
 import type { CSSProperties } from 'react';
 import type { Theme } from '../../../types';
 import { getContrastRatio } from '../../../utils/themeColorMath';
+import { ohosImmersiveTokens } from '../../../utils/ohosImmersiveTokens';
 
 // src/components/app/presentation/buildAppStyle.ts
 
@@ -38,6 +39,7 @@ export const buildAppStyle = ({
         '--text-secondary': theme.secondaryColor,
         '--text-accent': theme.accentColor,
         '--text-on-accent': resolveTextOnAccent(theme.accentColor, backgroundColor, theme.primaryColor),
+        ...ohosImmersiveTokens(isDaylight),
         backgroundColor: transparentBackground ? 'transparent' : 'var(--bg-color)',
         color: 'var(--text-primary)',
     } as CSSProperties;

@@ -76,7 +76,7 @@ export function FoliumHomePage({ entry, extraTabs, account, surfaceProps }: Foli
     const calm = useReducedMotionFor('transitionOverlay');
     const isScene = isFoliumSceneMod(entry.modId, entry.id);
     const navHighlightId = useId();
-    const { ref: navSwipeRef, handlers: navSwipeHandlers } = useOhosSwipeSelect<HTMLElement>({
+    const { ref: navSwipeRef, bindGlowHost: bindNavGlowHost, handlers: navSwipeHandlers } = useOhosSwipeSelect<HTMLElement>({
         axis: 'x',
         itemSelector: 'button[data-folium-nav-item]',
         onSelectByEl: (el) => {
@@ -187,35 +187,37 @@ export function FoliumHomePage({ entry, extraTabs, account, surfaceProps }: Foli
                 aria-label={t('mods.homeBackToLibrary')} className="rounded-full p-2 hover:bg-current/10">
                 <ChevronLeft size={20} />
             </button>
-            <nav ref={navSwipeRef} {...navSwipeHandlers}
-                className="ohos-immersive-strip ohos-immersive-clip flex flex-1 flex-nowrap overflow-x-auto [scrollbar-width:none] items-center gap-1 rounded-full p-0.5"
-                aria-label={t('mods.homePageNavigation')}>
-                {twoLevel ? nativeSources.groups.map(group => <button key={group.key} type="button" data-folium-nav-item="1"
-                    disabled={group.target === null}
-                    title={group.disabledReason || group.label} data-home-group={group.key}
-                    onClick={() => { if (group.target) selectNativeHomeTabFromPage(group.target, nativeSources.setTab); }}
-                    className="relative z-10 shrink-0 max-w-[10rem] truncate whitespace-nowrap rounded-full px-3 py-1.5 text-sm opacity-70 hover:opacity-100 disabled:opacity-30">
-                    {group.label}
-                </button>) : nativeSources.tabs.map(tab => <button key={tab.key} type="button" data-folium-nav-item="1"
-                    data-folium-tab-key={tab.key}
-                    disabled={Boolean(tab.disabledReason)}
-                    title={tab.disabledReason || tab.label} onClick={() => { selectNativeHomeTabFromPage(tab.key, nativeSources.setTab); }}
-                    className="relative z-10 shrink-0 whitespace-nowrap rounded-full px-3 py-1.5 text-sm opacity-70 hover:opacity-100 disabled:opacity-30">
-                    {tab.label}
-                </button>)}
-                {extraTabs.map(tab => <button key={tab.id} type="button" data-folium-nav-item="1" data-folium-extra-id={tab.id} aria-pressed={tab.active}
-                    ref={tab.active ? activeTabRef : undefined}
-                    onClick={tab.select} className={`relative z-10 shrink-0 whitespace-nowrap rounded-full px-3 py-1.5 text-sm transition-colors ${tab.active ? 'font-semibold opacity-100' : 'opacity-70 hover:opacity-100'}`}>
-                    {tab.active && (
-                        <motion.span
-                            layoutId={navHighlightId}
-                            transition={calm ? { duration: 0 } : { type: 'spring', stiffness: 460, damping: 36, mass: 0.9 }}
-                            className="ohos-immersive-pill absolute inset-0 rounded-full bg-current/12"
-                        />
-                    )}
-                    <span className="relative z-10">{tab.label}</span>
-                </button>)}
-            </nav>
+            <div ref={bindNavGlowHost} className="ohos-immersive-strip ohos-immersive-clip flex min-w-0 flex-1 rounded-full p-0.5">
+                <nav ref={navSwipeRef} {...navSwipeHandlers}
+                    className="relative z-10 flex min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto [scrollbar-width:none]"
+                    aria-label={t('mods.homePageNavigation')}>
+                    {twoLevel ? nativeSources.groups.map(group => <button key={group.key} type="button" data-folium-nav-item="1"
+                        disabled={group.target === null}
+                        title={group.disabledReason || group.label} data-home-group={group.key}
+                        onClick={() => { if (group.target) selectNativeHomeTabFromPage(group.target, nativeSources.setTab); }}
+                        className="relative z-10 shrink-0 max-w-[10rem] truncate whitespace-nowrap rounded-full px-3 py-1.5 text-sm opacity-70 hover:opacity-100 disabled:opacity-30">
+                        {group.label}
+                    </button>) : nativeSources.tabs.map(tab => <button key={tab.key} type="button" data-folium-nav-item="1"
+                        data-folium-tab-key={tab.key}
+                        disabled={Boolean(tab.disabledReason)}
+                        title={tab.disabledReason || tab.label} onClick={() => { selectNativeHomeTabFromPage(tab.key, nativeSources.setTab); }}
+                        className="relative z-10 shrink-0 whitespace-nowrap rounded-full px-3 py-1.5 text-sm opacity-70 hover:opacity-100 disabled:opacity-30">
+                        {tab.label}
+                    </button>)}
+                    {extraTabs.map(tab => <button key={tab.id} type="button" data-folium-nav-item="1" data-folium-extra-id={tab.id} aria-pressed={tab.active}
+                        ref={tab.active ? activeTabRef : undefined}
+                        onClick={tab.select} className={`relative z-10 shrink-0 whitespace-nowrap rounded-full px-3 py-1.5 text-sm transition-colors ${tab.active ? 'font-semibold opacity-100' : 'opacity-70 hover:opacity-100'}`}>
+                        {tab.active && (
+                            <motion.span
+                                layoutId={navHighlightId}
+                                transition={calm ? { duration: 0 } : { type: 'spring', stiffness: 460, damping: 36, mass: 0.9 }}
+                                className="ohos-immersive-pill absolute inset-0 rounded-full bg-current/12"
+                            />
+                        )}
+                        <span className="relative z-10">{tab.label}</span>
+                    </button>)}
+                </nav>
+            </div>
         </header>
         <AnimatePresence mode="wait">
             <motion.div

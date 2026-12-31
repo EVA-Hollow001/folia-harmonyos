@@ -1,6 +1,7 @@
 import { createContext, useContext, type CSSProperties } from 'react';
 import type { Theme } from '../../../../types';
 import { getContrastRatio } from '../../../../utils/themeColorMath';
+import { ohosImmersiveTokens } from '../../../../utils/ohosImmersiveTokens';
 import './kit.css';
 
 // src/components/modal/settings/kit/kitTheme.ts
@@ -44,6 +45,7 @@ export const settingsTokens = (isDaylight: boolean, theme?: Theme): CSSPropertie
         '--st-track': 'color-mix(in srgb, var(--text-primary) 17%, transparent)',
         '--st-accent': accent,
         '--st-on-accent': onAccentColor(accent),
+        ...ohosImmersiveTokens(isDaylight),
     } as CSSProperties;
 };
 

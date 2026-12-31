@@ -68,7 +68,7 @@ export const Segmented = <T extends string>({ value, options, onChange, fill, di
                                 layoutDependency={value}
                                 transition={kitTransition('move', reduced)}
                                 className="ohos-immersive-pill absolute inset-0 bg-[var(--st-raise)]"
-                                style={{ borderRadius: 6, boxShadow: '0 1px 2px rgba(0, 0, 0, 0.2)' }}
+                                style={{ borderRadius: 6 }}
                             />
                         )}
                         {option.icon

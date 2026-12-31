@@ -46,7 +46,7 @@ export const Segments = <T extends string>({ value, options, onChange, size = 'm
     const markId = useId();
     const reduced = useKitReducedMotion();
     const look = SIZE[size];
-    const { ref: stripRef, handlers: stripHandlers } = useOhosSwipeSelect<HTMLDivElement>({
+    const { ref: stripRef, bindGlowHost, handlers: stripHandlers } = useOhosSwipeSelect<HTMLDivElement>({
         axis: 'x',
         itemSelector: 'button[data-segment-value]',
         onSelectByEl: (el) => {
@@ -75,51 +75,56 @@ export const Segments = <T extends string>({ value, options, onChange, size = 'm
 
     return (
         <div
-            ref={stripRef}
-            {...stripHandlers}
-            role="group"
-            className={`ohos-immersive-strip ohos-immersive-clip ${fill ? 'flex w-full' : 'inline-flex'} overflow-x-auto hide-scrollbar bg-[var(--st-fill)] p-0.5 ${look.box}`}
+            ref={bindGlowHost}
+            className={`ohos-immersive-strip ohos-immersive-clip ${fill ? 'flex w-full' : 'inline-flex max-w-full'} bg-[var(--st-fill)] p-0.5 ${look.box}`}
         >
-            {options.map((option) => {
-                const selected = option.value === value;
-                const share = !fill
-                    ? `shrink-0${option.iconOnly ? ' w-[30px]' : ''}`
-                    : option.iconOnly
-                        ? 'min-w-[34px] flex-[1_0_34px]'
-                        : (hasIconOnly ? 'shrink-0' : 'min-w-0 flex-[1_1_auto]');
-                return (
-                    <Tooltip key={option.value} text={option.tip ?? (option.iconOnly ? option.label : undefined)} className={`relative z-10 flex ${share}`}>
-                        <button
-                            type="button"
-                            {...option.data}
-                            data-segment-value={option.value}
-                            aria-pressed={selected}
-                            aria-label={option.iconOnly ? option.label : undefined}
-                            aria-disabled={option.disabled || undefined}
-                            onClick={() => {
-                                if (!selected && !option.disabled) onChange(option.value);
-                            }}
-                            className={`st-t-fast st-focus-inside relative flex h-full w-full min-w-0 items-center justify-center whitespace-nowrap text-[13px] transition-[color,opacity] ${look.option} ${option.iconOnly ? '' : 'px-2.5'} ${option.disabled ? 'cursor-not-allowed opacity-40' : ''} ${selected ? 'text-[color:var(--st-t1)]' : `text-[color:var(--st-t2)]${option.disabled ? '' : ' hover:text-[color:var(--st-t1)]'}`}`}
-                        >
-                            {selected && (
-                                // One element shared by the options: framer-motion moves it from the
-                                // old choice to the new one, and only when the choice changes.
-                                <motion.span
-                                    layoutId={markId}
-                                    layoutDependency={value}
-                                    transition={kitTransition('move', reduced)}
-                                    className="ohos-immersive-pill absolute inset-0 bg-[var(--st-raise)]"
-                                    style={{ borderRadius: look.markRadius, boxShadow: '0 1px 2px rgba(0, 0, 0, 0.2)' }}
-                                />
-                            )}
-                            <span className="relative flex min-w-0 items-center gap-1.5">
-                                {option.icon}
-                                {!option.iconOnly && <span className="truncate">{option.label}</span>}
-                            </span>
-                        </button>
-                    </Tooltip>
-                );
-            })}
+            <div
+                ref={stripRef}
+                {...stripHandlers}
+                role="group"
+                className={`relative z-10 flex h-full ${fill ? 'w-full' : ''} min-w-0 items-center overflow-x-auto hide-scrollbar`}
+            >
+                {options.map((option) => {
+                    const selected = option.value === value;
+                    const share = !fill
+                        ? `shrink-0${option.iconOnly ? ' w-[30px]' : ''}`
+                        : option.iconOnly
+                            ? 'min-w-[34px] flex-[1_0_34px]'
+                            : (hasIconOnly ? 'shrink-0' : 'min-w-0 flex-[1_1_auto]');
+                    return (
+                        <Tooltip key={option.value} text={option.tip ?? (option.iconOnly ? option.label : undefined)} className={`relative z-10 flex h-full ${share}`}>
+                            <button
+                                type="button"
+                                {...option.data}
+                                data-segment-value={option.value}
+                                aria-pressed={selected}
+                                aria-label={option.iconOnly ? option.label : undefined}
+                                aria-disabled={option.disabled || undefined}
+                                onClick={() => {
+                                    if (!selected && !option.disabled) onChange(option.value);
+                                }}
+                                className={`st-t-fast st-focus-inside relative flex h-full w-full min-w-0 items-center justify-center whitespace-nowrap text-[13px] transition-[color,opacity] ${look.option} ${option.iconOnly ? '' : 'px-2.5'} ${option.disabled ? 'cursor-not-allowed opacity-40' : ''} ${selected ? 'text-[color:var(--st-t1)]' : `text-[color:var(--st-t2)]${option.disabled ? '' : ' hover:text-[color:var(--st-t1)]'}`}`}
+                            >
+                                {selected && (
+                                    // One element shared by the options: framer-motion moves it from the
+                                    // old choice to the new one, and only when the choice changes.
+                                    <motion.span
+                                        layoutId={markId}
+                                        layoutDependency={value}
+                                        transition={kitTransition('move', reduced)}
+                                        className="ohos-immersive-pill absolute inset-0 bg-[var(--st-raise)]"
+                                        style={{ borderRadius: look.markRadius }}
+                                    />
+                                )}
+                                <span className="relative flex min-w-0 items-center gap-1.5">
+                                    {option.icon}
+                                    {!option.iconOnly && <span className="truncate">{option.label}</span>}
+                                </span>
+                            </button>
+                        </Tooltip>
+                    );
+                })}
+            </div>
         </div>
     );
 };

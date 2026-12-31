@@ -71,7 +71,7 @@ export const GridViewTabs: React.FC<GridViewTabsProps> = ({ tabs, isDaylight, on
                         event.currentTarget.blur();
                         onOpenMap();
                     }}
-                    className={`flex h-6 items-center gap-1.5 rounded-full px-3 text-xs font-medium transition-colors ${chrome.softText}`}
+                    className={`relative z-10 flex h-6 items-center gap-1.5 rounded-full px-3 text-xs font-medium transition-colors ${chrome.softText}`}
                 >
                     {mapIcon}
                     <span className="whitespace-nowrap">{mapLabel}</span>
@@ -79,7 +79,7 @@ export const GridViewTabs: React.FC<GridViewTabsProps> = ({ tabs, isDaylight, on
             )}
             {onOpenMap && tabs.length > 0 && <span aria-hidden="true" className={`mx-1 h-3.5 w-px ${chrome.divider}`} />}
             {tabs.length > 0 && (
-                <div role="tablist" aria-label={groupLabel} data-ponder={ponderId} className="flex items-center">
+                <div role="tablist" aria-label={groupLabel} data-ponder={ponderId} className="relative z-10 flex items-center">
                     {tabs.map(tab => {
                         const label = typeof tab.label === 'string' ? tab.label : undefined;
                         const showLabel = tab.active || !tab.icon;
@@ -107,7 +107,7 @@ export const GridViewTabs: React.FC<GridViewTabsProps> = ({ tabs, isDaylight, on
                                     <motion.span
                                         layoutId={highlightId}
                                         transition={transition}
-                                        className={`absolute inset-0 rounded-full ${chrome.activePill}`}
+                                        className={`ohos-immersive-pill absolute inset-0 rounded-full ${chrome.activePill}`}
                                     />
                                 )}
                                 {tab.icon && <span className="relative flex shrink-0 items-center">{tab.icon}</span>}
