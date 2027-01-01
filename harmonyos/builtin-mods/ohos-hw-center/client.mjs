@@ -517,7 +517,7 @@ export default function activate(folium) {
       const t0 = performance.now();
       const url = getSrBase() + '/fg-live?pairIndex=' + p + '&subIndex=1&w=' + SCENE_W + '&h=' + SCENE_H +
         '&predMode=' + st.predMode + '&stepMs=' + encodeURIComponent(stepMs.toFixed(4));
-      fetch(url)
+      fetch(url, { headers: getSrHeaders() })
         .then(async (resp) => {
           if (!resp.ok) {
             let msg = '';

@@ -241,6 +241,7 @@ export class AvSessionManager {
     if (this.audioSessionActivated || this.destroyed) return;
     if (!canIUse('SystemCapability.Multimedia.Audio.Core')) return;
     try {
+      // @SuppressWarnings syscap
       const sessionMgr = audio.getAudioManager().getSessionManager();
       if (!this.audioSessionDeactivatedCb) {
         const cb = (ev: audio.AudioSessionDeactivatedEvent): void => {
@@ -257,6 +258,7 @@ export class AvSessionManager {
           this.audioSessionDeactivatedCb = null;
         }
       }
+      // @SuppressWarnings syscap
       const strategy: audio.AudioSessionStrategy = {
         concurrencyMode: audio.AudioConcurrencyMode.CONCURRENCY_MIX_WITH_OTHERS,
       };
@@ -623,6 +625,7 @@ export class AvSessionManager {
     }
     if (canIUse('SystemCapability.Multimedia.Audio.Core')) {
       try {
+        // @SuppressWarnings syscap
         const sessionMgr = audio.getAudioManager().getSessionManager();
         if (this.audioSessionDeactivatedCb) {
           try { sessionMgr.off('audioSessionDeactivated', this.audioSessionDeactivatedCb); } catch { /* ignore */ }

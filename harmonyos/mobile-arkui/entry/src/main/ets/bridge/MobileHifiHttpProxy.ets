@@ -1,4 +1,5 @@
 import { http, socket } from '@kit.NetworkKit';
+import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { util } from '@kit.ArkTS';
 import { BusinessError } from '@kit.BasicServicesKit';
 
@@ -91,9 +92,31 @@ export class MobileHifiHttpProxy {
     return await this.startingPromise;
   }
 
+  private generateRandomToken(): string {
+    try {
+      if (canIUse('SystemCapability.Security.CryptoFramework.Rand')) {
+        // @SuppressWarnings syscap
+        const rand = cryptoFramework.createRandom();
+        // @SuppressWarnings syscap
+        const blob = rand.generateRandomSync(16);
+        const bytes = blob.data;
+        let hex = '';
+        for (let i = 0; i < bytes.length; i++) {
+          hex += bytes[i].toString(16).padStart(2, '0');
+        }
+        if (hex.length === 32) return hex;
+      }
+    } catch {
+      // fall through to pseudo-random fallback
+    }
+    const r1 = Math.floor(Math.random() * 0xffffffff).toString(16).padStart(8, '0');
+    const r2 = Math.floor(Math.random() * 0xffffffff).toString(16).padStart(8, '0');
+    return `${Date.now().toString(16)}_${this.seq}_${r1}${r2}`;
+  }
+
   registerStream(url: string, headers?: Record<string, string>): string {
     this.seq += 1;
-    const token = `${Date.now().toString(36)}_${this.seq}`;
+    const token = this.generateRandomToken();
     const copiedHeaders: Record<string, string> = {};
     if (headers) {
       const keys = Object.keys(headers);

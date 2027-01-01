@@ -1,4 +1,5 @@
 import { webSocket } from '@kit.NetworkKit';
+import { util } from '@kit.ArkTS';
 import { BusinessError } from '@kit.BasicServicesKit';
 
 export interface WsConnectReq {
@@ -10,6 +11,7 @@ export interface WsConnectReq {
 export interface WsSendReq {
   id: string;
   data: string;
+  isBase64?: boolean;
 }
 
 export interface WsCloseReq {
@@ -20,6 +22,7 @@ export interface WsCloseReq {
 
 export class MobileSocketBridge {
   private sockets: Map<string, webSocket.WebSocket> = new Map<string, webSocket.WebSocket>();
+  private base64Helper: util.Base64Helper = new util.Base64Helper();
   private emit: (event: string, dataJson: string) => void;
 
   constructor(emit: (event: string, dataJson: string) => void) {
@@ -63,6 +66,13 @@ export class MobileSocketBridge {
       }
       if (typeof value === 'string') {
         this.emit('ws:message', JSON.stringify({ id, data: value }));
+      } else if (value instanceof ArrayBuffer) {
+        try {
+          const b64 = this.base64Helper.encodeToStringSync(new Uint8Array(value));
+          this.emit('ws:message', JSON.stringify({ id, data: b64, isBinary: true }));
+        } catch (encErr) {
+          this.emit('ws:error', JSON.stringify({ id, message: String(encErr) }));
+        }
       }
     });
     ws.on('close', (err: BusinessError, value: webSocket.CloseResult) => {
@@ -106,6 +116,11 @@ export class MobileSocketBridge {
     const ws = this.sockets.get(req.id);
     if (!ws) return false;
     try {
+      if (req.isBase64) {
+        const bytes = this.base64Helper.decodeSync(req.data.replace(/\s+/g, ''));
+        const ab = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+        return await ws.send(ab);
+      }
       return await ws.send(req.data);
     } catch (err) {
       const e = err as BusinessError;

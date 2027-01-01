@@ -1,4 +1,6 @@
 import { createRequire } from 'module';
+import { readFileSync } from 'fs';
+import { resolve } from 'path';
 import { describe, expect, it, vi } from 'vitest';
 import { createRangeBackedExternalBlob, parseContentRangeTotal } from '@/services/localMusicService';
 import { shouldConvertCoverToDataUrl } from '@/hooks/useMobileAvSessionSync';
@@ -13,6 +15,7 @@ const lanSync = require('../../harmonyos/electron-layer/ohos-lan-sync.cjs') as {
 };
 const srMod = require('../../harmonyos/electron-layer/ohos-xengine-sr.cjs') as {
     getToken: () => string;
+    hasValidSrToken: (req: { headers?: Record<string, string> }, u: URL) => boolean;
     isAllowedSrOrigin: (origin: string | undefined) => boolean;
     isBlockedSsrfUrl: (rawUrl: string) => boolean;
 };
@@ -52,6 +55,21 @@ describe('HarmonyOS security hardening helpers', () => {
         expect(srMod.isBlockedSsrfUrl('http://[::ffff:127.0.0.1]/')).toBe(true);
         expect(srMod.isBlockedSsrfUrl('file:///etc/passwd')).toBe(true);
         expect(srMod.isBlockedSsrfUrl('https://p1.music.126.net/cover.jpg')).toBe(false);
+    });
+
+    it('validates XEngine SR token from header or query and guards high-cost routes', () => {
+        const token = srMod.getToken();
+        expect(srMod.hasValidSrToken({ headers: { 'x-folia-sr-token': token } }, new URL('http://127.0.0.1/mnn-status'))).toBe(true);
+        expect(srMod.hasValidSrToken({ headers: {} }, new URL(`http://127.0.0.1/fg-live?token=${token}`))).toBe(true);
+        expect(srMod.hasValidSrToken({ headers: { 'x-folia-sr-token': 'bad' } }, new URL('http://127.0.0.1/fg-live'))).toBe(false);
+        expect(srMod.hasValidSrToken({ headers: {} }, new URL('http://127.0.0.1/mnn-status'))).toBe(false);
+
+        const srcText = readFileSync(resolve(process.cwd(), 'harmonyos/electron-layer/ohos-xengine-sr.cjs'), 'utf8');
+        for (const route of ['/mnn-status', '/mnn-htdemucs', '/mnn-beatthis', '/hand-glass', '/fg-live', '/hwcaps']) {
+            const idx = srcText.indexOf(`u.pathname === '${route}'`);
+            expect(idx, `missing route ${route}`).toBeGreaterThan(-1);
+            expect(srcText.slice(idx, idx + 220), `route ${route} missing token guard`).toContain('hasValidSrToken(req, u)');
+        }
     });
 });
 

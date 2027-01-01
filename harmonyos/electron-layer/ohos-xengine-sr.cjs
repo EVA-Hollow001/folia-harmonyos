@@ -581,6 +581,11 @@ function startServer() {
           return;
         }
         if (u.pathname === '/mnn-status') {
+          if (!hasValidSrToken(req, u)) {
+            res.writeHead(403, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: 'invalid sr token' }));
+            return;
+          }
           try {
             const bridge = require('./ohos-mnn-bridge.cjs');
             const st = bridge.status();
@@ -593,6 +598,11 @@ function startServer() {
           return;
         }
         if (u.pathname === '/mnn-htdemucs' && req.method === 'POST') {
+          if (!hasValidSrToken(req, u)) {
+            res.writeHead(403, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: 'invalid sr token' }));
+            return;
+          }
           try {
             const n = Number(u.searchParams.get('n') || 0);
             if (!(n > 0)) { res.writeHead(400); res.end('bad n'); return; }
@@ -619,6 +629,11 @@ function startServer() {
           return;
         }
         if (u.pathname === '/mnn-beatthis' && req.method === 'POST') {
+          if (!hasValidSrToken(req, u)) {
+            res.writeHead(403, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: 'invalid sr token' }));
+            return;
+          }
           try {
             const rawBody = await readBody(req, 16 * 1024 * 1024);
             const body = JSON.parse(rawBody.toString('utf8'));
@@ -642,6 +657,11 @@ function startServer() {
           return;
         }
         if (u.pathname === '/hand-glass') {
+          if (!hasValidSrToken(req, u)) {
+            res.writeHead(403, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: 'invalid sr token' }));
+            return;
+          }
           try {
             const on = u.searchParams.get('on') !== '0';
             const blur = require('./ohos-native-blur.cjs');
@@ -1077,6 +1097,11 @@ function startServer() {
           return;
         }
         if (u.pathname === '/fg-live') {
+          if (!hasValidSrToken(req, u)) {
+            res.writeHead(403, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: 'invalid sr token' }));
+            return;
+          }
           try {
             const ctrl = require('./ohos-hw-control.cjs');
             const W = Math.max(64, Math.min(1280, Number(u.searchParams.get('w')) || 384));
@@ -1112,6 +1137,11 @@ function startServer() {
           return;
         }
         if (u.pathname === '/hwcaps') {
+          if (!hasValidSrToken(req, u)) {
+            res.writeHead(403, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: 'invalid sr token' }));
+            return;
+          }
           const caps = probeHwCaps(u.searchParams.get('fresh') === '1');
           res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
           res.end(JSON.stringify(caps));
