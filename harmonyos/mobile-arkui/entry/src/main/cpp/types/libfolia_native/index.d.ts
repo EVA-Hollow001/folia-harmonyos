@@ -34,3 +34,5 @@ export const usbDirectSeek: (sec: number) => string;
 export const usbDirectSetLoop: (loop: boolean) => string;
 export const usbDirectStop: () => string;
 export const usbGetDirectStatus: () => string;
+export const usbListOutputDevices: () => string;
+export const usbSelectOutputDevice: (deviceKey: string) => string;

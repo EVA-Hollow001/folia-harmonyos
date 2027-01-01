@@ -689,6 +689,11 @@ export class FoliaMobileBridge {
         this.resolveCall(callId, { ok: true, data: this.hifi.getSnapshot() as Object });
         return;
       }
+      if (action === 'hifiListDevices') {
+        const devs = this.usbDac.listOutputDevices();
+        this.resolveCall(callId, { ok: true, data: devs as Object });
+        return;
+      }
       if (action === 'listMobileMods') {
         this.resolveCall(callId, { ok: true, data: this.mods.listMods() as Object });
         return;

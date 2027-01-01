@@ -1077,7 +1077,10 @@ bool EnsureAcClaimedLocked(bool requeryRange) {
     int e = errno;
     g_st.acClaimErrno.store(e);
     g_st.lastClaimStage = "claim_errno";
-    if (e == EBUSY || e == EACCES || e == EPERM) {
+    if (e == ENODEV || e == ESHUTDOWN || e == EBADF || e == ENXIO) {
+        g_st.hidDisconnected.store(true);
+        SetHidMode("disconnected");
+    } else if (e == EBUSY || e == EACCES || e == EPERM) {
         g_st.acKernelBusy.store(true);
     }
     return false;
@@ -1883,7 +1886,12 @@ bool ApplyHwVolumeLocked(int percent, bool hasMutedArg, bool muted, int& rcMaste
                 if (!g_st.acClaimed.load()) g_st.acKernelBusy.store(true);
                 return false;
             }
-            if (errnoMuteOut == ENODEV || errnoMuteOut == ESHUTDOWN || errnoMuteOut == EBADF || errnoMuteOut == ETIMEDOUT) {
+            if (errnoMuteOut == ENODEV || errnoMuteOut == ESHUTDOWN || errnoMuteOut == EBADF || errnoMuteOut == ENXIO) {
+                g_st.hidDisconnected.store(true);
+                SetHidMode("disconnected");
+                return false;
+            }
+            if (errnoMuteOut == ETIMEDOUT) {
                 return false;
             }
         }
@@ -1911,7 +1919,12 @@ bool ApplyHwVolumeLocked(int percent, bool hasMutedArg, bool muted, int& rcMaste
             if (!g_st.acClaimed.load()) g_st.acKernelBusy.store(true);
             return false;
         }
-        if (errnoMasterOut == ENODEV || errnoMasterOut == ESHUTDOWN || errnoMasterOut == EBADF || errnoMasterOut == ETIMEDOUT) {
+        if (errnoMasterOut == ENODEV || errnoMasterOut == ESHUTDOWN || errnoMasterOut == EBADF || errnoMasterOut == ENXIO) {
+            g_st.hidDisconnected.store(true);
+            SetHidMode("disconnected");
+            return false;
+        }
+        if (errnoMasterOut == ETIMEDOUT) {
             return false;
         }
     }
@@ -1973,6 +1986,9 @@ struct SysVolMonitor {
     std::atomic<int> lastPercent{-1};
     std::atomic<uint64_t> cbCount{0};
     std::atomic<uint64_t> applyCount{0};
+    int cachedMin = 0;
+    int cachedMax = 15;
+    bool hasRange = false;
 
     uint64_t pendingSeq = 0;
     int pendingLevel = -1;
@@ -1994,21 +2010,47 @@ void OnSysStreamVolumeChange(void*, int32_t usage, int32_t volumeLevel, bool) {
     g_sysVol.cv.notify_one();
 }
 
-bool ReadSystemMediaVolume(int& levelOut, int& minOut, int& maxOut, bool& mutedOut, int& pctOut) {
+void EmitUsbDisconnected(int err, const std::string& devName) {
+    std::ostringstream o;
+    o << "{\"action\":\"usb-disconnected\""
+      << ",\"errno\":" << err
+      << ",\"source\":\"usb-enodev\""
+      << ",\"deviceName\":\"" << EscapeJson(devName) << "\"}";
+    std::string* payload = new std::string(o.str());
+    std::lock_guard<std::mutex> lk(g_st.hidTsfnMu);
+    if (g_st.hidTsfn) {
+        if (napi_call_threadsafe_function(g_st.hidTsfn, payload, napi_tsfn_nonblocking) != napi_ok) {
+            delete payload;
+        }
+    } else {
+        delete payload;
+    }
+}
+
+bool ReadSystemMediaVolume(int& levelOut, int& minOut, int& maxOut, bool& mutedOut, int& pctOut, bool& rawIsMuteOut, bool refreshRange) {
     if (!g_sysVol.mgr || !g_sysVol.getVol) return false;
     int32_t vol = -1;
     if (g_sysVol.getVol(g_sysVol.mgr, kOhosUsageMusic, &vol) != 0) return false;
-    int32_t minV = 0;
-    int32_t maxV = 15;
-    if (g_sysVol.getMin) {
-        int32_t tmp = 0;
-        if (g_sysVol.getMin(g_sysVol.mgr, kOhosUsageMusic, &tmp) == 0) minV = tmp;
+    int32_t minV = g_sysVol.cachedMin;
+    int32_t maxV = g_sysVol.cachedMax;
+    if (!g_sysVol.hasRange || refreshRange) {
+        int32_t tmpMin = minV;
+        int32_t tmpMax = maxV;
+        if (g_sysVol.getMin) {
+            int32_t t = 0;
+            if (g_sysVol.getMin(g_sysVol.mgr, kOhosUsageMusic, &t) == 0) tmpMin = t;
+        }
+        if (g_sysVol.getMax) {
+            int32_t t = 15;
+            if (g_sysVol.getMax(g_sysVol.mgr, kOhosUsageMusic, &t) == 0 && t > tmpMin) tmpMax = t;
+        }
+        if (tmpMax <= tmpMin) { tmpMin = 0; tmpMax = 15; }
+        minV = tmpMin;
+        maxV = tmpMax;
+        g_sysVol.cachedMin = minV;
+        g_sysVol.cachedMax = maxV;
+        g_sysVol.hasRange = true;
     }
-    if (g_sysVol.getMax) {
-        int32_t tmp = 15;
-        if (g_sysVol.getMax(g_sysVol.mgr, kOhosUsageMusic, &tmp) == 0 && tmp > minV) maxV = tmp;
-    }
-    if (maxV <= minV) { minV = 0; maxV = 15; }
     bool isMutedNow = false;
     if (g_sysVol.isMute) {
         bool m = false;
@@ -2026,6 +2068,7 @@ bool ReadSystemMediaVolume(int& levelOut, int& minOut, int& maxOut, bool& mutedO
     minOut = minV;
     maxOut = maxV;
     mutedOut = muted;
+    rawIsMuteOut = isMutedNow;
     pctOut = pct;
     return true;
 }
@@ -2065,8 +2108,10 @@ void SysVolWorkerLoop() {
         int cbLevel = -1;
         {
             std::unique_lock<std::mutex> lk(g_sysVol.mu);
-            auto waitMs = std::chrono::milliseconds(g_st.acClaimed.load() ? 250 : 1500);
-            g_sysVol.cv.wait_for(lk, waitMs, [&] {
+            int ms = g_st.acClaimed.load()
+                ? (g_sysVol.registered.load() ? 3000 : 400)
+                : 1500;
+            g_sysVol.cv.wait_for(lk, std::chrono::milliseconds(ms), [&] {
                 return g_sysVol.stop.load() || g_sysVol.pendingSeq != handledSeq;
             });
             if (g_sysVol.stop.load()) break;
@@ -2077,7 +2122,7 @@ void SysVolWorkerLoop() {
                 g_sysVol.hasPending = false;
             }
         }
-        bool activeAc = g_st.acClaimed.load();
+        bool activeAc = g_st.acClaimed.load() && !g_st.hidDisconnected.load();
         if (!activeAc) {
             wasAcClaimed = false;
             hasBaseline = false;
@@ -2085,17 +2130,21 @@ void SysVolWorkerLoop() {
         }
         int curLevel = -1, curMin = 0, curMax = 15, curPct = 0;
         bool curMuted = false;
-        if (!ReadSystemMediaVolume(curLevel, curMin, curMax, curMuted, curPct)) {
+        bool rawIsMute = false;
+        if (!ReadSystemMediaVolume(curLevel, curMin, curMax, curMuted, curPct, rawIsMute, cbTriggered)) {
             continue;
         }
         if (cbTriggered && cbLevel >= curMin && cbLevel <= curMax && cbLevel != curLevel) {
             curLevel = cbLevel;
             curPct = std::max(0, std::min(100, static_cast<int>(std::lround(static_cast<double>(curLevel - curMin) * 100.0 / static_cast<double>(curMax - curMin)))));
-            if (curPct == 0) curMuted = true;
+            curMuted = rawIsMute || (curPct == 0);
             g_sysVol.lastLevel.store(curLevel);
             g_sysVol.lastPercent.store(curPct);
             g_sysVol.lastMuted.store(curMuted);
         }
+        auto isFatalUsbErr = [](int e) {
+            return e == ENODEV || e == EBADF || e == ESHUTDOWN || e == ENXIO;
+        };
         if (!wasAcClaimed) {
             wasAcClaimed = true;
             prevLevel = curLevel;
@@ -2103,6 +2152,7 @@ void SysVolWorkerLoop() {
             hasBaseline = true;
             bool shouldEmit = false;
             bool applyOk = false;
+            int fatalErr = 0;
             int16_t dbVal = 0;
             std::string devName;
             {
@@ -2111,16 +2161,24 @@ void SysVolWorkerLoop() {
                     int rcM = -1, errM = 0, rcMu = 0, errMu = 0;
                     applyOk = ApplyHwVolumeLocked(curPct, true, curMuted, rcM, errM, rcMu, errMu, dbVal);
                     g_st.lastSetVolRc.store(rcM);
-                    g_st.lastSetVolErrno.store(errM);
-                    g_st.cachedVolPercent = curPct;
-                    g_st.cachedVolMuted = curMuted;
-                    g_st.hasCachedVol = true;
-                    g_sysVol.applyCount.fetch_add(1);
+                    g_st.lastSetVolErrno.store(errM ? errM : errMu);
+                    if (isFatalUsbErr(errM) || isFatalUsbErr(errMu)) {
+                        fatalErr = isFatalUsbErr(errM) ? errM : errMu;
+                        g_st.hidDisconnected.store(true);
+                        SetHidMode("disconnected");
+                    } else {
+                        g_st.cachedVolPercent = curPct;
+                        g_st.cachedVolMuted = curMuted;
+                        g_st.hasCachedVol = true;
+                        g_sysVol.applyCount.fetch_add(1);
+                        shouldEmit = true;
+                    }
                     devName = g_st.deviceName;
-                    shouldEmit = true;
                 }
             }
-            if (shouldEmit) {
+            if (fatalErr) {
+                EmitUsbDisconnected(fatalErr, devName);
+            } else if (shouldEmit) {
                 EmitSysVolumeEvent(curPct, curMuted, curLevel, curMin, curMax, dbVal, applyOk, devName);
             }
             continue;
@@ -2133,6 +2191,7 @@ void SysVolWorkerLoop() {
         hasBaseline = true;
         bool shouldEmit = false;
         bool applyOk = false;
+        int fatalErr = 0;
         int16_t dbVal = 0;
         std::string devName;
         {
@@ -2141,16 +2200,24 @@ void SysVolWorkerLoop() {
                 int rcM = -1, errM = 0, rcMu = 0, errMu = 0;
                 applyOk = ApplyHwVolumeLocked(curPct, true, curMuted, rcM, errM, rcMu, errMu, dbVal);
                 g_st.lastSetVolRc.store(rcM);
-                g_st.lastSetVolErrno.store(errM);
-                g_st.cachedVolPercent = curPct;
-                g_st.cachedVolMuted = curMuted;
-                g_st.hasCachedVol = true;
-                g_sysVol.applyCount.fetch_add(1);
+                g_st.lastSetVolErrno.store(errM ? errM : errMu);
+                if (isFatalUsbErr(errM) || isFatalUsbErr(errMu)) {
+                    fatalErr = isFatalUsbErr(errM) ? errM : errMu;
+                    g_st.hidDisconnected.store(true);
+                    SetHidMode("disconnected");
+                } else {
+                    g_st.cachedVolPercent = curPct;
+                    g_st.cachedVolMuted = curMuted;
+                    g_st.hasCachedVol = true;
+                    g_sysVol.applyCount.fetch_add(1);
+                    shouldEmit = true;
+                }
                 devName = g_st.deviceName;
-                shouldEmit = true;
             }
         }
-        if (shouldEmit) {
+        if (fatalErr) {
+            EmitUsbDisconnected(fatalErr, devName);
+        } else if (shouldEmit) {
             EmitSysVolumeEvent(curPct, curMuted, curLevel, curMin, curMax, dbVal, applyOk, devName);
         }
     }
@@ -2185,7 +2252,8 @@ void EnsureSysVolMonitorStarted() {
     g_sysVol.loaded.store(true);
     int lvl = -1, mn = 0, mx = 15, pct = 0;
     bool muted = false;
-    ReadSystemMediaVolume(lvl, mn, mx, muted, pct);
+    bool rawIsMute = false;
+    ReadSystemMediaVolume(lvl, mn, mx, muted, pct, rawIsMute, true);
     if (g_sysVol.regCb) {
         int32_t rrc = g_sysVol.regCb(mgr, kOhosUsageMusic, OnSysStreamVolumeChange, nullptr);
         g_sysVol.regRc.store(rrc);
@@ -2498,6 +2566,10 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
             g_st.acClaimErrno.store(0);
         } else {
             int e = errno;
+            if (e == ENODEV || e == ESHUTDOWN || e == EBADF || e == ENXIO) {
+                g_st.hidDisconnected.store(true);
+                SetHidMode("disconnected");
+            }
             g_st.acClaimErrno.store(e);
             g_st.directAudioBusy.store(false);
             setDiagForMe("failed", "claim AC iface failed errno=" + std::to_string(e) + " (" + strerror(e) + ")");
@@ -2511,6 +2583,10 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
 
     if (DisconnectAndClaim(fd, static_cast<unsigned int>(chosen.ifaceId)) != 0) {
         int e = errno;
+        if (e == ENODEV || e == ESHUTDOWN || e == EBADF || e == ENXIO) {
+            g_st.hidDisconnected.store(true);
+            SetHidMode("disconnected");
+        }
         if (claimedAcHere && !g_st.keepAcClaimed.load() && acIface >= 0) {
             ReleaseIface(fd, acIface, true);
             claimedAcHere = false;
@@ -2535,6 +2611,10 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
         si.altsetting = static_cast<unsigned int>(chosen.altSetting);
         if (ioctl(fd, USBDEVFS_SETINTERFACE, &si) != 0) {
             int e = errno;
+            if (e == ENODEV || e == ESHUTDOWN || e == EBADF || e == ENXIO) {
+                g_st.hidDisconnected.store(true);
+                SetHidMode("disconnected");
+            }
             setDiagForMe("failed", "SETINTERFACE alt=" + std::to_string(chosen.altSetting) + " errno=" + std::to_string(e));
             cleanupFf();
             releaseAudioIfaces(true);
@@ -2665,8 +2745,11 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
         }
         if (hasCachedVol) {
             int pct = std::max(0, std::min(100, cachedVolPct));
-            uint8_t muteByte = cachedVolMuted ? 1 : 0;
-            UsbControl(fd, 0x21, 0x01, 0x0100, fuIdx, &muteByte, 1, 80);
+            bool shouldMute = cachedVolMuted || (pct == 0);
+            uint8_t muteByte = shouldMute ? 1 : 0;
+            if (shouldMute) {
+                UsbControl(fd, 0x21, 0x01, 0x0100, fuIdx, &muteByte, 1, 80);
+            }
             int16_t dbVal = (snapVendorId == 0x2fc6 || qMin < 0) ? qMin : static_cast<int16_t>(0x8000);
             if (pct > 0 && qMax > qMin) {
                 int32_t span = static_cast<int32_t>(qMax) - static_cast<int32_t>(qMin);
@@ -2688,6 +2771,9 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
                 if (rL >= 0 || lErr == EPIPE) {
                     rR = UsbControl(fd, 0x21, 0x01, 0x0202, fuIdx, vbuf, 2, 80);
                 }
+            }
+            if (!shouldMute) {
+                UsbControl(fd, 0x21, 0x01, 0x0100, fuIdx, &muteByte, 1, 80);
             }
             if (rM >= 0 || rL >= 0 || rR >= 0) {
                 g_st.volCurDb.store(dbVal);
@@ -4626,6 +4712,253 @@ napi_value GetStatus(napi_env env, napi_callback_info) {
     return MakeString(env, o.str());
 }
 
+// ---- HarmonyOS OH_AudioRoutingManager output device enumeration (USB / BT / NearLink / Wired / Speaker) ----
+struct OhosDeviceArray {
+    uint32_t size;
+    void** descriptors;
+};
+
+struct OhosRouteApi {
+    std::mutex mu;
+    bool tried = false;
+    void* lib = nullptr;
+    int32_t (*getRoutingMgr)(void**) = nullptr;
+    int32_t (*getDevices)(void*, int32_t, OhosDeviceArray**) = nullptr;
+    int32_t (*getAvailableDevices)(void*, int32_t, OhosDeviceArray**) = nullptr;
+    int32_t (*getPreferredOut)(void*, int32_t, OhosDeviceArray**) = nullptr;
+    int32_t (*releaseDevices)(void*, OhosDeviceArray*) = nullptr;
+    int32_t (*getRole)(void*, int32_t*) = nullptr;
+    int32_t (*getType)(void*, int32_t*) = nullptr;
+    int32_t (*getId)(void*, uint32_t*) = nullptr;
+    int32_t (*getName)(void*, char**) = nullptr;
+    int32_t (*getDisplayName)(void*, char**) = nullptr;
+    int32_t (*getAddress)(void*, char**) = nullptr;
+    int32_t (*getSampleRates)(void*, uint32_t**, uint32_t*) = nullptr;
+    int32_t (*getSessionMgr)(void**) = nullptr;
+    int32_t (*setDefaultOut)(void*, int32_t) = nullptr;
+    bool ok = false;
+};
+
+OhosRouteApi g_route;
+
+bool EnsureRouteLoaded() {
+    std::lock_guard<std::mutex> lk(g_route.mu);
+    if (g_route.tried) return g_route.ok;
+    g_route.tried = true;
+    g_route.lib = g_sysVol.lib;
+    if (!g_route.lib) g_route.lib = dlopen("libohaudio.so", RTLD_NOW | RTLD_LOCAL);
+    if (!g_route.lib) g_route.lib = dlopen("/system/lib64/ndk/libohaudio.so", RTLD_NOW | RTLD_LOCAL);
+    if (!g_route.lib) return false;
+    g_route.getRoutingMgr = reinterpret_cast<decltype(g_route.getRoutingMgr)>(dlsym(g_route.lib, "OH_AudioManager_GetAudioRoutingManager"));
+    g_route.getDevices = reinterpret_cast<decltype(g_route.getDevices)>(dlsym(g_route.lib, "OH_AudioRoutingManager_GetDevices"));
+    g_route.getAvailableDevices = reinterpret_cast<decltype(g_route.getAvailableDevices)>(dlsym(g_route.lib, "OH_AudioRoutingManager_GetAvailableDevices"));
+    g_route.getPreferredOut = reinterpret_cast<decltype(g_route.getPreferredOut)>(dlsym(g_route.lib, "OH_AudioRoutingManager_GetPreferredOutputDevice"));
+    g_route.releaseDevices = reinterpret_cast<decltype(g_route.releaseDevices)>(dlsym(g_route.lib, "OH_AudioRoutingManager_ReleaseDevices"));
+    g_route.getRole = reinterpret_cast<decltype(g_route.getRole)>(dlsym(g_route.lib, "OH_AudioDeviceDescriptor_GetDeviceRole"));
+    g_route.getType = reinterpret_cast<decltype(g_route.getType)>(dlsym(g_route.lib, "OH_AudioDeviceDescriptor_GetDeviceType"));
+    g_route.getId = reinterpret_cast<decltype(g_route.getId)>(dlsym(g_route.lib, "OH_AudioDeviceDescriptor_GetDeviceId"));
+    g_route.getName = reinterpret_cast<decltype(g_route.getName)>(dlsym(g_route.lib, "OH_AudioDeviceDescriptor_GetDeviceName"));
+    g_route.getDisplayName = reinterpret_cast<decltype(g_route.getDisplayName)>(dlsym(g_route.lib, "OH_AudioDeviceDescriptor_GetDeviceDisplayName"));
+    g_route.getAddress = reinterpret_cast<decltype(g_route.getAddress)>(dlsym(g_route.lib, "OH_AudioDeviceDescriptor_GetDeviceAddress"));
+    g_route.getSampleRates = reinterpret_cast<decltype(g_route.getSampleRates)>(dlsym(g_route.lib, "OH_AudioDeviceDescriptor_GetDeviceSampleRates"));
+    g_route.getSessionMgr = reinterpret_cast<decltype(g_route.getSessionMgr)>(dlsym(g_route.lib, "OH_AudioManager_GetAudioSessionManager"));
+    g_route.setDefaultOut = reinterpret_cast<decltype(g_route.setDefaultOut)>(dlsym(g_route.lib, "OH_AudioSessionManager_SetDefaultOutputDevice"));
+    g_route.ok = (g_route.getRoutingMgr && g_route.getDevices && g_route.releaseDevices && g_route.getType);
+    return g_route.ok;
+}
+
+const char* OhosDeviceTypeName(int32_t t) {
+    switch (t) {
+        case 31: return "星闪耳机";
+        case 8: return "蓝牙耳机";
+        case 7: return "蓝牙通话";
+        case 22:
+        case 25: return "USB 声卡";
+        case 3:
+        case 4: return "有线耳机";
+        case 23:
+        case 27:
+        case 28: return "数字输出";
+        case 30: return "助听设备";
+        case 2: return "本机扬声器";
+        case 1: return "听筒";
+        default: return "音频输出";
+    }
+}
+
+std::string SanitizeStableSegment(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+            out.push_back(c);
+        } else if (c == ' ' || c == ':' || c == '.') {
+            if (!out.empty() && out.back() != '-') out.push_back('-');
+        }
+    }
+    while (!out.empty() && out.back() == '-') out.pop_back();
+    if (out.size() > 40) out.resize(40);
+    return out;
+}
+
+napi_value ListOutputDevices(napi_env env, napi_callback_info) {
+    if (!EnsureRouteLoaded()) {
+        return MakeString(env, "{\"ok\":false,\"devices\":[],\"error\":\"libohaudio routing unavailable\"}");
+    }
+    void* routingMgr = nullptr;
+    if (g_route.getRoutingMgr(&routingMgr) != 0 || !routingMgr) {
+        return MakeString(env, "{\"ok\":false,\"devices\":[],\"error\":\"GetAudioRoutingManager failed\"}");
+    }
+
+    struct PrefKey { uint32_t id; int32_t type; std::string name; };
+    std::vector<PrefKey> prefs;
+    if (g_route.getPreferredOut) {
+        OhosDeviceArray* parr = nullptr;
+        if (g_route.getPreferredOut(routingMgr, 1, &parr) == 0 && parr) {
+            for (uint32_t i = 0; i < parr->size && parr->descriptors; i++) {
+                void* d = parr->descriptors[i];
+                if (!d) continue;
+                uint32_t id = 0; int32_t tp = 0; char* nm = nullptr;
+                if (g_route.getId) g_route.getId(d, &id);
+                g_route.getType(d, &tp);
+                if (g_route.getName) g_route.getName(d, &nm);
+                prefs.push_back(PrefKey{id, tp, nm ? nm : ""});
+            }
+            g_route.releaseDevices(routingMgr, parr);
+        }
+    }
+
+    struct OutDevInfo {
+        uint32_t id = 0;
+        int32_t type = 0;
+        std::string name;
+        std::string displayName;
+        std::string address;
+        std::string stableKey;
+        uint32_t maxRate = 0;
+        bool isUsb = false;
+        bool direct = false;
+        bool preferred = false;
+    };
+    std::vector<OutDevInfo> collected;
+    auto ingestArray = [&](OhosDeviceArray* arr) {
+        if (!arr) return;
+        for (uint32_t i = 0; i < arr->size && arr->descriptors; i++) {
+            void* d = arr->descriptors[i];
+            if (!d) continue;
+            if (g_route.getRole) {
+                int32_t role = 0;
+                if (g_route.getRole(d, &role) == 0 && role != 0 && role != 2) continue;
+            }
+            int32_t tp = 0;
+            g_route.getType(d, &tp);
+            if (tp == 0 || tp == 15) continue; // skip invalid / mic
+            uint32_t id = 0;
+            if (g_route.getId) g_route.getId(d, &id);
+            char* nmPtr = nullptr; char* dnPtr = nullptr; char* adPtr = nullptr;
+            if (g_route.getName) g_route.getName(d, &nmPtr);
+            if (g_route.getDisplayName) g_route.getDisplayName(d, &dnPtr);
+            if (g_route.getAddress) g_route.getAddress(d, &adPtr);
+            std::string nm = nmPtr ? nmPtr : "";
+            std::string dn = dnPtr ? dnPtr : "";
+            std::string ad = adPtr ? adPtr : "";
+            bool dup = false;
+            for (const auto& ex : collected) {
+                if (ex.type == tp && ((id != 0 && ex.id == id) || (!ad.empty() && ex.address == ad) || (ad.empty() && nm == ex.name && dn == ex.displayName))) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+            uint32_t maxSr = 0;
+            if (g_route.getSampleRates) {
+                uint32_t* rates = nullptr; uint32_t rCnt = 0;
+                if (g_route.getSampleRates(d, &rates, &rCnt) == 0 && rates) {
+                    for (uint32_t r = 0; r < rCnt; r++) {
+                        if (rates[r] > maxSr) maxSr = rates[r];
+                    }
+                }
+            }
+            OutDevInfo info;
+            info.id = id;
+            info.type = tp;
+            info.name = nm;
+            info.displayName = dn;
+            info.address = ad;
+            std::string seg = SanitizeStableSegment(!ad.empty() ? ad : (!nm.empty() ? nm : dn));
+            if (seg.empty()) seg = "default";
+            info.stableKey = "ohaudio/type:" + std::to_string(tp) + "/" + seg;
+            info.maxRate = maxSr;
+            info.isUsb = (tp == 22 || tp == 25);
+            info.direct = info.isUsb || tp == 23 || tp == 27 || tp == 28;
+            for (const auto& pk : prefs) {
+                if ((id != 0 && pk.id == id) || (pk.type == tp && pk.name == nm)) {
+                    info.preferred = true;
+                    break;
+                }
+            }
+            collected.push_back(std::move(info));
+        }
+    };
+
+    OhosDeviceArray* arr1 = nullptr;
+    if (g_route.getDevices(routingMgr, 1, &arr1) == 0 && arr1) {
+        ingestArray(arr1);
+        g_route.releaseDevices(routingMgr, arr1);
+    }
+    if (g_route.getAvailableDevices) {
+        OhosDeviceArray* arr2 = nullptr;
+        if (g_route.getAvailableDevices(routingMgr, 1, &arr2) == 0 && arr2) {
+            ingestArray(arr2);
+            g_route.releaseDevices(routingMgr, arr2);
+        }
+    }
+
+    std::ostringstream o;
+    o << "{\"ok\":true,\"devices\":[";
+    for (size_t i = 0; i < collected.size(); i++) {
+        const auto& d = collected[i];
+        if (i > 0) o << ",";
+        o << "{\"id\":" << d.id
+          << ",\"type\":" << d.type
+          << ",\"typeName\":\"" << EscapeJson(OhosDeviceTypeName(d.type)) << "\""
+          << ",\"name\":\"" << EscapeJson(d.name) << "\""
+          << ",\"displayName\":\"" << EscapeJson(d.displayName) << "\""
+          << ",\"address\":\"" << EscapeJson(d.address) << "\""
+          << ",\"stableKey\":\"" << EscapeJson(d.stableKey) << "\""
+          << ",\"maxSampleRate\":" << d.maxRate
+          << ",\"isUsb\":" << (d.isUsb ? "true" : "false")
+          << ",\"direct\":" << (d.direct ? "true" : "false")
+          << ",\"preferred\":" << (d.preferred ? "true" : "false") << "}";
+    }
+    o << "]}";
+    return MakeString(env, o.str());
+}
+
+napi_value SelectOutputDevice(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1];
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    std::string key = argc >= 1 ? ReadString(env, argv[0]) : "auto";
+    if (!EnsureRouteLoaded() || !g_route.getSessionMgr || !g_route.setDefaultOut) {
+        return MakeString(env, "{\"ok\":false,\"error\":\"setDefaultOut unavailable\"}");
+    }
+    int32_t devType = 1000; // AUDIO_DEVICE_TYPE_DEFAULT
+    if (key.find("ohaudio/type:2/") == 0) devType = 2; // SPEAKER
+    else if (key.find("ohaudio/type:1/") == 0) devType = 1; // EARPIECE
+    void* sessMgr = nullptr;
+    int32_t src = g_route.getSessionMgr(&sessMgr);
+    if (src != 0 || !sessMgr) {
+        std::ostringstream o;
+        o << "{\"ok\":false,\"rc\":" << src << ",\"appliedType\":" << devType << "}";
+        return MakeString(env, o.str());
+    }
+    int32_t rc = g_route.setDefaultOut(sessMgr, devType);
+    std::ostringstream o;
+    o << "{\"ok\":" << (rc == 0 ? "true" : "false") << ",\"rc\":" << rc << ",\"appliedType\":" << devType << "}";
+    return MakeString(env, o.str());
+}
+
 } // namespace
 
 void RegisterUsbDacExports(napi_env env, napi_value exports) {
@@ -4651,4 +4984,6 @@ void RegisterUsbDacExports(napi_env env, napi_value exports) {
     reg("usbDirectSetLoop", DirectSetLoop);
     reg("usbDirectStop", DirectStop);
     reg("usbGetDirectStatus", GetDirectStatus);
+    reg("usbListOutputDevices", ListOutputDevices);
+    reg("usbSelectOutputDevice", SelectOutputDevice);
 }

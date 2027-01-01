@@ -1,5 +1,6 @@
 import type { HifiTrackSource } from './hifiTrackLoad';
 import { resolveMobileLocalAudioUrl } from '../mobile/mobileLocalLibrary';
+import { useHifiSettingsStore } from '../../stores/useHifiSettingsStore';
 
 const resolveLocalTapUrl = (source: HifiTrackSource): string | null => (
     source.kind === 'local' && source.file.size <= 0
@@ -43,7 +44,7 @@ const isMobileHost = () => (
 
 const isExclusiveOutput = () => {
     try {
-        return localStorage.getItem('folia_hifi_exclusive') === 'true';
+        return useHifiSettingsStore.getState().exclusive;
     } catch {
         return false;
     }
@@ -157,10 +158,10 @@ const applySpectrumSourceNow = (source: HifiTrackSource) => {
             if (res?.proxyUrl) {
                 applyUrl(res.proxyUrl, true);
             } else {
-                applyUrl(source.streamUrl, false);
+                currentIdentity = null;
             }
         }).catch(() => {
-            if (currentIdentity === identity) applyUrl(source.streamUrl, false);
+            if (currentIdentity === identity) currentIdentity = null;
         });
         return;
     }

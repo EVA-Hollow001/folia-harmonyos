@@ -230,6 +230,10 @@ const USER_ORIGIN: AudioEqualizerChangeOrigin = { kind: 'user' };
 const COMMAND_ORIGIN: AudioEqualizerChangeOrigin = { kind: 'command' };
 const HOST_ORIGIN: AudioEqualizerChangeOrigin = { kind: 'host' };
 
+const clampVolume01 = (value: number): number => (
+    Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : 1
+);
+
 const readStoredVolume = () => {
     if (typeof window === 'undefined') {
         return 1;
@@ -237,7 +241,7 @@ const readStoredVolume = () => {
 
     const saved = localStorage.getItem('player_volume');
     const parsed = saved !== null ? parseFloat(saved) : 1;
-    return Number.isFinite(parsed) ? parsed : 1;
+    return clampVolume01(parsed);
 };
 
 export type AudioSettingsState = {
@@ -545,7 +549,8 @@ export const useAudioSettingsStore = create<AudioSettingsState>((set, get) => ({
     },
     openAudioEqualizer: () => set({ isAudioEqualizerOpen: true }),
     closeAudioEqualizer: () => set({ isAudioEqualizerOpen: false }),
-    handleSetVolume: (val) => {
+    handleSetVolume: (rawVal) => {
+        const val = clampVolume01(rawVal);
         if (typeof window !== 'undefined') {
             localStorage.setItem('player_volume', String(val));
         }

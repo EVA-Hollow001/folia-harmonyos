@@ -30,6 +30,7 @@ export class MobileHifiHttpProxy {
   private server: socket.TCPSocketServer | null = null;
   private port: number = 0;
   private started: boolean = false;
+  private destroyed: boolean = false;
   private startingPromise: Promise<number> | null = null;
   private seq: number = 0;
   private entries: Map<string, ProxyStreamEntry> = new Map<string, ProxyStreamEntry>();
@@ -62,6 +63,10 @@ export class MobileHifiHttpProxy {
         const srv = socket.constructTCPSocketServerInstance();
         try {
           await srv.listen({ address: '127.0.0.1', port: p, family: 1 });
+          if (this.destroyed) {
+            try { await srv.close(); } catch { /* ignore */ }
+            return 0;
+          }
           srv.on('connect', (conn: socket.TCPSocketConnection) => {
             this.handleConnection(conn);
           });
@@ -246,17 +251,17 @@ export class MobileHifiHttpProxy {
           + 'Access-Control-Allow-Headers: Range, Content-Type\r\n'
           + 'Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\n'
           + 'Connection: close\r\n\r\n';
-        void this.sendText(conn, preflight).finally(cleanup);
+        void this.sendText(conn, preflight).catch(() => { /* ignore */ }).finally(cleanup);
         return;
       }
       if (!parsed.path.startsWith('/s/')) {
-        void this.sendText(conn, 'HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n').finally(cleanup);
+        void this.sendText(conn, 'HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n').catch(() => { /* ignore */ }).finally(cleanup);
         return;
       }
       const token = parsed.path.substring(3).split('?')[0];
       const entry = this.entries.get(token);
       if (!entry) {
-        void this.sendText(conn, 'HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n').finally(cleanup);
+        void this.sendText(conn, 'HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n').catch(() => { /* ignore */ }).finally(cleanup);
         return;
       }
       // 刷新 LRU 热度，保护当前正在播放或频繁 seek 的流 token
@@ -283,7 +288,17 @@ export class MobileHifiHttpProxy {
     }
     const isHead = parsed.method === 'HEAD';
     if (parsed.range) {
-      reqHeaders['Range'] = parsed.range;
+      const openRangeMatch = /^bytes=(\d+)-\s*$/i.exec(parsed.range.trim());
+      if (openRangeMatch) {
+        const rangeStart = parseInt(openRangeMatch[1], 10);
+        if (Number.isFinite(rangeStart) && rangeStart >= 0) {
+          reqHeaders['Range'] = `bytes=${rangeStart}-${rangeStart + (4 * 1024 * 1024) - 1}`;
+        } else {
+          reqHeaders['Range'] = parsed.range;
+        }
+      } else {
+        reqHeaders['Range'] = parsed.range;
+      }
     } else if (isHead) {
       // 兼容禁 HEAD 的 CDN（如 B 站音频节点）：内部改用 GET + Range: bytes=0-0 探测真实长度与类型
       reqHeaders['Range'] = 'bytes=0-0';
@@ -394,137 +409,180 @@ export class MobileHifiHttpProxy {
       });
     };
 
-    client.on('headersReceive', (rawHeaders: Object) => {
-      if (headersSent || headersDeferred || state.closed) return;
-      const norm: Record<string, string> = {};
-      const keys = Object.keys(rawHeaders);
-      for (let i = 0; i < keys.length; i++) {
-        const k = keys[i];
-        const v = (rawHeaders as Record<string, Object>)[k];
-        if (v !== undefined && v !== null) {
-          norm[k.toLowerCase()] = String(v);
-        }
-      }
-      pendingRespHead = buildHeadText(norm);
-      if (isSuspectMime(norm)) {
-        if (upstreamDone && upstreamStatus >= 400) {
-          sendErrorStatus(upstreamStatus);
-          return;
-        }
-        if (upstreamDone && upstreamStatus > 0 && upstreamStatus < 400) {
-          flushDeferredAsOk(true);
-          return;
-        }
-        headersDeferred = true;
-        return;
-      }
-      headersSent = true;
-      sendChain = sendChain.then(() => {
-        if (state.closed) return;
-        return this.sendText(conn, pendingRespHead);
-      }).catch(() => {
-        cleanup();
-      });
-      if (isHead) {
-        sendChain = sendChain.finally(() => {
-          cleanup();
-        });
-      }
-    });
-
-    client.on('dataReceive', (data: ArrayBuffer) => {
-      if (state.closed || isHead) return;
-      const byteLen = data.byteLength;
-      if (headersDeferred) {
-        if (bufferedBytes + byteLen <= MAX_SUSPECT_BUFFER) {
-          bufferedChunks.push(data.slice(0));
-          bufferedBytes += byteLen;
-          return;
-        }
-        // 超过 64KB 说明并非短错误 JSON/HTML，转为直通放行
-        flushDeferredAsOk(false);
-      }
-      if (pendingBytes + byteLen > MAX_PENDING_BYTES) {
-        this.log(`[FoliaHifiProxy] backpressure abort pending=${pendingBytes} add=${byteLen}`);
-        cleanup();
-        return;
-      }
-      const copy = data.slice(0);
-      if (!headersSent) {
-        headersSent = true;
-        const fallbackHead = 'HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\nConnection: close\r\n\r\n';
-        sendChain = sendChain.then(() => {
-          if (state.closed) return;
-          return this.sendText(conn, fallbackHead);
-        }).catch(() => {
-          cleanup();
-        });
-      }
-      pendingBytes += byteLen;
-      sendChain = sendChain.then(() => {
-        if (state.closed) return;
-        return this.sendBytes(conn, copy);
-      }).catch(() => {
-        cleanup();
-      }).finally(() => {
-        pendingBytes = Math.max(0, pendingBytes - byteLen);
-      });
-    });
-
-    client.on('dataEnd', () => {
-      if (headersDeferred) {
-        if (upstreamDone && upstreamStatus >= 400) {
-          sendErrorStatus(upstreamStatus);
-        } else if (upstreamDone) {
-          flushDeferredAsOk(true);
-        }
-        return;
-      }
-      sendChain = sendChain.finally(() => {
-        cleanup();
-      });
-    });
-
+    let redirectLocation = '';
     const opts: http.HttpRequestOptions = {
       method: http.RequestMethod.GET,
       header: reqHeaders,
       connectTimeout: 15000,
       readTimeout: 60000,
+      maxRedirects: 0,
       remoteValidation: 'skip',
     };
-    void client.requestInStream(entry.url, opts).then((code: number) => {
-      upstreamStatus = code;
-      upstreamDone = true;
-      if (code >= 400 && !headersSent && !state.closed) {
-        sendErrorStatus(code);
-        return;
-      }
-      if ((headersDeferred || (!headersSent && code >= 200 && code < 400)) && !state.closed) {
-        flushDeferredAsOk(true);
-        return;
-      }
-      if (!headersDeferred && headersSent && !state.closed) {
+    const runAttempt = (targetUrl: string, headersMap: Record<string, string>, hop: number): void => {
+      const attemptClient = hop === 0 ? client : http.createHttp();
+      redirectLocation = '';
+      let hopStatus = 0;
+      let hopIsRedirect = false;
+      const attemptOpts: http.HttpRequestOptions = {
+        method: http.RequestMethod.GET,
+        header: headersMap,
+        connectTimeout: 15000,
+        readTimeout: 60000,
+        maxRedirects: 0,
+        remoteValidation: 'skip',
+      };
+      attemptClient.on('headersReceive', (rawHeaders: Object) => {
+        if (state.closed) return;
+        const norm: Record<string, string> = {};
+        const keys = Object.keys(rawHeaders);
+        for (let i = 0; i < keys.length; i++) {
+          const k = keys[i];
+          const v = (rawHeaders as Record<string, Object>)[k];
+          if (v !== undefined && v !== null) {
+            norm[k.toLowerCase()] = String(v);
+          }
+        }
+        const loc = norm['location'] ?? '';
+        if (loc && hop < 5 && (hopStatus === 301 || hopStatus === 302 || hopStatus === 303 || hopStatus === 307 || hopStatus === 308 || !norm['content-type'])) {
+          redirectLocation = loc;
+          hopIsRedirect = true;
+          return;
+        }
+        if (headersSent || headersDeferred) return;
+        pendingRespHead = buildHeadText(norm);
+        if (isSuspectMime(norm)) {
+          if (upstreamDone && upstreamStatus >= 400) {
+            sendErrorStatus(upstreamStatus);
+            return;
+          }
+          if (upstreamDone && upstreamStatus > 0 && upstreamStatus < 400) {
+            flushDeferredAsOk(true);
+            return;
+          }
+          headersDeferred = true;
+          return;
+        }
+        headersSent = true;
+        sendChain = sendChain.then(() => {
+          if (state.closed) return;
+          return this.sendText(conn, pendingRespHead);
+        }).catch(() => {
+          cleanup();
+        });
+        if (isHead) {
+          sendChain = sendChain.finally(() => {
+            cleanup();
+          });
+        }
+      });
+      attemptClient.on('dataReceive', (data: ArrayBuffer) => {
+        if (state.closed || isHead || hopIsRedirect) return;
+        const byteLen = data.byteLength;
+        if (headersDeferred) {
+          if (bufferedBytes + byteLen <= MAX_SUSPECT_BUFFER) {
+            bufferedChunks.push(data.slice(0));
+            bufferedBytes += byteLen;
+            return;
+          }
+          flushDeferredAsOk(false);
+        }
+        if (pendingBytes + byteLen > MAX_PENDING_BYTES) {
+          this.log(`[FoliaHifiProxy] backpressure abort pending=${pendingBytes} add=${byteLen}`);
+          cleanup();
+          return;
+        }
+        const copy = data.slice(0);
+        if (!headersSent) {
+          headersSent = true;
+          const fallbackHead = 'HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\nConnection: close\r\n\r\n';
+          sendChain = sendChain.then(() => {
+            if (state.closed) return;
+            return this.sendText(conn, fallbackHead);
+          }).catch(() => {
+            cleanup();
+          });
+        }
+        pendingBytes += byteLen;
+        sendChain = sendChain.then(() => {
+          if (state.closed) return;
+          return this.sendBytes(conn, copy);
+        }).catch(() => {
+          cleanup();
+        }).finally(() => {
+          pendingBytes = Math.max(0, pendingBytes - byteLen);
+        });
+      });
+      attemptClient.on('dataEnd', () => {
+        if (hopIsRedirect) return;
+        if (headersDeferred) {
+          if (upstreamDone && upstreamStatus >= 400) {
+            sendErrorStatus(upstreamStatus);
+          } else if (upstreamDone) {
+            flushDeferredAsOk(true);
+          }
+          return;
+        }
         sendChain = sendChain.finally(() => {
           cleanup();
         });
-      }
-    }).catch((err: BusinessError) => {
-      upstreamDone = true;
-      const msg = err?.message ?? String(err);
-      if (!state.closed && msg.indexOf('Failed to write the received data') < 0) {
-        this.log(`[FoliaHifiProxy] stream err: ${msg}`);
-      }
-      if (!headersSent && !state.closed) {
-        void this.sendText(conn, 'HTTP/1.1 502 Bad Gateway\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\nContent-Length: 0\r\n\r\n').finally(cleanup);
-      } else {
-        sendChain = sendChain.finally(() => {
-          cleanup();
-        });
-      }
-    });
+      });
+      void attemptClient.requestInStream(targetUrl, attemptOpts).then((code: number) => {
+        hopStatus = code;
+        if ((code === 301 || code === 302 || code === 303 || code === 307 || code === 308) && redirectLocation && hop < 5 && !state.closed) {
+          const nextUrl = redirectLocation.trim();
+          if (nextUrl.toLowerCase().startsWith('http://') || nextUrl.toLowerCase().startsWith('https://')) {
+            const origOrigin = targetUrl.replace(/^(https?:\/\/[^/?#]+).*$/i, '$1').toLowerCase();
+            const nextOrigin = nextUrl.replace(/^(https?:\/\/[^/?#]+).*$/i, '$1').toLowerCase();
+            const nextHeaders: Record<string, string> = {};
+            const hk = Object.keys(headersMap);
+            for (let i = 0; i < hk.length; i++) {
+              const k = hk[i];
+              if (origOrigin !== nextOrigin && (k.toLowerCase() === 'authorization' || k.toLowerCase() === 'cookie')) continue;
+              nextHeaders[k] = headersMap[k];
+            }
+            if (hop > 0) {
+              try { attemptClient.destroy(); } catch { /* ignore */ }
+            }
+            runAttempt(nextUrl, nextHeaders, hop + 1);
+            return;
+          }
+        }
+        upstreamStatus = code;
+        upstreamDone = true;
+        if (code >= 400 && !headersSent && !state.closed) {
+          sendErrorStatus(code);
+          return;
+        }
+        if ((headersDeferred || (!headersSent && code >= 200 && code < 400)) && !state.closed) {
+          flushDeferredAsOk(true);
+          return;
+        }
+        if (!headersDeferred && headersSent && !state.closed) {
+          sendChain = sendChain.finally(() => {
+            cleanup();
+          });
+        }
+      }).catch((err: BusinessError) => {
+        upstreamDone = true;
+        const msg = err?.message ?? String(err);
+        if (!state.closed && msg.indexOf('Failed to write the received data') < 0) {
+          this.log(`[FoliaHifiProxy] stream err: ${msg}`);
+        }
+        if (!headersSent && !state.closed) {
+          void this.sendText(conn, 'HTTP/1.1 502 Bad Gateway\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\nContent-Length: 0\r\n\r\n').catch(() => { /* ignore */ }).finally(cleanup);
+        } else {
+          sendChain = sendChain.finally(() => {
+            cleanup();
+          });
+        }
+      });
+    };
+    void opts;
+    runAttempt(entry.url, reqHeaders, 0);
   }
 
   destroy(): void {
+    this.destroyed = true;
     const copy = this.activeCleanups.slice();
     this.activeCleanups = [];
     for (let i = 0; i < copy.length; i++) {
@@ -537,7 +595,7 @@ export class MobileHifiHttpProxy {
     this.entries.clear();
     if (this.server) {
       try {
-        void this.server.close();
+        void this.server.close().catch(() => { /* ignore */ });
       } catch {
         // ignore
       }

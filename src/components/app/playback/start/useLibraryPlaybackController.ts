@@ -4,6 +4,7 @@ import type { MotionValue } from 'framer-motion';
 import { LyricParserFactory } from '../../../../utils/lyrics/LyricParserFactory';
 import { getFromCacheWithMigration, getLocalSong, getLocalSongs, removeFromCache, saveLocalSong, saveToCache } from '../../../../services/db';
 import { getCachedCoverUrl, loadCachedOrFetchCover } from '../../../../services/coverCache';
+import { resolveMobileNavidromeStreamUrl } from '../../../../services/mobile/mobileHifiAdapter';
 import { ensureLocalSongCoverAsset } from '../../../../services/localMusicService';
 import { createFoliaPlaylistFromPickedSongs, toggleFoliaSongFavorite, toggleLocalSongFavorite } from '../../../../services/foliaPlaylist/foliaPlaylistService';
 import { likesGoToFolia } from '../../../../utils/foliaHeart';
@@ -1143,7 +1144,10 @@ export function useLibraryPlaybackController({
                     stillWanted: stillWanted.onceShown,
                 });
             } else {
-                setAudioSrc(recoveredRepresentation?.url ?? audio.streamUrl);
+                const rawUrl = recoveredRepresentation?.url ?? audio.streamUrl;
+                const targetUrl = recoveredRepresentation?.url ? rawUrl : await resolveMobileNavidromeStreamUrl(rawUrl);
+                if (!stillWanted.onceShown()) return;
+                setAudioSrc(targetUrl);
             }
             setIsLyricsLoading(false);
             // The lyrics came with the match data; a song without any may get some from a mod.

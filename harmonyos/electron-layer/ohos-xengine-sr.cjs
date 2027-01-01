@@ -704,10 +704,11 @@ function startServer() {
                   var cLoop = window.__ohosLoopFiber;
                   if (cLoop && cLoop.memoizedProps && typeof cLoop.memoizedProps.onToggleLoop === 'function') loopProps = cLoop.memoizedProps;
 
-                  var __skipHeavy = __rcAuthoritative || !!(lines && lines.length && lyrTime !== null && lyrTime !== undefined);
-                  if (!__skipHeavy && (!starSet || !songObj || !favFn || !loopProps)) {
+                  var __needLyrics = !(lines && lines.length && lyrTime !== null && lyrTime !== undefined);
+                  var __needHeavy = !__rcAuthoritative && (!starSet || !songObj || !favFn || !loopProps);
+                  if (__needLyrics || __needHeavy) {
                     var stack = rf ? [rf] : [], visited = new WeakSet(), cnt = 0;
-                    while (stack.length && cnt < 6500 && !__skipHeavy && (!starSet || !songObj || !favFn || !loopProps)) {
+                    while (stack.length && cnt < 6500 && (__needLyrics || __needHeavy)) {
                       var f = stack.pop();
                       if (!f || visited.has(f)) continue;
                       visited.add(f); cnt++;
@@ -726,6 +727,8 @@ function startServer() {
                         if (!favFn && typeof p.isFoliaSongLiked === 'function') { favFn = p.isFoliaSongLiked; window.__ohosFavFn = favFn; }
                         if (!loopProps && typeof p.onToggleLoop === 'function') { loopProps = p; window.__ohosLoopFiber = f; }
                       }
+                      __needLyrics = !(lines && lines.length && lyrTime !== null && lyrTime !== undefined);
+                      __needHeavy = !__rcAuthoritative && (!starSet || !songObj || !favFn || !loopProps);
                       if (!starSet || !songObj) {
                         if (!starSet) {
                           var so2 = findInHooks(f, matchStoreObj);

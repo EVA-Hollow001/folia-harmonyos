@@ -1511,7 +1511,7 @@ export function usePlaybackQueueController({
 
         const stepFromSong = heldSong ?? options?.fromSong ?? currentSong;
         let nextIndex = -1;
-        if (trueRandomMode && !isFmMode) {
+        if (trueRandomMode && !isFmMode && loopMode !== 'one') {
             nextIndex = consumeTrueRandomNext(playQueue, stepFromSong, isQueueSongPlayable, {
                 recordHistory: options?.unavailableSkipCount === undefined && !options?.fromSong,
                 excludeKey: options?.fromSong ? getPlaybackSongKey(options.fromSong) : null,
@@ -1548,7 +1548,7 @@ export function usePlaybackQueueController({
         const currentIndex = queueIndexOf(playQueue, stepFromSong);
         let prevIndex = -1;
         if (trueRandomMode && !isFmMode) {
-            prevIndex = popTrueRandomPrevIndex(playQueue, stepFromSong);
+            prevIndex = popTrueRandomPrevIndex(playQueue, stepFromSong, isQueueSongPlayable);
         }
         if (prevIndex < 0) {
             // Nor does Personal FM jump back from its first track to the newest one at the queue's end.

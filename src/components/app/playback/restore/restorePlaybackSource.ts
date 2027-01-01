@@ -7,6 +7,7 @@ import { getLocalLibraryCatalogSnapshot } from '../../../../services/localLibrar
 import { withLocalAlbumCovers } from '../../../../library/core/collection/cover/localAlbumCovers.service';
 import { localCollectionCovers } from '../../../../library/core/collection/cover/localCollectionCovers.service';
 import { getNavidromeConfig } from '../../../../services/navidromeService';
+import { resolveMobileNavidromeStreamUrl } from '../../../../services/mobile/mobileHifiAdapter';
 import { applyOnlineAudioSourceMetadata } from '../../../../services/onlinePlayback';
 import { notifyPlaybackFailed } from '../../../../services/hostExtensionHooks';
 import { wholeQueueWritesSoFar } from '../../../../services/wholeQueueWrites';
@@ -227,7 +228,9 @@ const restoreSourceForSong = async (
                 ...deferredHifiLoad(overtaken),
             });
         } else {
-            setAudioSrc(audio.streamUrl);
+            const targetUrl = await resolveMobileNavidromeStreamUrl(audio.streamUrl);
+            if (overtaken()) return 'stale';
+            setAudioSrc(targetUrl);
         }
         const restoredCoverUrl = getSongCoverUrl(song) || navidromeSongToRestore.navidromeData.coverArtUrl;
         if (restoredCoverUrl) {

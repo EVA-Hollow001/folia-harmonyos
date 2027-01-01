@@ -1,9 +1,10 @@
-import React, { useLayoutEffect, useRef } from 'react';
+import React, { useLayoutEffect, useMemo, useRef } from 'react';
 import { ShaderMount } from '@paper-design/shaders-react';
 import type { PaperShaderElement } from '@paper-design/shaders';
 import type { MotionValue } from 'framer-motion';
 import { buildProgressBorderUniforms, pulsingBorderProgressFragmentShader } from './pulsingBorderProgressShader';
 import { updatePaperShaderUniforms } from '../../../../utils/paperShaderUniforms';
+import { createPaperShaderReleaseRef, PAPER_SHADER_CONTEXT_ATTRIBUTES } from '../../../../utils/paperShaderContext';
 // src/components/app/overlays/now-playing-toast/PulsingBorderProgress.tsx
 
 /**
@@ -100,6 +101,7 @@ const PulsingBorderProgress: React.FC<PulsingBorderProgressProps> = ({
     style,
 }) => {
     const elementRef = useRef<PaperShaderElement>(null);
+    const releaseRef = useMemo(() => createPaperShaderReleaseRef(elementRef), []);
     const latestProgress = useRef(clampProgress(progress.get()));
     const sentProgress = useRef(latestProgress.current);
     const merged = { ...DEFAULT_BORDER_TUNING, ...tuning };
@@ -155,7 +157,8 @@ const PulsingBorderProgress: React.FC<PulsingBorderProgressProps> = ({
 
     return (
         <ShaderMount
-            ref={elementRef}
+            ref={releaseRef}
+            webGlContextAttributes={PAPER_SHADER_CONTEXT_ATTRIBUTES}
             className={className}
             fragmentShader={pulsingBorderProgressFragmentShader}
             uniforms={uniforms}

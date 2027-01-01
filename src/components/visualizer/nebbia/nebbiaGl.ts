@@ -97,8 +97,8 @@ export class NebbiaGl {
         this.breath = makeTex(gl, 8);
         this.bld = scene !== 'aquarium' ? new NebbiaBuildingCache(gl, 9) : null;
         this.noise = new NebbiaNoiseTex(gl, 15);
-        // 雪夜街道窗外一直在下雪，融雪玻璃上贴着雪：雪花和贴窗的雪共用一个程序
-        this.snow = scene === 'snowNight' || glass === 'snow' ? new NebbiaSnowGl(gl, 1) : null;
+        // 雪夜街道窗外一直在下雪，融雪玻璃上贴着雪：雪花和贴窗的雪共用一个程序（使用独立单元 0 避免与凝露 fogGl 的单元 1 冲突）
+        this.snow = scene === 'snowNight' || glass === 'snow' ? new NebbiaSnowGl(gl, 0) : null;
         this.fireflies = glass === 'dew' ? new NebbiaFireflyGl(gl) : null;
 
         this.spriteVao = gl.createVertexArray()!;
@@ -288,6 +288,7 @@ export class NebbiaGl {
      */
     render(mask: NebbiaSegments, breath: { canvas: HTMLCanvasElement; version: number } | null, drops: number[], field: number[] | Float32Array, u: NebbiaUniforms, fieldChanged = true) {
         const { gl, U } = this;
+        if (gl.isContextLost()) return;
         const { main, fog, bldFill, noise } = this.build.programs;
         this.mask.draw(mask);
         // 白气画布重画过才重传；尺寸没变时只覆盖内容，不重新分配纹理

@@ -134,7 +134,7 @@ if (uWet > 0.0 || uRain > 0.0) {
     // 路面不平：一层低频的扰动让倒影的轮廓弯一弯，水洼里弯得少。
     vec2 wobble = vec2(kNoise(kp * 2.7 + 3.1), kNoise(kp * 2.7 - 11.4)) - 0.5;
     vec2 ruv = rc.xy / rc.w + ripple.xy * mix(0.004, 0.018, puddle) + wobble * mix(0.012, 0.005, puddle) + kick.xy * mix(0.09, 0.15, puddle);
-    vec3 reflection = kReflect(ruv, 1.0 - puddle);
+    vec3 reflection = uReflectStrength > 0.0 ? kReflect(ruv, 1.0 - puddle) : vec3(0.0);
     // 灯底下才闪：按这一点受的直射光（含高光）亮度。
     float lit = dot(reflectedLight.directDiffuse, vec3(0.299, 0.587, 0.114));
     float glint = kGlint(kp, uTime) * uRain * smoothstep(0.03, 0.4, lit) * (1.0 - min(1.0, uMachiSnow * 1.5));
@@ -149,10 +149,16 @@ if (uWet > 0.0 || uRain > 0.0) {
 /** 倒影的强度（画质里关了倒影时是 0）。 */
 const REFLECT_STRENGTH = 0.75;
 
+const makeEmptyReflectionTex = () => {
+    const tex = new THREE.DataTexture(new Uint8Array(4), 1, 1, THREE.RGBAFormat);
+    tex.needsUpdate = true;
+    return tex;
+};
+
 export class MachiGround {
     readonly uniforms: MachiGroundUniforms = {
         uTime: { value: 0 },
-        uReflection: { value: null },
+        uReflection: { value: makeEmptyReflectionTex() },
         uReflectMatrix: { value: new THREE.Matrix4() },
         uPuddleOffset: { value: new THREE.Vector2() },
         uPuddleAmount: { value: 0.6 },

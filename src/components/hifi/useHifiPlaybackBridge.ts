@@ -100,6 +100,7 @@ export function useHifiPlaybackBridge({
     const replayGainMode = usePlaybackStore(state => state.replayGainMode);
     const replayGainAppliedDb = usePlaybackStore(state => state.replayGainAppliedDb);
     const playerState = usePlaybackStore(state => state.playerState);
+    const isLoadingToPlay = usePlaybackStore(state => state.isLoadingToPlay);
     const usbHwActive = useUsbHwVolumeStore(state => state.active);
     const usbDirectModeEnabled = useUsbHwVolumeStore(state => state.directModeEnabled);
     const loopFile = effectiveLoopMode === 'one';
@@ -135,7 +136,8 @@ export function useHifiPlaybackBridge({
             });
         };
         void pollUsb();
-        const timer = window.setInterval(() => { void pollUsb(); }, 3000);
+        const pollMs = (usbHwActive || usbDirectModeEnabled) ? 3000 : 8000;
+        const timer = window.setInterval(() => { void pollUsb(); }, pollMs);
         const mobileOn = (window as unknown as {
             foliaMobile?: { on?: (name: string, fn: (data?: unknown) => void) => () => void };
         }).foliaMobile?.on;
@@ -147,62 +149,64 @@ export function useHifiPlaybackBridge({
             window.clearInterval(timer);
             if (typeof offAc === 'function') offAc();
         };
-    }, []);
+    }, [usbDirectModeEnabled, usbHwActive]);
 
     // 鸿蒙 USB 独占与在线 Web Audio 路由共存：
     // 在线音源（QQ/LX/B站/网易云等）走 playbackRoute === 'web' (ohaudio)。若此时仍占着 AC 接口，
-    // 内核驱动无法挂载 W2-ACG 会导致声音从扬声器外放；播放/暂停 Web 曲目期间保持释放 AC（避免暂停/继续抖动），
+    // 内核驱动无法挂载 W2-ACG 会导致声音从扬声器外放；播放/暂停/载入 Web 曲目期间保持释放 AC（避免切歌瞬态抖动），
     // 切回 HiFi 或停止后重新接管。
     const acYieldedForWebRef = useRef(false);
+    const acOpSeqRef = useRef(0);
     useEffect(() => {
         if (!isOhosUsbDacHost() || !usbDirectModeEnabled) {
             acYieldedForWebRef.current = false;
             return;
         }
         const isWebSessionActive = playbackRoute === 'web'
-            && (playerState === PlayerState.PLAYING || playerState === PlayerState.PAUSED);
+            && (playerState === PlayerState.PLAYING || playerState === PlayerState.PAUSED || isLoadingToPlay);
         if (isWebSessionActive && !acYieldedForWebRef.current) {
             acYieldedForWebRef.current = true;
+            const mySeq = ++acOpSeqRef.current;
             useUsbHwVolumeStore.getState().setUsbHwStatus({ active: false, acClaimed: false });
             void invokeOhosUsbDac<{ ok?: boolean; acClaimed?: boolean }>('usbDacClaimAudioControl', { claim: false, forWeb: true })
                 .then((res) => {
-                    if (res) {
-                        useUsbHwVolumeStore.getState().setUsbHwStatus({
-                            active: false,
-                            acClaimed: Boolean(res.acClaimed),
-                        });
-                    }
+                    if (mySeq !== acOpSeqRef.current || !res) return;
+                    useUsbHwVolumeStore.getState().setUsbHwStatus({
+                        active: false,
+                        acClaimed: Boolean(res.acClaimed),
+                    });
                 });
         } else if (!isWebSessionActive && acYieldedForWebRef.current) {
             acYieldedForWebRef.current = false;
+            const mySeq = ++acOpSeqRef.current;
             void invokeOhosUsbDac<{ ok?: boolean; acClaimed?: boolean }>('usbDacClaimAudioControl', { claim: true, forWeb: false })
                 .then((res) => {
-                    if (res?.acClaimed) {
-                        void invokeOhosUsbDac<{
-                            status?: {
-                                open?: boolean;
-                                acClaimed?: boolean;
-                                hasFeatureUnit?: boolean;
-                                directModeEnabled?: boolean;
-                                deviceName?: string;
-                                volCurDb?: number;
-                                volCurRc?: number;
-                            };
-                        }>('usbDacList').then((listRes) => {
-                            const st = listRes?.status;
-                            if (!st) return;
-                            useUsbHwVolumeStore.getState().setUsbHwStatus({
-                                active: Boolean(st.open && st.acClaimed && st.hasFeatureUnit),
-                                acClaimed: Boolean(st.acClaimed),
-                                directModeEnabled: Boolean(st.directModeEnabled),
-                                deviceName: String(st.deviceName || ''),
-                                volCurDb: typeof st.volCurRc === 'number' && st.volCurRc >= 0 && typeof st.volCurDb === 'number' ? st.volCurDb : null,
-                            });
+                    if (mySeq !== acOpSeqRef.current || !res?.acClaimed) return;
+                    void invokeOhosUsbDac<{
+                        status?: {
+                            open?: boolean;
+                            acClaimed?: boolean;
+                            hasFeatureUnit?: boolean;
+                            directModeEnabled?: boolean;
+                            deviceName?: string;
+                            volCurDb?: number;
+                            volCurRc?: number;
+                        };
+                    }>('usbDacList').then((listRes) => {
+                        if (mySeq !== acOpSeqRef.current) return;
+                        const st = listRes?.status;
+                        if (!st) return;
+                        useUsbHwVolumeStore.getState().setUsbHwStatus({
+                            active: Boolean(st.open && st.acClaimed && st.hasFeatureUnit),
+                            acClaimed: Boolean(st.acClaimed),
+                            directModeEnabled: Boolean(st.directModeEnabled),
+                            deviceName: String(st.deviceName || ''),
+                            volCurDb: typeof st.volCurRc === 'number' && st.volCurRc >= 0 && typeof st.volCurDb === 'number' ? st.volCurDb : null,
                         });
-                    }
+                    });
                 });
         }
-    }, [playbackRoute, playerState, usbDirectModeEnabled]);
+    }, [isLoadingToPlay, playbackRoute, playerState, usbDirectModeEnabled]);
 
     // USB 硬件音量直控同步（线性 0..100 -> UAC2 Feature Unit SET_CUR -> W2 屏幕 0..100）。
     // 刚接管或切换静音时立即下发防 100% 炸耳，快速拖动滑杆时 40ms 轻防抖。

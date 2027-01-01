@@ -14,6 +14,7 @@ import { analyseTrackOffThread, measureProgramLoudnessOffThread, melSpectrogramO
 import { analyseBeatGrid, canRunBeatThis } from '../analysis/beatThis';
 import { getTrackBeatGrid } from '../analysis/beatGrid';
 import { decodeAtRate, readLocalTrackFile, toMidSide } from '../analysis/trackAudio';
+import { resolveMobileNavidromeStreamUrl } from '../mobile/mobileHifiAdapter';
 import { decodeTrackAtRate, giveTrackBytes, trackBytesFit } from '../analysis/trackBytes';
 import {
     measureEdges,
@@ -295,13 +296,28 @@ type BytesResult =
  * If the server ignores the Range header it answers 200 with the whole file, which is exactly the
  * download this path exists to avoid, so the body is cancelled rather than used.
  */
+const failedPrefixUrls = new Map<string, number>();
+const FAILED_PREFIX_TTL_MS = 5 * 60 * 1000;
+
 const readPrefix = async (audioUrl: string): Promise<BytesResult> => {
-    const response = await fetch(audioUrl, { headers: { Range: `bytes=0-${PREFIX_BYTES - 1}` } });
-    if (response.status !== 206) {
-        await response.body?.cancel();
+    const failedAt = failedPrefixUrls.get(audioUrl);
+    if (failedAt && Date.now() - failedAt < FAILED_PREFIX_TTL_MS) {
         return { skipped: RANGE_REFUSED };
     }
-    return { bytes: await response.arrayBuffer(), partial: true };
+    const fetchUrl = await resolveMobileNavidromeStreamUrl(audioUrl);
+    try {
+        const response = await fetch(fetchUrl, { headers: { Range: `bytes=0-${PREFIX_BYTES - 1}` } });
+        if (response.status !== 206) {
+            await response.body?.cancel();
+            return { skipped: RANGE_REFUSED };
+        }
+        failedPrefixUrls.delete(audioUrl);
+        return { bytes: await response.arrayBuffer(), partial: true };
+    } catch {
+        if (failedPrefixUrls.size > 128) failedPrefixUrls.clear();
+        failedPrefixUrls.set(audioUrl, Date.now());
+        return { skipped: RANGE_REFUSED };
+    }
 };
 
 /**

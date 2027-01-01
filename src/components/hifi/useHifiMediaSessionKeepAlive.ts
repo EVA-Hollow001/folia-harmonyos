@@ -6,6 +6,7 @@ import { hifiMediaShim } from '../../services/hifi/hifiMediaShim';
 import { useHifiTrackStore } from '../../services/hifi/hifiTrackStore';
 import { useMainProcessMediaControls } from './useHifiMpris';
 import { useNativeSmtcActive } from '../systemMediaControls/useNativeSmtc';
+import { isHarmonyMobile } from '../../services/mobile/harmonyMobileHost';
 
 // src/components/hifi/useHifiMediaSessionKeepAlive.ts
 // mpv 发声时页面里没有在放的媒体元素，Chromium 就不向系统登记媒体会话（Linux 的 MPRIS、Windows 的 SMTC、macOS 的正在播放）。
@@ -57,7 +58,7 @@ export const isExclusiveHifiOutput = ({ platform, exclusive, audioDevice }: {
     exclusive: boolean;
     audioDevice: string;
 }): boolean => (
-    ((platform === 'win32' || platform === 'darwin') && exclusive) || /^alsa\/hw:/i.test(audioDevice)
+    ((platform === 'win32' || platform === 'darwin' || platform === 'openharmony') && exclusive) || /^alsa\/hw:/i.test(audioDevice)
 );
 
 export type KeepAliveAction = 'play' | 'pause' | 'remove';
@@ -166,7 +167,7 @@ export function useHifiMediaSessionKeepAlive() {
 
     const exclusiveOutput = isExclusiveHifiOutput({ platform: currentPlatform(), exclusive, audioDevice });
     const nativeSmtc = useNativeSmtcActive();
-    const mainProcessMediaControls = useMainProcessMediaControls() || nativeSmtc;
+    const mainProcessMediaControls = useMainProcessMediaControls() || nativeSmtc || isHarmonyMobile();
     const action = keepAliveAction({ route, enginePlaying, exclusiveOutput, mainProcessMediaControls });
 
     useEffect(() => {

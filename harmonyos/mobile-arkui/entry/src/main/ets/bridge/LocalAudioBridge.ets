@@ -502,11 +502,11 @@ export class LocalAudioBridge {
       if (length <= 0) return new ArrayBuffer(0);
       const buf = new ArrayBuffer(length);
       const outBytes = new Uint8Array(buf);
+      const chunk = new ArrayBuffer(Math.min(length, 262144));
       let totalRead = 0;
       while (totalRead < length) {
-        const remain = length - totalRead;
-        const chunk = new ArrayBuffer(remain);
-        const n = fs.readSync(file.fd, chunk, { offset: safeStart + totalRead, length: remain });
+        const toRead = Math.min(length - totalRead, 262144);
+        const n = fs.readSync(file.fd, chunk, { offset: safeStart + totalRead, length: toRead });
         if (n <= 0) break;
         outBytes.set(new Uint8Array(chunk, 0, n), totalRead);
         totalRead += n;

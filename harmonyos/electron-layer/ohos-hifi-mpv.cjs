@@ -70,6 +70,15 @@ function formatOhosDeviceLabel(d) {
   if (d.isUsb) {
     return rawName ? `USB 声卡 · ${rawName}${rateLabel}${prefTag}` : `USB 声卡${rateLabel}${prefTag}`;
   }
+  if (d.type === 31) {
+    return rawName && rawName !== d.displayName ? `星闪耳机 · ${rawName}${rateLabel}${prefTag}` : `星闪耳机${rateLabel}${prefTag}`;
+  }
+  if (d.type === 8) {
+    return rawName && rawName !== d.displayName ? `蓝牙耳机 · ${rawName}${rateLabel}${prefTag}` : `蓝牙耳机${rateLabel}${prefTag}`;
+  }
+  if (d.type === 7) {
+    return rawName && rawName !== d.displayName ? `蓝牙通话 · ${rawName}${rateLabel}${prefTag}` : `蓝牙通话${rateLabel}${prefTag}`;
+  }
   if (d.type === 2) {
     return `本机扬声器${rateLabel}${prefTag}`;
   }
@@ -110,7 +119,9 @@ function getOhosOutputDevices() {
       if (Boolean(a.preferred) !== Boolean(b.preferred)) return a.preferred ? -1 : 1;
       return 0;
     });
+    let hasUsbEntry = false;
     for (const d of sorted) {
+      if (d.isUsb) hasUsbEntry = true;
       const stableKey = (typeof d.stableKey === 'string' && d.stableKey)
         ? d.stableKey
         : `ohaudio/type:${d.type}/default`;
@@ -120,6 +131,25 @@ function getOhosOutputDevices() {
         driver: 'ohaudio',
         direct: Boolean(d.direct || d.isUsb),
       });
+    }
+    if (!hasUsbEntry && global.__ohosUsbDac && typeof global.__ohosUsbDac.listDevices === 'function') {
+      try {
+        const listed = global.__ohosUsbDac.listDevices();
+        const stUsb = typeof global.__ohosUsbDac.getStatus === 'function' ? global.__ohosUsbDac.getStatus() : {};
+        const usbDevs = (listed && Array.isArray(listed.devices)) ? listed.devices : [];
+        for (let i = 0; i < usbDevs.length; i++) {
+          const u = usbDevs[i];
+          if (!u || !u.deviceName) continue;
+          const tag = (stUsb && stUsb.directModeEnabled && stUsb.acClaimed) ? ' [USB 独占]' : (u.hasPermission ? ' [USB 直连]' : '');
+          const desc = u.productName ? `USB 声卡 · ${u.productName}${tag}` : `USB 声卡 · ${u.deviceName}${tag}`;
+          out.splice(1 + i, 0, {
+            name: `usb-uac2/${u.deviceName}`,
+            description: desc,
+            driver: 'usb-uac2',
+            direct: true,
+          });
+        }
+      } catch (_) {}
     }
     return out;
   } catch (e) {
@@ -179,11 +209,15 @@ function applyOhosDeviceAndExclusive(deviceName, exclusive, opts = {}) {
   }
 
   if (typeof exclusive === 'boolean') {
-    selectedOhosExclusive = Boolean(exclusive);
-    if (forceExclusive || selectedOhosExclusive !== appliedOhosExclusive) {
+    const suppressForUsb = Boolean(opts && opts.suppressExclusiveForUsbDirect);
+    if (!suppressForUsb) {
+      selectedOhosExclusive = Boolean(exclusive);
+    }
+    const effectiveExclusive = suppressForUsb ? false : selectedOhosExclusive;
+    if (forceExclusive || effectiveExclusive !== appliedOhosExclusive) {
       try {
-        const res = JSON.parse(ar.setExclusiveSession(selectedOhosExclusive));
-        console.info('[ohos-hifi] setExclusiveSession(' + selectedOhosExclusive + ') -> ' + JSON.stringify(res));
+        const res = JSON.parse(ar.setExclusiveSession(effectiveExclusive));
+        console.info('[ohos-hifi] setExclusiveSession(' + effectiveExclusive + ') -> ' + JSON.stringify(res));
         appliedOhosExclusive = Boolean(res && res.ok && res.active);
       } catch (e) {
         console.warn('[ohos-hifi] setExclusiveSession err: ' + String((e && e.message) || e));
@@ -279,6 +313,8 @@ function nodeHttpFetchOnce(url, init) {
       resRef = res;
       settled = true;
       if (res.socket) res.socket.setTimeout(0);
+      res.on('close', cleanupSignal);
+      res.on('error', cleanupSignal);
       const status = res.statusCode || 502;
       if ((status === 301 || status === 302 || status === 303 || status === 307 || status === 308) && res.headers && res.headers.location) {
         cleanupSignal();
@@ -294,12 +330,11 @@ function nodeHttpFetchOnce(url, init) {
         reject(err);
         return;
       }
-      res.on('close', cleanupSignal);
-      res.on('error', cleanupSignal);
-      let body = Readable.toWeb(res);
+      let body = null;
       if (status === 204 || status === 205 || status === 304) {
         res.resume();
-        body = null;
+      } else {
+        body = Readable.toWeb(res);
       }
       try {
         resolve(new Response(body, {
@@ -616,6 +651,9 @@ function ohosSpawnMpv(cmd, args, opts) {
     const fallbackToOhaudio = (reason) => {
       const savedCmd = directPendingCmd;
       const savedUrl = directPendingUrl;
+      const savedPos = directLastTimePos;
+      const savedPaused = directStartedSent ? directLastPaused : directInitialPaused;
+      const savedLoop = directCachedLoop;
       log('USB UAC2 direct fallback -> ohaudio: ' + reason);
       cleanupDirect();
       const usbDacNow = global.__ohosUsbDacApi;
@@ -628,7 +666,15 @@ function ohosSpawnMpv(cmd, args, opts) {
           }
         }
         if (!destroyed && handle && bridgeApi && savedCmd) {
+          applyOhosDeviceAndExclusive(selectedOhosDevice, selectedOhosExclusive, { forceDevice: selectedOhosDevice !== 'auto', forceExclusive: selectedOhosExclusive });
+          bridgeApi.cmd(handle, ['set_property', 'loop-file', savedLoop ? 'inf' : 'no'], 0);
+          bridgeApi.cmd(handle, ['set_property', 'pause', savedPaused ? 'yes' : 'no'], 0);
           const strArgs = savedCmd.map(toArgStr);
+          if (savedPos > 0.5 && !strArgs.some((a) => a.includes('start='))) {
+            if (strArgs.length === 2) strArgs.push('replace');
+            if (strArgs.length === 3) strArgs.push('-1');
+            strArgs.push('start=' + savedPos.toFixed(2));
+          }
           const rc = bridgeApi.cmd(handle, strArgs, 0);
           if (rc < 0) log('fallback ohaudio loadfile rc=' + rc + ' url=' + savedUrl.slice(0, 120));
         }
@@ -655,6 +701,12 @@ function ohosSpawnMpv(cmd, args, opts) {
         if (!st) return;
         if (st.state === 'failed') {
           fallbackToOhaudio(st.lastDirectError || 'direct worker failed');
+          return;
+        }
+        if (st.state === 'stopped' || st.state === 'idle') {
+          log('USB UAC2 externally stopped (state=' + st.state + ') entry=' + myEntryId);
+          cleanupDirect();
+          socket.pushFromMpv(JSON.stringify({ event: 'end-file', reason: 'stop', playlist_entry_id: myEntryId }));
           return;
         }
         if (st.state === 'playing' && !directStartedSent) {
@@ -722,6 +774,10 @@ function ohosSpawnMpv(cmd, args, opts) {
         const loadUrl = String(cmdArr[1] || '');
         const loadMode = cmdArr.length >= 3 ? String(cmdArr[2] || 'replace') : 'replace';
         const isAppend = loadMode.startsWith('append');
+        if (isAppend && (directActive || directStarting)) {
+          reply('unsupported');
+          return;
+        }
         if (!isAppend && usbDac && typeof usbDac.isDirectReady === 'function' && usbDac.isDirectReady()) {
           // Parse optional start=<sec> and pause=yes|true|1 from loadfile options (arg 4 or 5)
           let startSec = 0;
@@ -1004,6 +1060,11 @@ function ohosSpawnMpv(cmd, args, opts) {
         } catch (e) {}
         return;
       }
+      if (directActive || directStarting) {
+        if (s.includes('"event":"property-change"') || s.includes('"event":"start-file"') || s.includes('"event":"file-loaded"') || s.includes('"event":"end-file"') || s.includes('"event":"playback-restart"')) {
+          return;
+        }
+      }
       socket.pushFromMpv(s);
       try {
         if (s.includes('"event":"end-file"')) {
@@ -1077,7 +1138,7 @@ function install() {
             configure: async (cfg) => {
               const safeCfg = Object.assign({}, cfg || {});
               const usbDirectWillHandle = Boolean(global.__ohosUsbDac && typeof global.__ohosUsbDac.isDirectReady === 'function' && global.__ohosUsbDac.isDirectReady());
-              applyOhosDeviceAndExclusive(safeCfg.audioDevice || 'auto', usbDirectWillHandle ? false : safeCfg.exclusive, { forceDevice: true });
+              applyOhosDeviceAndExclusive(safeCfg.audioDevice || 'auto', safeCfg.exclusive, { forceDevice: true, suppressExclusiveForUsbDirect: usbDirectWillHandle });
               if (selectedOhosExclusive && global.__ohosUsbDac && typeof global.__ohosUsbDac.isDirectEnabled === 'function' && global.__ohosUsbDac.isDirectEnabled()) {
                 try { global.__ohosUsbDac.ensureOpen(); } catch (_) {}
               }
@@ -1086,9 +1147,10 @@ function install() {
             },
             load: (req, loadOpts) => {
               const usbDirectWillHandle = Boolean(global.__ohosUsbDac && typeof global.__ohosUsbDac.isDirectReady === 'function' && global.__ohosUsbDac.isDirectReady());
-              applyOhosDeviceAndExclusive(selectedOhosDevice, usbDirectWillHandle ? false : selectedOhosExclusive, {
+              applyOhosDeviceAndExclusive(selectedOhosDevice, selectedOhosExclusive, {
                 forceDevice: selectedOhosDevice !== 'auto',
                 forceExclusive: !usbDirectWillHandle && selectedOhosExclusive,
+                suppressExclusiveForUsbDirect: usbDirectWillHandle,
               });
               if (selectedOhosExclusive && global.__ohosUsbDac && typeof global.__ohosUsbDac.isDirectEnabled === 'function' && global.__ohosUsbDac.isDirectEnabled()) {
                 try { global.__ohosUsbDac.ensureOpen(); } catch (_) {}

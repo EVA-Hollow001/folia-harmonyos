@@ -26,30 +26,34 @@ function getKeyPath() {
 function getMasterKey() {
   if (cachedKey) return cachedKey;
   const keyFile = getKeyPath();
+  let existed = false;
   try {
-    if (fs.existsSync(keyFile)) {
+    existed = fs.existsSync(keyFile);
+    if (existed) {
       const hex = fs.readFileSync(keyFile, 'utf8').trim();
       if (/^[0-9a-f]{64}$/i.test(hex)) {
         cachedKey = Buffer.from(hex, 'hex');
         return cachedKey;
       }
+      throw new Error('corrupt vault key format');
     }
   } catch (e) {
+    if (e && e.code !== 'ENOENT' && existed) {
+      console.error('[ohos-safe-storage] refusing to overwrite unreadable existing key:', e && e.message);
+      throw e;
+    }
     console.warn('[ohos-safe-storage] read key failed:', e && e.message);
   }
   const key = crypto.randomBytes(32);
+  fs.mkdirSync(path.dirname(keyFile), { recursive: true });
+  const tmpFile = `${keyFile}.tmp.${process.pid}.${Date.now()}`;
   try {
-    fs.mkdirSync(path.dirname(keyFile), { recursive: true });
-    const tmpFile = `${keyFile}.tmp.${process.pid}.${Date.now()}`;
-    try {
-      fs.writeFileSync(tmpFile, key.toString('hex'), { encoding: 'utf8', mode: 0o600 });
-      fs.renameSync(tmpFile, keyFile);
-    } catch (err) {
-      try { fs.unlinkSync(tmpFile); } catch (_) {}
-      throw err;
-    }
-  } catch (e) {
-    console.warn('[ohos-safe-storage] persist key failed:', e && e.message);
+    fs.writeFileSync(tmpFile, key.toString('hex'), { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmpFile, keyFile);
+  } catch (err) {
+    try { fs.unlinkSync(tmpFile); } catch (_) {}
+    console.error('[ohos-safe-storage] persist key failed:', err && err.message);
+    throw err;
   }
   cachedKey = key;
   return cachedKey;

@@ -1076,7 +1076,10 @@ bool EnsureAcClaimedLocked(bool requeryRange) {
     int e = errno;
     g_st.acClaimErrno.store(e);
     g_st.lastClaimStage = "claim_errno";
-    if (e == EBUSY || e == EACCES || e == EPERM) {
+    if (e == ENODEV || e == ESHUTDOWN || e == EBADF || e == ENXIO) {
+        g_st.hidDisconnected.store(true);
+        SetHidMode("disconnected");
+    } else if (e == EBUSY || e == EACCES || e == EPERM) {
         g_st.acKernelBusy.store(true);
     }
     return false;
@@ -1882,7 +1885,12 @@ bool ApplyHwVolumeLocked(int percent, bool hasMutedArg, bool muted, int& rcMaste
                 if (!g_st.acClaimed.load()) g_st.acKernelBusy.store(true);
                 return false;
             }
-            if (errnoMuteOut == ENODEV || errnoMuteOut == ESHUTDOWN || errnoMuteOut == EBADF || errnoMuteOut == ETIMEDOUT) {
+            if (errnoMuteOut == ENODEV || errnoMuteOut == ESHUTDOWN || errnoMuteOut == EBADF || errnoMuteOut == ENXIO) {
+                g_st.hidDisconnected.store(true);
+                SetHidMode("disconnected");
+                return false;
+            }
+            if (errnoMuteOut == ETIMEDOUT) {
                 return false;
             }
         }
@@ -1910,7 +1918,12 @@ bool ApplyHwVolumeLocked(int percent, bool hasMutedArg, bool muted, int& rcMaste
             if (!g_st.acClaimed.load()) g_st.acKernelBusy.store(true);
             return false;
         }
-        if (errnoMasterOut == ENODEV || errnoMasterOut == ESHUTDOWN || errnoMasterOut == EBADF || errnoMasterOut == ETIMEDOUT) {
+        if (errnoMasterOut == ENODEV || errnoMasterOut == ESHUTDOWN || errnoMasterOut == EBADF || errnoMasterOut == ENXIO) {
+            g_st.hidDisconnected.store(true);
+            SetHidMode("disconnected");
+            return false;
+        }
+        if (errnoMasterOut == ETIMEDOUT) {
             return false;
         }
     }
@@ -1972,6 +1985,9 @@ struct SysVolMonitor {
     std::atomic<int> lastPercent{-1};
     std::atomic<uint64_t> cbCount{0};
     std::atomic<uint64_t> applyCount{0};
+    int cachedMin = 0;
+    int cachedMax = 15;
+    bool hasRange = false;
 
     uint64_t pendingSeq = 0;
     int pendingLevel = -1;
@@ -1993,21 +2009,47 @@ void OnSysStreamVolumeChange(void*, int32_t usage, int32_t volumeLevel, bool) {
     g_sysVol.cv.notify_one();
 }
 
-bool ReadSystemMediaVolume(int& levelOut, int& minOut, int& maxOut, bool& mutedOut, int& pctOut) {
+void EmitUsbDisconnected(int err, const std::string& devName) {
+    std::ostringstream o;
+    o << "{\"action\":\"usb-disconnected\""
+      << ",\"errno\":" << err
+      << ",\"source\":\"usb-enodev\""
+      << ",\"deviceName\":\"" << EscapeJson(devName) << "\"}";
+    std::string* payload = new std::string(o.str());
+    std::lock_guard<std::mutex> lk(g_st.hidTsfnMu);
+    if (g_st.hidTsfn) {
+        if (napi_call_threadsafe_function(g_st.hidTsfn, payload, napi_tsfn_nonblocking) != napi_ok) {
+            delete payload;
+        }
+    } else {
+        delete payload;
+    }
+}
+
+bool ReadSystemMediaVolume(int& levelOut, int& minOut, int& maxOut, bool& mutedOut, int& pctOut, bool& rawIsMuteOut, bool refreshRange) {
     if (!g_sysVol.mgr || !g_sysVol.getVol) return false;
     int32_t vol = -1;
     if (g_sysVol.getVol(g_sysVol.mgr, kOhosUsageMusic, &vol) != 0) return false;
-    int32_t minV = 0;
-    int32_t maxV = 15;
-    if (g_sysVol.getMin) {
-        int32_t tmp = 0;
-        if (g_sysVol.getMin(g_sysVol.mgr, kOhosUsageMusic, &tmp) == 0) minV = tmp;
+    int32_t minV = g_sysVol.cachedMin;
+    int32_t maxV = g_sysVol.cachedMax;
+    if (!g_sysVol.hasRange || refreshRange) {
+        int32_t tmpMin = minV;
+        int32_t tmpMax = maxV;
+        if (g_sysVol.getMin) {
+            int32_t t = 0;
+            if (g_sysVol.getMin(g_sysVol.mgr, kOhosUsageMusic, &t) == 0) tmpMin = t;
+        }
+        if (g_sysVol.getMax) {
+            int32_t t = 15;
+            if (g_sysVol.getMax(g_sysVol.mgr, kOhosUsageMusic, &t) == 0 && t > tmpMin) tmpMax = t;
+        }
+        if (tmpMax <= tmpMin) { tmpMin = 0; tmpMax = 15; }
+        minV = tmpMin;
+        maxV = tmpMax;
+        g_sysVol.cachedMin = minV;
+        g_sysVol.cachedMax = maxV;
+        g_sysVol.hasRange = true;
     }
-    if (g_sysVol.getMax) {
-        int32_t tmp = 15;
-        if (g_sysVol.getMax(g_sysVol.mgr, kOhosUsageMusic, &tmp) == 0 && tmp > minV) maxV = tmp;
-    }
-    if (maxV <= minV) { minV = 0; maxV = 15; }
     bool isMutedNow = false;
     if (g_sysVol.isMute) {
         bool m = false;
@@ -2025,6 +2067,7 @@ bool ReadSystemMediaVolume(int& levelOut, int& minOut, int& maxOut, bool& mutedO
     minOut = minV;
     maxOut = maxV;
     mutedOut = muted;
+    rawIsMuteOut = isMutedNow;
     pctOut = pct;
     return true;
 }
@@ -2064,8 +2107,10 @@ void SysVolWorkerLoop() {
         int cbLevel = -1;
         {
             std::unique_lock<std::mutex> lk(g_sysVol.mu);
-            auto waitMs = std::chrono::milliseconds(g_st.acClaimed.load() ? 250 : 1500);
-            g_sysVol.cv.wait_for(lk, waitMs, [&] {
+            int ms = g_st.acClaimed.load()
+                ? (g_sysVol.registered.load() ? 3000 : 400)
+                : 1500;
+            g_sysVol.cv.wait_for(lk, std::chrono::milliseconds(ms), [&] {
                 return g_sysVol.stop.load() || g_sysVol.pendingSeq != handledSeq;
             });
             if (g_sysVol.stop.load()) break;
@@ -2076,7 +2121,7 @@ void SysVolWorkerLoop() {
                 g_sysVol.hasPending = false;
             }
         }
-        bool activeAc = g_st.acClaimed.load();
+        bool activeAc = g_st.acClaimed.load() && !g_st.hidDisconnected.load();
         if (!activeAc) {
             wasAcClaimed = false;
             hasBaseline = false;
@@ -2084,17 +2129,21 @@ void SysVolWorkerLoop() {
         }
         int curLevel = -1, curMin = 0, curMax = 15, curPct = 0;
         bool curMuted = false;
-        if (!ReadSystemMediaVolume(curLevel, curMin, curMax, curMuted, curPct)) {
+        bool rawIsMute = false;
+        if (!ReadSystemMediaVolume(curLevel, curMin, curMax, curMuted, curPct, rawIsMute, cbTriggered)) {
             continue;
         }
         if (cbTriggered && cbLevel >= curMin && cbLevel <= curMax && cbLevel != curLevel) {
             curLevel = cbLevel;
             curPct = std::max(0, std::min(100, static_cast<int>(std::lround(static_cast<double>(curLevel - curMin) * 100.0 / static_cast<double>(curMax - curMin)))));
-            if (curPct == 0) curMuted = true;
+            curMuted = rawIsMute || (curPct == 0);
             g_sysVol.lastLevel.store(curLevel);
             g_sysVol.lastPercent.store(curPct);
             g_sysVol.lastMuted.store(curMuted);
         }
+        auto isFatalUsbErr = [](int e) {
+            return e == ENODEV || e == EBADF || e == ESHUTDOWN || e == ENXIO;
+        };
         if (!wasAcClaimed) {
             wasAcClaimed = true;
             prevLevel = curLevel;
@@ -2102,6 +2151,7 @@ void SysVolWorkerLoop() {
             hasBaseline = true;
             bool shouldEmit = false;
             bool applyOk = false;
+            int fatalErr = 0;
             int16_t dbVal = 0;
             std::string devName;
             {
@@ -2110,16 +2160,24 @@ void SysVolWorkerLoop() {
                     int rcM = -1, errM = 0, rcMu = 0, errMu = 0;
                     applyOk = ApplyHwVolumeLocked(curPct, true, curMuted, rcM, errM, rcMu, errMu, dbVal);
                     g_st.lastSetVolRc.store(rcM);
-                    g_st.lastSetVolErrno.store(errM);
-                    g_st.cachedVolPercent = curPct;
-                    g_st.cachedVolMuted = curMuted;
-                    g_st.hasCachedVol = true;
-                    g_sysVol.applyCount.fetch_add(1);
+                    g_st.lastSetVolErrno.store(errM ? errM : errMu);
+                    if (isFatalUsbErr(errM) || isFatalUsbErr(errMu)) {
+                        fatalErr = isFatalUsbErr(errM) ? errM : errMu;
+                        g_st.hidDisconnected.store(true);
+                        SetHidMode("disconnected");
+                    } else {
+                        g_st.cachedVolPercent = curPct;
+                        g_st.cachedVolMuted = curMuted;
+                        g_st.hasCachedVol = true;
+                        g_sysVol.applyCount.fetch_add(1);
+                        shouldEmit = true;
+                    }
                     devName = g_st.deviceName;
-                    shouldEmit = true;
                 }
             }
-            if (shouldEmit) {
+            if (fatalErr) {
+                EmitUsbDisconnected(fatalErr, devName);
+            } else if (shouldEmit) {
                 EmitSysVolumeEvent(curPct, curMuted, curLevel, curMin, curMax, dbVal, applyOk, devName);
             }
             continue;
@@ -2132,6 +2190,7 @@ void SysVolWorkerLoop() {
         hasBaseline = true;
         bool shouldEmit = false;
         bool applyOk = false;
+        int fatalErr = 0;
         int16_t dbVal = 0;
         std::string devName;
         {
@@ -2140,16 +2199,24 @@ void SysVolWorkerLoop() {
                 int rcM = -1, errM = 0, rcMu = 0, errMu = 0;
                 applyOk = ApplyHwVolumeLocked(curPct, true, curMuted, rcM, errM, rcMu, errMu, dbVal);
                 g_st.lastSetVolRc.store(rcM);
-                g_st.lastSetVolErrno.store(errM);
-                g_st.cachedVolPercent = curPct;
-                g_st.cachedVolMuted = curMuted;
-                g_st.hasCachedVol = true;
-                g_sysVol.applyCount.fetch_add(1);
+                g_st.lastSetVolErrno.store(errM ? errM : errMu);
+                if (isFatalUsbErr(errM) || isFatalUsbErr(errMu)) {
+                    fatalErr = isFatalUsbErr(errM) ? errM : errMu;
+                    g_st.hidDisconnected.store(true);
+                    SetHidMode("disconnected");
+                } else {
+                    g_st.cachedVolPercent = curPct;
+                    g_st.cachedVolMuted = curMuted;
+                    g_st.hasCachedVol = true;
+                    g_sysVol.applyCount.fetch_add(1);
+                    shouldEmit = true;
+                }
                 devName = g_st.deviceName;
-                shouldEmit = true;
             }
         }
-        if (shouldEmit) {
+        if (fatalErr) {
+            EmitUsbDisconnected(fatalErr, devName);
+        } else if (shouldEmit) {
             EmitSysVolumeEvent(curPct, curMuted, curLevel, curMin, curMax, dbVal, applyOk, devName);
         }
     }
@@ -2184,7 +2251,8 @@ void EnsureSysVolMonitorStarted() {
     g_sysVol.loaded.store(true);
     int lvl = -1, mn = 0, mx = 15, pct = 0;
     bool muted = false;
-    ReadSystemMediaVolume(lvl, mn, mx, muted, pct);
+    bool rawIsMute = false;
+    ReadSystemMediaVolume(lvl, mn, mx, muted, pct, rawIsMute, true);
     if (g_sysVol.regCb) {
         int32_t rrc = g_sysVol.regCb(mgr, kOhosUsageMusic, OnSysStreamVolumeChange, nullptr);
         g_sysVol.regRc.store(rrc);
@@ -2497,6 +2565,10 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
             g_st.acClaimErrno.store(0);
         } else {
             int e = errno;
+            if (e == ENODEV || e == ESHUTDOWN || e == EBADF || e == ENXIO) {
+                g_st.hidDisconnected.store(true);
+                SetHidMode("disconnected");
+            }
             g_st.acClaimErrno.store(e);
             g_st.directAudioBusy.store(false);
             setDiagForMe("failed", "claim AC iface failed errno=" + std::to_string(e) + " (" + strerror(e) + ")");
@@ -2510,6 +2582,10 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
 
     if (DisconnectAndClaim(fd, static_cast<unsigned int>(chosen.ifaceId)) != 0) {
         int e = errno;
+        if (e == ENODEV || e == ESHUTDOWN || e == EBADF || e == ENXIO) {
+            g_st.hidDisconnected.store(true);
+            SetHidMode("disconnected");
+        }
         if (claimedAcHere && !g_st.keepAcClaimed.load() && acIface >= 0) {
             ReleaseIface(fd, acIface, true);
             claimedAcHere = false;
@@ -2534,6 +2610,10 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
         si.altsetting = static_cast<unsigned int>(chosen.altSetting);
         if (ioctl(fd, USBDEVFS_SETINTERFACE, &si) != 0) {
             int e = errno;
+            if (e == ENODEV || e == ESHUTDOWN || e == EBADF || e == ENXIO) {
+                g_st.hidDisconnected.store(true);
+                SetHidMode("disconnected");
+            }
             setDiagForMe("failed", "SETINTERFACE alt=" + std::to_string(chosen.altSetting) + " errno=" + std::to_string(e));
             cleanupFf();
             releaseAudioIfaces(true);
@@ -2664,8 +2744,11 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
         }
         if (hasCachedVol) {
             int pct = std::max(0, std::min(100, cachedVolPct));
-            uint8_t muteByte = cachedVolMuted ? 1 : 0;
-            UsbControl(fd, 0x21, 0x01, 0x0100, fuIdx, &muteByte, 1, 80);
+            bool shouldMute = cachedVolMuted || (pct == 0);
+            uint8_t muteByte = shouldMute ? 1 : 0;
+            if (shouldMute) {
+                UsbControl(fd, 0x21, 0x01, 0x0100, fuIdx, &muteByte, 1, 80);
+            }
             int16_t dbVal = (snapVendorId == 0x2fc6 || qMin < 0) ? qMin : static_cast<int16_t>(0x8000);
             if (pct > 0 && qMax > qMin) {
                 int32_t span = static_cast<int32_t>(qMax) - static_cast<int32_t>(qMin);
@@ -2687,6 +2770,9 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
                 if (rL >= 0 || lErr == EPIPE) {
                     rR = UsbControl(fd, 0x21, 0x01, 0x0202, fuIdx, vbuf, 2, 80);
                 }
+            }
+            if (!shouldMute) {
+                UsbControl(fd, 0x21, 0x01, 0x0100, fuIdx, &muteByte, 1, 80);
             }
             if (rM >= 0 || rL >= 0 || rR >= 0) {
                 g_st.volCurDb.store(dbVal);
@@ -2753,6 +2839,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
 
         // 3) Launch FFmpeg decode thread (writes lossless PCM into ring buffer)
         std::atomic<bool> decStop{false};
+        std::atomic<bool> decFailed{false};
         std::thread decThread([&] {
             std::vector<uint8_t> packBuf;
             bool readEof = false;
@@ -2806,6 +2893,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
                     }
                     consecReadErr++;
                     if (consecReadErr > 50) {
+                        decFailed.store(true);
                         setDiagForMe("failed", "av_read_frame error: " + FfErrStr(rr));
                         readEof = true;
                         g_direct.ring.SetEof();
@@ -3111,6 +3199,9 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
                     hitIso->inFlight = false;
                     if (hitIso->hasAudioData && tailAudioInFlight > 0) tailAudioInFlight--;
                     if (ringDrainedAtEof && tailAudioInFlight == 0 && g_direct.ring.IsEofAndEmpty() && g_direct.generation.load() == myGen) {
+                        if (decFailed.load()) {
+                            goto stream_done;
+                        }
                         g_direct.eofReached.store(true);
                     }
                     if (rUrb->status == -ENODEV || rUrb->status == -ESHUTDOWN) {
@@ -3129,6 +3220,9 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
                 fdGone = true;
                 g_st.hidDisconnected.store(true);
                 setDiagForMe("failed", "usb device disconnected during ISO");
+                break;
+            }
+            if (decFailed.load() && ringDrainedAtEof && tailAudioInFlight == 0) {
                 break;
             }
         }
@@ -3274,26 +3368,30 @@ void IsoThreadLoop(int fd, std::string fifoPath, int uacVersion, uint8_t outEp, 
         std::vector<uint8_t> dataBuf;
         bool inFlight = false;
     };
-    std::vector<UrbSlot> slots(kNumUrbs);
+    std::vector<UrbSlot*> slots(kNumUrbs, nullptr);
     size_t urbStructSize = sizeof(struct usbdevfs_urb) + sizeof(struct usbdevfs_iso_packet_desc) * kPktsPerUrb;
     for (int i = 0; i < kNumUrbs; i++) {
-        slots[i].urbMem.assign(urbStructSize, 0);
-        slots[i].dataBuf.assign(urbBufSize, 0);
+        auto* s = new UrbSlot();
+        s->urbMem.assign(urbStructSize, 0);
+        s->dataBuf.assign(urbBufSize, 0);
+        slots[i] = s;
     }
 
     int fifoFd = -1;
     std::vector<uint8_t> inBuf(frameBytesIn * 512, 0);
+    std::vector<uint8_t> partialCarry;
+    partialCarry.reserve(frameBytesIn);
     uint64_t fracAcc = 0;
 
-    auto fillAndSubmit = [&](UrbSlot& slot) -> bool {
-        struct usbdevfs_urb* urb = reinterpret_cast<struct usbdevfs_urb*>(slot.urbMem.data());
+    auto fillAndSubmit = [&](UrbSlot* slot) -> bool {
+        struct usbdevfs_urb* urb = reinterpret_cast<struct usbdevfs_urb*>(slot->urbMem.data());
         memset(urb, 0, urbStructSize);
         urb->type = USBDEVFS_URB_TYPE_ISO;
         urb->endpoint = outEp;
         urb->flags = USBDEVFS_URB_ISO_ASAP;
         urb->number_of_packets = kPktsPerUrb;
-        urb->buffer = slot.dataBuf.data();
-        urb->usercontext = &slot;
+        urb->buffer = slot->dataBuf.data();
+        urb->usercontext = slot;
 
         size_t outOff = 0;
         for (int p = 0; p < kPktsPerUrb; p++) {
@@ -3306,6 +3404,16 @@ void IsoThreadLoop(int fd, std::string fifoPath, int uacVersion, uint8_t outEp, 
             size_t needIn = frames * frameBytesIn;
             if (inBuf.size() < needIn) inBuf.resize(needIn);
             size_t got = 0;
+            if (!partialCarry.empty()) {
+                size_t copyCarry = std::min(partialCarry.size(), needIn);
+                memcpy(inBuf.data(), partialCarry.data(), copyCarry);
+                got = copyCarry;
+                if (copyCarry < partialCarry.size()) {
+                    partialCarry.erase(partialCarry.begin(), partialCarry.begin() + static_cast<ptrdiff_t>(copyCarry));
+                } else {
+                    partialCarry.clear();
+                }
+            }
             if (fifoFd >= 0) {
                 while (got < needIn && !g_st.isoStop.load()) {
                     ssize_t r = read(fifoFd, inBuf.data() + got, needIn - got);
@@ -3313,14 +3421,19 @@ void IsoThreadLoop(int fd, std::string fifoPath, int uacVersion, uint8_t outEp, 
                     else break;
                 }
             }
+            size_t rem = frameBytesIn > 0 ? (got % frameBytesIn) : 0;
+            if (rem > 0) {
+                partialCarry.assign(inBuf.data() + (got - rem), inBuf.data() + got);
+                got -= rem;
+            }
             if (got < needIn) {
                 memset(inBuf.data() + got, 0, needIn - got);
                 g_st.isoUnderruns.fetch_add(1);
             }
 
             size_t pktBytes = frames * frameBytesOut;
-            if (outOff + pktBytes > slot.dataBuf.size()) break;
-            uint8_t* dst = slot.dataBuf.data() + outOff;
+            if (outOff + pktBytes > slot->dataBuf.size()) break;
+            uint8_t* dst = slot->dataBuf.data() + outOff;
             if (subslotSize == 4) {
                 memcpy(dst, inBuf.data(), pktBytes);
             } else if (subslotSize == 3) {
@@ -3343,7 +3456,7 @@ void IsoThreadLoop(int fd, std::string fifoPath, int uacVersion, uint8_t outEp, 
         if (ioctl(fd, USBDEVFS_SUBMITURB, urb) < 0) {
             return false;
         }
-        slot.inFlight = true;
+        slot->inFlight = true;
         return true;
     };
 
@@ -3351,6 +3464,7 @@ void IsoThreadLoop(int fd, std::string fifoPath, int uacVersion, uint8_t outEp, 
         fifoFd = open(fifoPath.c_str(), O_RDONLY | O_NONBLOCK);
     }
 
+    bool fdGone = false;
     for (int i = 0; i < kNumUrbs && !g_st.isoStop.load(); i++) {
         if (!fillAndSubmit(slots[i])) break;
     }
@@ -3369,7 +3483,7 @@ void IsoThreadLoop(int fd, std::string fifoPath, int uacVersion, uint8_t outEp, 
         }
         auto findIsoSlot = [&](void* ptr) -> UrbSlot* {
             for (int i = 0; i < kNumUrbs; i++) {
-                if (slots[i].inFlight && ptr == slots[i].urbMem.data()) return &slots[i];
+                if (slots[i] && slots[i]->inFlight && ptr == slots[i]->urbMem.data()) return slots[i];
             }
             return nullptr;
         };
@@ -3377,7 +3491,7 @@ void IsoThreadLoop(int fd, std::string fifoPath, int uacVersion, uint8_t outEp, 
             UrbSlot* slot = findIsoSlot(hUrb);
             if (slot) {
                 slot->inFlight = false;
-                if (!fillAndSubmit(*slot)) {
+                if (!fillAndSubmit(slot)) {
                     g_st.isoStop.store(true);
                     break;
                 }
@@ -3397,6 +3511,7 @@ void IsoThreadLoop(int fd, std::string fifoPath, int uacVersion, uint8_t outEp, 
             if (ioctl(fd, USBDEVFS_REAPURBNDELAY, &reapedPtr) != 0) {
                 int re = errno;
                 if (re == ENODEV || re == EBADF || re == ESHUTDOWN || re == ENXIO) {
+                    fdGone = true;
                     g_st.hidDisconnected.store(true);
                     g_st.isoStop.store(true);
                 }
@@ -3414,13 +3529,14 @@ void IsoThreadLoop(int fd, std::string fifoPath, int uacVersion, uint8_t outEp, 
             UrbSlot* slot = findIsoSlot(rUrb);
             if (slot) {
                 slot->inFlight = false;
-                if (!fillAndSubmit(*slot)) {
+                if (!fillAndSubmit(slot)) {
                     g_st.isoStop.store(true);
                     break;
                 }
             }
         }
         if (reapedAny == 0 && (pfd.revents & (POLLHUP | POLLNVAL))) {
+            fdGone = true;
             g_st.hidDisconnected.store(true);
             g_st.isoStop.store(true);
             break;
@@ -3428,22 +3544,28 @@ void IsoThreadLoop(int fd, std::string fifoPath, int uacVersion, uint8_t outEp, 
     }
 
     for (int i = 0; i < kNumUrbs; i++) {
-        if (slots[i].inFlight) {
-            struct usbdevfs_urb* urb = reinterpret_cast<struct usbdevfs_urb*>(slots[i].urbMem.data());
+        if (slots[i] && slots[i]->inFlight) {
+            struct usbdevfs_urb* urb = reinterpret_cast<struct usbdevfs_urb*>(slots[i]->urbMem.data());
             ioctl(fd, USBDEVFS_DISCARDURB, urb);
         }
     }
-    for (int tries = 0; tries < 60; tries++) {
+    for (int tries = 0; tries < 60 && !fdGone; tries++) {
         bool anyLeft = false;
         for (int i = 0; i < kNumUrbs; i++) {
-            if (slots[i].inFlight) { anyLeft = true; break; }
+            if (slots[i] && slots[i]->inFlight) { anyLeft = true; break; }
         }
         if (!anyLeft) break;
         void* p = nullptr;
-        if (ioctl(fd, USBDEVFS_REAPURBNDELAY, &p) != 0 || !p) {
+        if (ioctl(fd, USBDEVFS_REAPURBNDELAY, &p) != 0) {
+            int re = errno;
+            if (re == ENODEV || re == EBADF || re == ESHUTDOWN || re == ENXIO) {
+                fdGone = true;
+                break;
+            }
             usleep(2000);
             continue;
         }
+        if (!p) continue;
         struct usbdevfs_urb* rUrb = static_cast<struct usbdevfs_urb*>(p);
         if (reinterpret_cast<uintptr_t>(rUrb->usercontext) == kHidUrbTag) {
             std::lock_guard<std::mutex> lk(g_st.urbDispatchMu);
@@ -3451,11 +3573,16 @@ void IsoThreadLoop(int fd, std::string fifoPath, int uacVersion, uint8_t outEp, 
             g_st.urbDispatchCv.notify_all();
         } else {
             for (int i = 0; i < kNumUrbs; i++) {
-                if (slots[i].inFlight && p == slots[i].urbMem.data()) {
-                    slots[i].inFlight = false;
+                if (slots[i] && slots[i]->inFlight && p == slots[i]->urbMem.data()) {
+                    slots[i]->inFlight = false;
                     break;
                 }
             }
+        }
+    }
+    for (int i = 0; i < kNumUrbs; i++) {
+        if (slots[i] && (!slots[i]->inFlight || fdGone)) {
+            delete slots[i];
         }
     }
     if (fifoFd >= 0) close(fifoFd);

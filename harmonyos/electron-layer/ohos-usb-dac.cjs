@@ -118,6 +118,12 @@ function dispatchHidAction(evt) {
     lastFallbackDispatch = { action, at: now };
   }
   lastHidEvent = Object.assign({ at: now }, evt);
+  if (action === 'usb-disconnected') {
+    console.info('[ohos-usb-dac] ENODEV/disconnected (errno=' + (evt.errno || 0) + ') -> releasing dead handle & reattaching');
+    release({ keepDirectPref: true });
+    setTimeout(() => { autoAttachAuthorizedHid(); }, 400);
+    return { ok: true, dispatched: 'usb-disconnected' };
+  }
   if (action === 'sys-volume') {
     const pct = Math.max(0, Math.min(100, Math.round(Number(evt.percent !== undefined ? evt.percent : 100))));
     const muted = Boolean(evt.muted);
@@ -579,9 +585,15 @@ function stopDirectStream() {
 function release(opts) {
   const keepDirectPref = Boolean(opts && opts.keepDirectPref);
   acYieldedForWeb = false;
+  lastHwVolPct = -1;
+  acHealState.streak = 0;
+  acHealState.at = 0;
   if (!keepDirectPref) {
     directModeEnabled = false;
     savePrefs();
+  }
+  if (typeof global.__ohosHifiOnDirectModeChanged === 'function') {
+    try { global.__ohosHifiOnDirectModeChanged(false); } catch (_) {}
   }
   lastOpenInfo = null;
   const m = loadNative();
@@ -718,7 +730,9 @@ async function setDirectEnabled(enabled, deviceName) {
 function setHardwareVolume(percent, muted) {
   const m = loadNative();
   if (!m || typeof m.setHardwareVolume !== 'function') return { ok: false, error: nativeLoadErr || 'unavailable' };
-  const pct = Math.max(0, Math.min(100, Math.round(Number(percent) || 0)));
+  const num = Number(percent);
+  if (!Number.isFinite(num)) return { ok: false, error: 'invalid percent' };
+  const pct = Math.max(0, Math.min(100, Math.round(num)));
   lastHwVolPct = pct;
   const isMuted = typeof muted === 'boolean' ? muted : pct === 0;
   return parseJson(m.setHardwareVolume(pct, isMuted), { ok: false });

@@ -85,8 +85,7 @@ let lastSentUsbHwKey = '';
 let previewTimer: number | undefined = undefined;
 let pendingPreview: { pct: number; muted: boolean } | null = null;
 
-const clearUsbHwVolDedup = () => {
-    lastSentUsbHwKey = '';
+const cancelPendingPreview = () => {
     pendingPreview = null;
     if (previewTimer !== undefined) {
         window.clearTimeout(previewTimer);
@@ -94,7 +93,13 @@ const clearUsbHwVolDedup = () => {
     }
 };
 
+const clearUsbHwVolDedup = () => {
+    lastSentUsbHwKey = '';
+    cancelPendingPreview();
+};
+
 export const noteExternalUsbHwVolume = (volume01: number, muted: boolean): void => {
+    cancelPendingPreview();
     const pct = Math.max(0, Math.min(100, Math.round((Number.isFinite(volume01) ? volume01 : 1) * 100)));
     lastSentUsbHwKey = `${pct}:${muted ? 1 : 0}`;
 };
@@ -117,11 +122,16 @@ export const previewUsbHardwareVolume = (volume01: number, muted: boolean): void
         void invokeOhosUsbDac<{ ok?: boolean }>('usbDacSetHardwareVolume', {
             percent: next.pct,
             muted: next.muted,
+        }).then((res) => {
+            if ((!res || !res.ok) && lastSentUsbHwKey === nextKey) {
+                lastSentUsbHwKey = '';
+            }
         });
     }, 40);
 };
 
 export const syncUsbHardwareVolumeNow = async (volume01: number, muted: boolean): Promise<boolean> => {
+    cancelPendingPreview();
     const pct = Math.max(0, Math.min(100, Math.round((Number.isFinite(volume01) ? volume01 : 1) * 100)));
     const key = `${pct}:${muted ? 1 : 0}`;
     if (key === lastSentUsbHwKey) return true;

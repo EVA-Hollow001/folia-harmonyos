@@ -17,7 +17,7 @@ import {
     resolveHalftoneInversion,
 } from './nomandShaderAdjustments';
 import { useFirstFrameDrawn } from '../../styleTransition/firstFrame';
-import { PAPER_SHADER_CONTEXT_ATTRIBUTES } from '../../../../utils/paperShaderContext';
+import { createPaperShaderReleaseRef, PAPER_SHADER_CONTEXT_ATTRIBUTES } from '../../../../utils/paperShaderContext';
 import NomandAsciiLayer from './NomandAsciiLayer';
 
 // src/components/visualizer/backgrounds/nomand/NomandBackgroundLayer.tsx
@@ -48,8 +48,14 @@ const useShaderDrawn = (shaderRef: React.RefObject<PaperShaderElement | null>, s
             return undefined;
         }
         let frame = 0;
+        let tries = 0;
         const look = () => {
-            frame = requestAnimationFrame(shaderRef.current?.paperShaderMount ? drawn : look);
+            tries += 1;
+            if (shaderRef.current?.paperShaderMount || tries >= 300) {
+                frame = requestAnimationFrame(drawn);
+                return;
+            }
+            frame = requestAnimationFrame(look);
         };
         look();
         return () => cancelAnimationFrame(frame);
@@ -90,6 +96,10 @@ const NomandPaperLayer: React.FC<NomandBackgroundLayerProps> = ({
     const tuning = { ...DEFAULT_NOMAND_BACKGROUND_TUNING, ...tuningOverride };
     const sourceUrl = resolveNomandSourceUrl(coverUrl, monetBackgroundImage, tuning);
     const shaderRef = useRef<PaperShaderElement | null>(null);
+    const shaderReleaseRef = useRef<((el: PaperShaderElement | null) => (() => void) | undefined) | null>(null);
+    if (!shaderReleaseRef.current) {
+        shaderReleaseRef.current = createPaperShaderReleaseRef(shaderRef);
+    }
     useShaderDrawn(shaderRef, sourceUrl ? `${sourceUrl}:${tuning.effect}` : null);
 
     if (!sourceUrl) {
@@ -106,7 +116,7 @@ const NomandPaperLayer: React.FC<NomandBackgroundLayerProps> = ({
         const commonProps = {
             width: '100%' as const,
             height: '100%' as const,
-            ref: shaderRef,
+            ref: shaderReleaseRef.current!,
             image: sourceUrl,
             fit: 'cover' as const,
             minPixelRatio: 1,

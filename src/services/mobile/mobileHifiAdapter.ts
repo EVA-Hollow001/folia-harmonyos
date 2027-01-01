@@ -4,6 +4,7 @@
 import type { HifiApi } from '../hifi/hifiEngineRules';
 import type {
     HifiClockUpdate,
+    HifiDevice,
     HifiEngineConfig,
     HifiEngineState,
     HifiErrorEvent,
@@ -33,7 +34,22 @@ interface MobileHifiBridge {
     hifiStop?: () => Promise<void>;
     hifiSetLoopFile?: (loop: boolean) => Promise<void>;
     hifiSnapshot?: () => Promise<HifiEngineState | null>;
+    hifiListDevices?: () => Promise<HifiDevice[]>;
+    registerHifiProxy?: (url: string, headers?: Record<string, string>) => Promise<{ proxyUrl?: string }>;
     on?: (name: string, fn: (data: unknown) => void) => () => void;
+}
+
+export async function resolveMobileNavidromeStreamUrl(url: string): Promise<string> {
+    if (!url || !/^https?:\/\//i.test(url) || !isHarmonyMobile()) return url;
+    const bridge = getBridge();
+    if (!bridge?.registerHifiProxy) return url;
+    try {
+        const res = await bridge.registerHifiProxy(url);
+        if (res?.proxyUrl) return res.proxyUrl;
+    } catch {
+        // fall through to original url
+    }
+    return url;
 }
 
 const getBridge = (): MobileHifiBridge | undefined => (
@@ -109,9 +125,20 @@ export function getMobileHifiApi(): HifiApi | undefined {
                 replayGainDb: cfg.replayGainDb ?? 0,
             });
         },
-        listDevices: async () => [
-            { name: 'ohaudio', description: 'HarmonyOS 原生音频输出 (OH_Audio)', driver: 'ohaudio', direct: false },
-        ],
+        listDevices: async () => {
+            if (typeof bridge.hifiListDevices === 'function') {
+                try {
+                    const list = await bridge.hifiListDevices();
+                    if (Array.isArray(list) && list.length > 0) return list;
+                } catch {
+                    // fallback below
+                }
+            }
+            return [
+                { name: 'auto', description: '跟随系统默认输出', driver: 'auto', direct: false },
+                { name: 'ohaudio', description: 'HarmonyOS 原生音频输出 (OH_Audio)', driver: 'ohaudio', direct: false },
+            ];
+        },
         load: async (req: HifiLoadRequest): Promise<HifiLoadResult> => {
             if (req.source.kind === 'navidrome') {
                 const st = await bridge.hifiLoad?.({

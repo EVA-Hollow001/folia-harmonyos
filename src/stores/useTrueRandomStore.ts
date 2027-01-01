@@ -194,6 +194,7 @@ export const consumeTrueRandomNext = (
 export const popTrueRandomPrevIndex = (
     queue: readonly SongResult[],
     currentSong: SongResult | null,
+    isPlayable?: (song: SongResult) => boolean,
 ): number => {
     if (!currentSong || queue.length === 0) return -1;
     const currentKey = getPlaybackSongKey(currentSong);
@@ -203,7 +204,7 @@ export const popTrueRandomPrevIndex = (
         const prevKey = history.pop()!;
         if (!prevKey || prevKey === currentKey) continue;
         const idx = queue.findIndex(song => getPlaybackSongKey(song) === prevKey);
-        if (idx >= 0) {
+        if (idx >= 0 && (!isPlayable || isPlayable(queue[idx]))) {
             useTrueRandomStore.setState({
                 historyKeys: history,
                 pendingNextKey: currentKey,

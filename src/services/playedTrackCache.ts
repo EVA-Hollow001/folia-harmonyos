@@ -7,7 +7,7 @@ import { hasCachedSongAudio, hasCachedSongCover, saveSongAudioLevel } from './on
 import { getSongResourceCacheKey } from './onlineMusic/resourceKeys';
 import { getProviderSongMetadata } from './onlineMusic/songMetadata';
 import { clearCachedSongAudioDistrust, isCachedSongAudioDistrusted, isCacheableAudioResponse } from './playbackRecovery/mediaCacheGuard';
-import { getPlaybackSongKey, getPlaybackSourceRef } from '../utils/appPlaybackGuards';
+import { getPlaybackSongKey, getPlaybackSourceRef, isLocalPlaybackSong, isNavidromePlaybackSong } from '../utils/appPlaybackGuards';
 import { mayStoreSongAudio, whyPreviewClip } from './wholeSongCheck';
 
 // src/services/playedTrackCache.ts
@@ -78,7 +78,7 @@ export const cachePlayedTrackAssets = async (
             result.audio = true;
             console.log('[Cache] Fully played song kept by its provider:', song.name);
         }
-    } else if (src && !src.startsWith('blob:') && (!await hasCachedSongAudio(song, level) || isCachedSongAudioDistrusted(song))) {
+    } else if (src && !src.startsWith('blob:') && !isLocalPlaybackSong(song) && !isNavidromePlaybackSong(song) && (!await hasCachedSongAudio(song, level) || isCachedSongAudioDistrusted(song))) {
         // A copy that failed to decode in this session (mediaCacheGuard.ts) is written over by this
         // download where it passes, though a copy is there.
         console.log('[Cache] Caching fully played song:', song.name);

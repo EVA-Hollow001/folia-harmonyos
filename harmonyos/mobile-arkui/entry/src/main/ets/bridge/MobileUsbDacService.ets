@@ -74,9 +74,37 @@ export interface UsbDacListResponse {
 
 interface RawNativeUsbList {
   ok?: boolean;
+  rc?: number;
   totalUsb?: number;
   devices?: UsbAudioDeviceInfo[];
   error?: string;
+}
+
+interface RawRouteDevice {
+  id?: number;
+  type?: number;
+  typeName?: string;
+  name?: string;
+  displayName?: string;
+  address?: string;
+  stableKey?: string;
+  maxSampleRate?: number;
+  isUsb?: boolean;
+  direct?: boolean;
+  preferred?: boolean;
+}
+
+interface RawRouteDeviceList {
+  ok?: boolean;
+  devices?: RawRouteDevice[];
+  error?: string;
+}
+
+export interface MobileOutputDevice {
+  name: string;
+  description: string;
+  driver: string;
+  direct: boolean;
 }
 
 interface RawNativeOpenResult {
@@ -163,6 +191,7 @@ interface RawHidEventPayload {
   max?: number;
   dbVal?: number;
   ok?: boolean;
+  errno?: number;
   source?: string;
 }
 
@@ -426,6 +455,9 @@ export class MobileUsbDacService {
     try {
       const raw = foliaNative.usbListAudioDevices();
       const parsed = JSON.parse(raw) as RawNativeUsbList;
+      if (parsed.rc === 14400004 || parsed.rc === 88080389) {
+        return { ok: true, totalUsb: 0, devices: [] };
+      }
       if (parsed.ok === true && Array.isArray(parsed.devices)) {
         // Refresh hasPermission via ArkTS so newly granted rights reflect immediately
         const out: UsbAudioDeviceInfo[] = parsed.devices;
@@ -448,11 +480,108 @@ export class MobileUsbDacService {
     return this.listDevicesViaArkTs();
   }
 
+  listOutputDevices(): MobileOutputDevice[] {
+    const result: MobileOutputDevice[] = [
+      { name: 'auto', description: '跟随系统默认输出', driver: 'auto', direct: false },
+    ];
+    let hasUsbEntry = false;
+    try {
+      const raw = foliaNative.usbListOutputDevices();
+      const parsed = JSON.parse(raw) as RawRouteDeviceList;
+      if (parsed.ok === true && Array.isArray(parsed.devices)) {
+        const sorted = parsed.devices.slice().sort((a: RawRouteDevice, b: RawRouteDevice) => {
+          const aUsb = a.isUsb === true ? 0 : 1;
+          const bUsb = b.isUsb === true ? 0 : 1;
+          if (aUsb !== bUsb) return aUsb - bUsb;
+          const aDir = a.direct === true ? 0 : 1;
+          const bDir = b.direct === true ? 0 : 1;
+          if (aDir !== bDir) return aDir - bDir;
+          const aPref = a.preferred === true ? 0 : 1;
+          const bPref = b.preferred === true ? 0 : 1;
+          return aPref - bPref;
+        });
+        for (let i = 0; i < sorted.length; i++) {
+          const d = sorted[i];
+          if (d.isUsb === true) hasUsbEntry = true;
+          const rateK = (typeof d.maxSampleRate === 'number' && d.maxSampleRate > 0)
+            ? ` (${Math.round(d.maxSampleRate / 1000)}kHz)`
+            : '';
+          const prefTag = d.preferred === true ? ' [当前默认]' : '';
+          const rawName = (d.name ?? '').trim();
+          const dispName = (d.displayName ?? '').trim();
+          const typeName = (d.typeName ?? '音频输出').trim();
+          let label = '';
+          if (d.isUsb === true) {
+            label = rawName ? `USB 声卡 · ${rawName}${rateK}${prefTag}` : `USB 声卡${rateK}${prefTag}`;
+          } else if (d.type === 2) {
+            label = `本机扬声器${rateK}${prefTag}`;
+          } else if (rawName && rawName !== dispName) {
+            label = `${typeName} · ${rawName}${rateK}${prefTag}`;
+          } else {
+            label = `${typeName}${rateK}${prefTag}`;
+          }
+          const key = (d.stableKey && d.stableKey.length > 0)
+            ? d.stableKey
+            : `ohaudio/type:${Number(d.type ?? 0)}/default`;
+          result.push({
+            name: key,
+            description: label,
+            driver: 'ohaudio',
+            direct: d.direct === true || d.isUsb === true,
+          });
+        }
+      }
+    } catch (err) {
+      this.log(`listOutputDevices err: ${String(err)}`);
+    }
+
+    // Merge USB DAC currently detected/claimed via USB Exclusive when detached from OH_AudioRoutingManager
+    if (!hasUsbEntry) {
+      try {
+        const usbList = this.listDevices();
+        if (usbList.ok && usbList.devices.length > 0) {
+          for (let i = 0; i < usbList.devices.length; i++) {
+            const u = usbList.devices[i];
+            const tag = (this.directModeEnabled && this.cachedAcClaimed) ? ' [USB 独占]' : (u.hasPermission ? ' [USB 直连]' : '');
+            const label = u.productName ? `USB 声卡 · ${u.productName}${tag}` : `USB 声卡 · ${u.deviceName}${tag}`;
+            result.splice(1 + i, 0, {
+              name: `usb-uac2/${u.deviceName}`,
+              description: label,
+              driver: 'usb-uac2',
+              direct: true,
+            });
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+    return result;
+  }
+
+  selectOutputDevice(deviceKey: string): void {
+    try {
+      const res = foliaNative.usbSelectOutputDevice(deviceKey || 'auto');
+      this.log(`selectOutputDevice(${deviceKey || 'auto'}) -> ${res}`);
+    } catch (err) {
+      this.log(`selectOutputDevice err: ${String(err)}`);
+    }
+  }
+
   private handleNativeHidJson(eventJson: string): void {
     try {
       const ev = JSON.parse(eventJson) as RawHidEventPayload;
       const action = String(ev.action ?? '').trim();
       if (!action) return;
+      if (action === 'usb-disconnected') {
+        this.log(`ENODEV/disconnected (errno=${String(ev.errno ?? 0)}) -> releasing dead handle & scheduling reconnect`);
+        this.release(true);
+        this.emit('usb:acChanged', JSON.stringify({ acClaimed: false, directModeEnabled: this.directModeEnabled }));
+        if (this.autoAttachActive) {
+          this.scheduleNextAutoAttach(350);
+        }
+        return;
+      }
       if (action === 'sys-volume') {
         const pct = Math.max(0, Math.min(100, Math.round(typeof ev.percent === 'number' ? ev.percent : 100)));
         const muted = ev.muted === true;
@@ -509,6 +638,20 @@ export class MobileUsbDacService {
     try {
       const resRaw = foliaNative.usbOpenExclusive(deviceName, hidCb, wantAc);
       const res = JSON.parse(resRaw) as RawNativeOpenResult;
+      if (res.ok === true && res.alreadyOpen === true && res.hidDisconnected === true) {
+        this.log(`openExclusive(native) saw stale disconnected handle for ${deviceName}, reopening cleanly`);
+        this.release(true);
+        const retryRaw = foliaNative.usbOpenExclusive(deviceName, hidCb, wantAc);
+        const retryRes = JSON.parse(retryRaw) as RawNativeOpenResult;
+        if (retryRes.ok === true) {
+          this.closeArkPipe();
+          this.openDeviceName = deviceName;
+          this.lastError = '';
+          this.isAcClaimed();
+          this.log(`openExclusive(native-reopen) ok dev=${deviceName} hid=${String(retryRes.hidClaimed)} mode=${retryRes.hidMode ?? ''} ac=${String(this.cachedAcClaimed)}`);
+          return retryRes;
+        }
+      }
       if (res.ok === true) {
         this.closeArkPipe();
         this.openDeviceName = deviceName;
@@ -813,6 +956,21 @@ export class MobileUsbDacService {
     if (action === 'usbDacList') {
       this.nudgeAutoAttach();
       const list = this.listDevices();
+      let stPre: RawNativeStatus = {};
+      try { stPre = JSON.parse(foliaNative.usbGetStatus()) as RawNativeStatus; } catch { /* ignore */ }
+      if (stPre.open === true) {
+        let stillHere = false;
+        for (let i = 0; i < list.devices.length; i++) {
+          if (list.devices[i].deviceName === stPre.deviceName) {
+            stillHere = true;
+            break;
+          }
+        }
+        if (stPre.hidDisconnected === true || !stillHere) {
+          this.log(`usbDacList released stale/disconnected handle: ${stPre.deviceName ?? ''} disconnected=${String(stPre.hidDisconnected === true)} present=${String(stillHere)}`);
+          this.release(true);
+        }
+      }
       // Auto-open HID monitor when a permitted DAC is attached but not opened yet
       if (list.devices.length > 0 && !this.isOpen()) {
         const chosen = this.pickPreferredDevice(list.devices, true, false);
@@ -991,9 +1149,11 @@ export class MobileUsbDacService {
   }
 
   nudgeAutoAttach(): void {
+    const prevBackoff = this.autoAttachBackoffMs;
     this.consecutiveEmptyOrErrScans = 0;
     this.autoAttachBackoffMs = 4000;
-    if (this.autoAttachActive) {
+    // Never starve an already-armed <= 4s timer when usbDacList polls every 2s!
+    if (this.autoAttachActive && (this.autoAttachTimer < 0 || prevBackoff > 4000)) {
       this.scheduleNextAutoAttach(4000);
     }
   }

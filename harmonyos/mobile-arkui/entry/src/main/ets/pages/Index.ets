@@ -300,7 +300,11 @@ struct Index {
     if (!this.bridge) return null;
     const rawId = url.substring(LOCAL_AUDIO_PREFIX.length).split('?')[0];
     const entry = this.bridge.localAudio.getEntry(rawId);
-    if (!entry) return null;
+    if (!entry) return this.buildErrorResponse(404, 'Not Found');
+    if (entry.size <= 0) {
+      // Lazily stat via a 1-byte probe so Range headers can validate against real file size
+      this.bridge.localAudio.readRange(rawId, 0, 0);
+    }
 
     let start = 0;
     let end = entry.size > 0 ? entry.size - 1 : 0;
@@ -592,7 +596,7 @@ struct Index {
 
   private isTrustedLocalOrPrivateHost(rawUrl: string): boolean {
     if (!rawUrl) return false;
-    const m = /^https?:\/\/([^/:?#]+)/i.exec(rawUrl.trim());
+    const m = /^https?:\/\/(\[[^\]]+\]|[^/:?#]+)/i.exec(rawUrl.trim());
     if (!m) return false;
     const host = m[1].toLowerCase().replace(/^\[|\]$/g, '');
     if (host === 'localhost' || host === '::1' || host === 'folia.local') return true;
@@ -819,6 +823,7 @@ struct Index {
                   hifiStop: function() { return call('hifiStop', {}); },
                   hifiSetLoopFile: function(loop) { return call('hifiSetLoopFile', { loop: !!loop }); },
                   hifiSnapshot: function() { return call('hifiSnapshot', {}); },
+                  hifiListDevices: function() { return call('hifiListDevices', {}); },
                   listMobileMods: function() { return call('listMobileMods', {}); },
                   setMobileModEnabled: function(modId, enabled) { return call('setMobileModEnabled', { modId: modId, enabled: !!enabled }); },
                   installMobileModZip: function() { return call('installMobileModZip', {}); },
@@ -1183,17 +1188,30 @@ struct Index {
                         : ((input && typeof input === 'object' && input.method) ? String(input.method).toUpperCase() : 'GET');
                       var headersObj = collectHeadersObj(input, init);
                       var serialized = serializeFetchBody(init);
+                      var isBinaryStream = url.indexOf('/rest/stream') >= 0
+                        || (headersObj && (String(headersObj['Range'] || headersObj['range'] || '').length > 0 || String(headersObj['Accept'] || headersObj['accept'] || '').indexOf('audio/') >= 0));
                       var reqObj = {
                         url: url,
                         method: method,
                         headers: headersObj,
                         body: serialized.body,
-                        responseType: 'text'
+                        responseType: isBinaryStream ? 'base64' : 'text',
+                        streamToBlob: isBinaryStream,
+                        preferBlobUrl: isBinaryStream,
+                        allowSelfSigned: isBinaryStream
                       };
                       if (serialized.bodyBase64) reqObj.bodyBase64 = serialized.bodyBase64;
                       return window.foliaMobile.httpFetch(reqObj).then(function(res) {
                         if (!res || res.status < 200 || res.status > 599) throw err;
                         var status = res.status;
+                        if (res.blobUrl && status !== 204 && status !== 205 && status !== 304) {
+                          return origFetch(res.blobUrl).then(function(br) {
+                            return new Response(br.body, {
+                              status: status,
+                              headers: cleanResponseHeaders(res.headers)
+                            });
+                          });
+                        }
                         var body = (status === 204 || status === 205 || status === 304)
                           ? null
                           : (res.isBase64 ? decodeBase64ToBytes(res.body || '') : (res.body || ''));

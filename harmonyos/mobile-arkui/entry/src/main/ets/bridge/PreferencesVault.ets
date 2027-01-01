@@ -100,7 +100,18 @@ export class PreferencesVault {
     try {
       const byteLen = new util.TextEncoder().encodeInto(value).byteLength;
       if (byteLen > INLINE_LIMIT_BYTES && this.blobDir) {
-        const fname = blobNameForKey(key);
+        let prevBlobName = '';
+        try {
+          const prev = await this.prefs.get(key, '');
+          const prevStr = String(prev);
+          if (prevStr.startsWith(FILE_REF_PREFIX)) {
+            prevBlobName = prevStr.substring(FILE_REF_PREFIX.length).trim();
+          }
+        } catch {
+          // ignore
+        }
+        const nonce = `${Date.now()}_${Math.floor(Math.random() * 1000000)}`;
+        const fname = `${blobNameForKey(key)}_${nonce}`;
         const fp = `${this.blobDir}/${fname}`;
         const tmpFp = `${fp}.tmp`;
         let f: fs.File | null = null;
@@ -120,6 +131,9 @@ export class PreferencesVault {
         }
         await this.prefs.put(key, `${FILE_REF_PREFIX}${fname}`);
         await this.prefs.flush();
+        if (prevBlobName && prevBlobName !== fname) {
+          this.unlinkBlobQuiet(prevBlobName);
+        }
         return true;
       }
       // 小值内联写回 preferences，并清理可能遗留的旧 blob 文件

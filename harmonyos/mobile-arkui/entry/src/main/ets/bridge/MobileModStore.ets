@@ -322,11 +322,11 @@ export class MobileModStore {
       if (size <= 0) return new ArrayBuffer(0);
       const buf = new ArrayBuffer(size);
       const outBytes = new Uint8Array(buf);
+      const chunk = new ArrayBuffer(Math.min(size, 262144));
       let totalRead = 0;
       while (totalRead < size) {
-        const remain = size - totalRead;
-        const chunk = new ArrayBuffer(remain);
-        const n = fs.readSync(f.fd, chunk, { offset: totalRead, length: remain });
+        const toRead = Math.min(size - totalRead, 262144);
+        const n = fs.readSync(f.fd, chunk, { offset: totalRead, length: toRead });
         if (n <= 0) break;
         outBytes.set(new Uint8Array(chunk, 0, n), totalRead);
         totalRead += n;

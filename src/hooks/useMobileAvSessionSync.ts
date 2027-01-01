@@ -131,6 +131,7 @@ export const useMobileAvSessionSync = ({
     const displayCoverUrl = usePlaybackStore(selectDisplayCoverUrl);
     const displayDuration = usePlaybackStore(selectDisplayDuration);
     const displayPlayerState = usePlaybackStore(selectDisplayPlayerState);
+    const playbackRoute = usePlaybackStore(state => state.playbackRoute);
     const currentLineIndex = usePlaybackStore(state => state.currentLineIndex);
     const playQueueLength = usePlaybackStore(state => state.playQueue.length);
     const lyricTimelineOffsetMs = usePlaybackStore(state => state.lyricTimelineOffsetMs);
@@ -282,7 +283,7 @@ export const useMobileAvSessionSync = ({
             }
             if (timerId) window.clearInterval(timerId);
         };
-    }, [mobileEnabled, displaySong, displayPlayerState, isNowPlayingStageActive, audioRef, getDisplayAudioElement]);
+    }, [mobileEnabled, displaySong, displayPlayerState, playbackRoute, isNowPlayingStageActive, audioRef, getDisplayAudioElement]);
 
     // 双向接收鸿蒙下拉媒体卡片 / 实况窗控制指令
     useEffect(() => {
