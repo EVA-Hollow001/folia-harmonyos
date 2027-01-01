@@ -133,6 +133,7 @@ const getMobileBridge = () => (
                 importMobileModsBundle?: (mods: PureModBundleEntry[]) => Promise<{ ok: boolean; imported: number }>;
                 syncMobileModStates?: (enabledMap: Record<string, boolean>) => Promise<unknown>;
                 vaultSet?: (key: string, value: string) => Promise<boolean>;
+                vaultRemove?: (key: string) => Promise<boolean>;
             };
         }).foliaMobile
         : undefined
@@ -225,6 +226,7 @@ export async function exportCloudSyncSnapshot(opts?: ExportCloudSyncOptions): Pr
                 includeMods,
                 includeDesktopMods,
                 includeModsData,
+                includeSecrets,
             });
             if (res && res.ok) {
                 electronConfig = (res.electronConfig as Record<string, unknown> | null) ?? null;
@@ -329,6 +331,8 @@ export async function importCloudSyncSnapshot(
         };
     }
 
+    const removedBackup = new Map<string, string>();
+    const removedVaultKeys: string[] = [];
     if (mode === 'overwrite') {
         const existingKeys: string[] = [];
         for (let i = 0; i < localStorage.length; i++) {
@@ -340,7 +344,10 @@ export async function importCloudSyncSnapshot(
             if (PRESERVE_ALWAYS_KEYS.has(k)) continue;
             if (!snap.includeSecrets && isSecretStorageKey(k)) continue;
             try {
+                const prev = localStorage.getItem(k);
+                if (typeof prev === 'string') removedBackup.set(k, prev);
                 localStorage.removeItem(k);
+                if (isMobileVaultKey(k)) removedVaultKeys.push(k);
             } catch {
                 // ignore
             }
@@ -350,22 +357,52 @@ export async function importCloudSyncSnapshot(
     onProgress?.('正在还原界面与系统设置…');
     const mobileBridgeForVault = getMobileBridge();
     let appliedKeys = 0;
-    for (const [k, v] of Object.entries(snap.localStorage)) {
-        if (k.startsWith('folia_cloud_sync_cfg')) continue;
-        if (PRESERVE_ALWAYS_KEYS.has(k)) continue;
-        if (typeof v === 'string') {
-            try {
-                localStorage.setItem(k, v);
-                appliedKeys += 1;
-            } catch (err) {
-                console.warn('[cloudSync] skipped localStorage key due to storage error:', k, err);
-            }
-            if (mobileBridgeForVault?.vaultSet && isMobileVaultKey(k)) {
+    try {
+        for (const [k, v] of Object.entries(snap.localStorage)) {
+            if (k.startsWith('folia_cloud_sync_cfg')) continue;
+            if (PRESERVE_ALWAYS_KEYS.has(k)) continue;
+            if (typeof v === 'string') {
                 try {
-                    await mobileBridgeForVault.vaultSet(k, v);
-                } catch {
-                    // non-fatal
+                    localStorage.setItem(k, v);
+                    appliedKeys += 1;
+                } catch (err) {
+                    console.warn('[cloudSync] skipped localStorage key due to storage error:', k, err);
                 }
+                if (mobileBridgeForVault?.vaultSet && isMobileVaultKey(k)) {
+                    try {
+                        await mobileBridgeForVault.vaultSet(k, v);
+                    } catch {
+                        // non-fatal
+                    }
+                }
+            }
+        }
+    } catch (err) {
+        if (mode === 'overwrite') {
+            for (const [k, prev] of removedBackup.entries()) {
+                try { localStorage.setItem(k, prev); } catch { /* ignore */ }
+            }
+        }
+        return {
+            ok: false,
+            appliedKeys,
+            importedMods: 0,
+            restoredDataFiles: 0,
+            restoredThemes: 0,
+            marketInstalledMods: 0,
+            marketFailedMods: [],
+            skippedDesktopMods: 0,
+            error: err instanceof Error ? err.message : String(err),
+        };
+    }
+
+    if (mode === 'overwrite' && mobileBridgeForVault?.vaultRemove && removedVaultKeys.length > 0) {
+        for (const k of removedVaultKeys) {
+            if (Object.prototype.hasOwnProperty.call(snap.localStorage, k)) continue;
+            try {
+                await mobileBridgeForVault.vaultRemove(k);
+            } catch {
+                // non-fatal
             }
         }
     }

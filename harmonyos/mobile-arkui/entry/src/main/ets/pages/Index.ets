@@ -69,6 +69,36 @@ function isBinaryMime(mime: string): boolean {
     || mime === 'application/octet-stream';
 }
 
+function isTrustedLanSyncUrl(raw: string): boolean {
+  const trimmed = raw.trim();
+  const m = /^https?:\/\/([^\/\s@?#]+)(?:[\/?#]|$)/i.exec(trimmed);
+  if (!m || !m[1]) return false;
+  const authority = m[1];
+  if (authority.startsWith('[')) return false;
+  const colonIdx = authority.lastIndexOf(':');
+  let host = authority;
+  if (colonIdx >= 0) {
+    host = authority.substring(0, colonIdx);
+    const portStr = authority.substring(colonIdx + 1);
+    if (!/^\d{1,5}$/.test(portStr)) return false;
+    const port = Number(portStr);
+    if (port < 1 || port > 65535) return false;
+  }
+  const lowerHost = host.toLowerCase();
+  if (lowerHost === 'localhost' || lowerHost === '127.0.0.1') return true;
+  const octets = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(lowerHost);
+  if (!octets) return false;
+  const a = Number(octets[1]);
+  const b = Number(octets[2]);
+  const c = Number(octets[3]);
+  const d = Number(octets[4]);
+  if (a > 255 || b > 255 || c > 255 || d > 255) return false;
+  if (a === 10) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  return false;
+}
+
 @Entry
 @Component
 struct Index {
@@ -125,6 +155,15 @@ struct Index {
       // ignore
     }
     this.appendDebugLog('[FoliaMobile] Index aboutToAppear');
+    try {
+      const legacyWebDir = `${this.abilityContext.filesDir}/web`;
+      if (fs.accessSync(legacyWebDir)) {
+        fs.rmdirSync(legacyWebDir);
+        this.appendDebugLog('[FoliaMobile] cleaned legacy files/web cache');
+      }
+    } catch {
+      // ignore if absent or unable to remove
+    }
     this.bridge = new FoliaMobileBridge(
       this.abilityContext,
       this.webController,
@@ -199,8 +238,12 @@ struct Index {
 
   private async triggerPendingLanSync(): Promise<void> {
     if (this.lanSyncRunning || !this.bridge || !this.pendingLanSyncUrl) return;
-    const targetBase = this.pendingLanSyncUrl.replace(/\/+$/, '');
+    const targetBase = this.pendingLanSyncUrl.trim().replace(/\/+$/, '');
     AppStorage.setOrCreate<string>('foliaPendingLanSyncUrl', '');
+    if (!isTrustedLanSyncUrl(targetBase)) {
+      this.appendDebugLog('[FoliaLanSync] rejected untrusted LAN sync url');
+      return;
+    }
     this.lanSyncRunning = true;
     try {
       this.appendDebugLog(`[FoliaLanSync] pulling from ${targetBase}/folia-sync/pull?scope=mobile`);

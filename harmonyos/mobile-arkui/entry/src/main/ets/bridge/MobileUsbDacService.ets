@@ -179,7 +179,9 @@ export class MobileUsbDacService {
   private lastHidEvent: UsbLastHidEvent | null = null;
   private lastError: string = '';
   private autoAttachTimer: number = -1;
-  private autoAttachInterval: number = -1;
+  private autoAttachBackoffMs: number = 4000;
+  private consecutiveEmptyOrErrScans: number = 0;
+  private autoAttachActive: boolean = false;
   private autoPromptedDevices: Set<string> = new Set<string>();
   private autoPromptInFlight: boolean = false;
   private acYieldedForWeb: boolean = false;
@@ -495,6 +497,7 @@ export class MobileUsbDacService {
         this.lastError = 'usb device not found';
         return { ok: false, error: this.lastError };
       }
+      try { foliaNative.usbCloseExclusive(); } catch { /* ignore */ }
       this.closeArkPipe();
       const pipe = usbManager.connectDevice(target);
       const fd = usbManager.getFileDescriptor(pipe);
@@ -760,6 +763,7 @@ export class MobileUsbDacService {
 
   async invoke(action: string, payload: Record<string, Object | null>): Promise<Object> {
     if (action === 'usbDacList') {
+      this.nudgeAutoAttach();
       const list = this.listDevices();
       // Auto-open HID monitor when a permitted DAC is attached but not opened yet
       if (list.devices.length > 0 && !this.isOpen()) {
@@ -776,10 +780,12 @@ export class MobileUsbDacService {
       return res as Object;
     }
     if (action === 'usbDacRequestPermission') {
+      this.nudgeAutoAttach();
       const devName = typeof payload['deviceName'] === 'string' ? (payload['deviceName'] as string) : undefined;
       return (await this.requestPermission(devName)) as Object;
     }
     if (action === 'usbDacSetDirectMode') {
+      this.nudgeAutoAttach();
       const enabled = payload['enabled'] === true;
       const devName = typeof payload['deviceName'] === 'string' ? (payload['deviceName'] as string) : undefined;
       return (await this.setDirectMode(enabled, devName)) as Object;
@@ -859,8 +865,17 @@ export class MobileUsbDacService {
 
       if (devices.length === 0) {
         this.autoPromptedDevices.clear();
+        if (!list.ok || st.open !== true) {
+          this.consecutiveEmptyOrErrScans += 1;
+          this.autoAttachBackoffMs = this.computeAutoAttachBackoffMs(this.consecutiveEmptyOrErrScans);
+        } else {
+          this.consecutiveEmptyOrErrScans = 0;
+          this.autoAttachBackoffMs = 4000;
+        }
         return;
       }
+      this.consecutiveEmptyOrErrScans = 0;
+      this.autoAttachBackoffMs = 4000;
       const target = this.pickPreferredDevice(devices, true, true);
       if (!target) {
         // HarmonyOS resets USB HasRight after reinstall/replug; auto-prompt once per plug-in session.
@@ -898,29 +913,56 @@ export class MobileUsbDacService {
         }
       }
     } catch (err) {
+      this.consecutiveEmptyOrErrScans += 1;
+      this.autoAttachBackoffMs = this.computeAutoAttachBackoffMs(this.consecutiveEmptyOrErrScans);
       this.log(`auto-attach check failed: ${String(err)}`);
+    } finally {
+      if (this.autoAttachActive) {
+        this.scheduleNextAutoAttach(this.autoAttachBackoffMs);
+      }
+    }
+  }
+
+  private computeAutoAttachBackoffMs(count: number): number {
+    if (count <= 2) return 4000;
+    if (count <= 5) return 12000;
+    if (count <= 10) return 30000;
+    return 60000;
+  }
+
+  private scheduleNextAutoAttach(delayMs: number): void {
+    if (this.autoAttachTimer >= 0) {
+      clearTimeout(this.autoAttachTimer);
+      this.autoAttachTimer = -1;
+    }
+    this.autoAttachTimer = setTimeout(() => {
+      this.autoAttachTimer = -1;
+      if (!this.autoAttachActive) return;
+      this.tryAutoAttach();
+    }, delayMs);
+  }
+
+  nudgeAutoAttach(): void {
+    this.consecutiveEmptyOrErrScans = 0;
+    this.autoAttachBackoffMs = 4000;
+    if (this.autoAttachActive) {
+      this.scheduleNextAutoAttach(4000);
     }
   }
 
   startAutoAttach(): void {
     this.stopAutoAttach();
-    this.autoAttachTimer = setTimeout(() => {
-      this.autoAttachTimer = -1;
-      this.tryAutoAttach();
-      this.autoAttachInterval = setInterval(() => {
-        this.tryAutoAttach();
-      }, 4000);
-    }, 1500);
+    this.autoAttachActive = true;
+    this.autoAttachBackoffMs = 4000;
+    this.consecutiveEmptyOrErrScans = 0;
+    this.scheduleNextAutoAttach(1500);
   }
 
   stopAutoAttach(): void {
+    this.autoAttachActive = false;
     if (this.autoAttachTimer >= 0) {
       clearTimeout(this.autoAttachTimer);
       this.autoAttachTimer = -1;
-    }
-    if (this.autoAttachInterval >= 0) {
-      clearInterval(this.autoAttachInterval);
-      this.autoAttachInterval = -1;
     }
   }
 

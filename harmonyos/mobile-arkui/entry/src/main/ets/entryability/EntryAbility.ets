@@ -2,6 +2,38 @@ import { AbilityConstant, Configuration, ConfigurationConstant, UIAbility, Want 
 import { KeyboardAvoidMode, window } from '@kit.ArkUI';
 import { BusinessError } from '@kit.BasicServicesKit';
 
+const MAX_CONTINUATION_PAYLOAD_CHARS = 65536;
+
+function isTrustedLanSyncUrl(raw: string): boolean {
+  const trimmed = raw.trim();
+  const m = /^https?:\/\/([^\/\s@?#]+)(?:[\/?#]|$)/i.exec(trimmed);
+  if (!m || !m[1]) return false;
+  const authority = m[1];
+  if (authority.startsWith('[')) return false;
+  const colonIdx = authority.lastIndexOf(':');
+  let host = authority;
+  if (colonIdx >= 0) {
+    host = authority.substring(0, colonIdx);
+    const portStr = authority.substring(colonIdx + 1);
+    if (!/^\d{1,5}$/.test(portStr)) return false;
+    const port = Number(portStr);
+    if (port < 1 || port > 65535) return false;
+  }
+  const lowerHost = host.toLowerCase();
+  if (lowerHost === 'localhost' || lowerHost === '127.0.0.1') return true;
+  const octets = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(lowerHost);
+  if (!octets) return false;
+  const a = Number(octets[1]);
+  const b = Number(octets[2]);
+  const c = Number(octets[3]);
+  const d = Number(octets[4]);
+  if (a > 255 || b > 255 || c > 255 || d > 255) return false;
+  if (a === 10) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  return false;
+}
+
 export default class EntryAbility extends UIAbility {
   private mainWin: window.Window | null = null;
   private avoidAreaCb: ((area: window.AvoidAreaOptions) => void) | null = null;
@@ -29,14 +61,18 @@ export default class EntryAbility extends UIAbility {
     this.syncColorMode(this.context.config?.colorMode);
     if (want.parameters) {
       const lanUrl = want.parameters['syncModsFromLan'];
-      if (typeof lanUrl === 'string' && lanUrl.startsWith('http')) {
-        AppStorage.setOrCreate<string>('foliaPendingLanSyncUrl', lanUrl);
-        console.info(`[FoliaMobile] pending LAN mod sync: ${lanUrl}`);
+      if (typeof lanUrl === 'string' && lanUrl.length > 0) {
+        if (isTrustedLanSyncUrl(lanUrl)) {
+          AppStorage.setOrCreate<string>('foliaPendingLanSyncUrl', lanUrl.trim());
+          console.info(`[FoliaMobile] pending LAN mod sync: ${lanUrl.trim()}`);
+        } else {
+          console.warn('[FoliaMobile] rejected untrusted syncModsFromLan url');
+        }
       }
     }
     if (launchParam.launchReason === AbilityConstant.LaunchReason.CONTINUATION && want.parameters) {
       const payload = want.parameters['foliaContinuationState'];
-      if (typeof payload === 'string' && payload.length > 0) {
+      if (typeof payload === 'string' && payload.length > 0 && payload.length <= MAX_CONTINUATION_PAYLOAD_CHARS) {
         AppStorage.setOrCreate<string>('foliaPendingContinuation', payload);
       }
     }
@@ -50,14 +86,18 @@ export default class EntryAbility extends UIAbility {
   onNewWant(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     if (want.parameters) {
       const lanUrl = want.parameters['syncModsFromLan'];
-      if (typeof lanUrl === 'string' && lanUrl.startsWith('http')) {
-        AppStorage.setOrCreate<string>('foliaPendingLanSyncUrl', lanUrl);
-        console.info(`[FoliaMobile] pending LAN mod sync: ${lanUrl}`);
+      if (typeof lanUrl === 'string' && lanUrl.length > 0) {
+        if (isTrustedLanSyncUrl(lanUrl)) {
+          AppStorage.setOrCreate<string>('foliaPendingLanSyncUrl', lanUrl.trim());
+          console.info(`[FoliaMobile] pending LAN mod sync: ${lanUrl.trim()}`);
+        } else {
+          console.warn('[FoliaMobile] rejected untrusted syncModsFromLan url');
+        }
       }
     }
     if (launchParam.launchReason === AbilityConstant.LaunchReason.CONTINUATION && want.parameters) {
       const payload = want.parameters['foliaContinuationState'];
-      if (typeof payload === 'string' && payload.length > 0) {
+      if (typeof payload === 'string' && payload.length > 0 && payload.length <= MAX_CONTINUATION_PAYLOAD_CHARS) {
         AppStorage.setOrCreate<string>('foliaPendingContinuation', payload);
       }
     }

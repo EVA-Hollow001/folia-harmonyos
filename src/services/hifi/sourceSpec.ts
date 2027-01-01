@@ -80,6 +80,7 @@ const normalizeDsdRate = (rate: number | null): number | null => {
 };
 
 export const readLocalSourceSpec = async (file: Blob, fileName: string): Promise<HifiSourceSpec> => {
+    if (file.size <= 0) return emptySpec('local');
     try {
         const parsed = await parseBlob(file, { skipCovers: true, duration: false });
         const { format } = parsed;

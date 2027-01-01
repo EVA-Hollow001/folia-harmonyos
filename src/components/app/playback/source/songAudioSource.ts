@@ -1,6 +1,7 @@
 import { getLocalSong } from '../../../../services/db';
 import type { HifiTrackSource } from '../../../../services/hifi/hifiPlayback';
 import { ensureLocalSongCoverAsset, getAudioFromLocalSong, getFileFromLocalSong } from '../../../../services/localMusicService';
+import { resolveMobileLocalAudioUrl } from '../../../../services/mobile/mobileLocalLibrary';
 import { getNavidromeConfig, navidromeApi } from '../../../../services/navidromeService';
 import { loadOnlineSongAudioSource, type LoadOnlineAudioSourceOptions } from '../../../../services/onlinePlayback';
 import { getPlaybackRepresentationForRevision } from '../../../../services/playbackRecovery/representationRegistry';
@@ -48,13 +49,25 @@ export const loadLocalSongAudio = async (localSong: LocalSong) => {
     };
 };
 
+const getHifiFileFromLocalSong = async (localSong: LocalSong): Promise<File | null> => {
+    const file = await getFileFromLocalSong(localSong);
+    if (file) return file;
+    if (resolveMobileLocalAudioUrl(localSong)) {
+        return new File([], localSong.fileName || `${localSong.id}.audio`, {
+            type: 'application/octet-stream',
+            lastModified: localSong.fileLastModified || 0,
+        });
+    }
+    return null;
+};
+
 /**
  * A local file for the HiFi route: the file itself, which mpv reads through the main process (it
  * cannot open a blob URL, so none is made), and its library record with the cover asset made if it
  * had none. null when the file cannot be read.
  */
 export const loadLocalSongHifiSource = async (localSong: LocalSong) => {
-    const file = await getFileFromLocalSong(localSong);
+    const file = await getHifiFileFromLocalSong(localSong);
     if (!file) return null;
     const preparedSong = await ensureLocalSongCoverAsset(localSong);
     return { file, localSong: preparedSong };
@@ -70,7 +83,7 @@ export const loadLocalSongHifiSource = async (localSong: LocalSong) => {
 export const loadQueuedSongHifiSource = async (song: SongResult): Promise<HifiTrackSource | null> => {
     if (isLocalPlaybackSong(song)) {
         const localSong = await getLocalSong(song.localRef.songId);
-        const file = localSong ? await getFileFromLocalSong(localSong) : null;
+        const file = localSong ? await getHifiFileFromLocalSong(localSong) : null;
         return localSong && file ? { kind: 'local', localSong, file } : null;
     }
     const carrier = isNavidromePlaybackSong(song) ? resolveNavidromePlaybackCarrier(song) : null;

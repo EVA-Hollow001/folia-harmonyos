@@ -567,6 +567,17 @@ ${partition}`;
         return path.join(userDir, topFolder);
     };
 
+    const modAssetUrl = (entry, rel) => {
+        if (!rel || !entry.dirPath) return null;
+        try {
+            return fs.existsSync(path.join(entry.dirPath, rel))
+                ? `folia-mod://${entry.manifest.id}/${rel}?v=${versionTag(entry)}`
+                : null;
+        } catch {
+            return null;
+        }
+    };
+
     const publicModState = (runtime) => {
         const entry = mods.get(runtime.manifest.id);
         if (!entry) {
@@ -593,8 +604,8 @@ ${partition}`;
             // Client entries are only exposed for mods that are enabled and
             // loaded; the protocol handler enforces the same rule per request.
             clientUrl: entry.status === 'loaded' ? clientUrl(entry) : null,
-            iconUrl: entry.manifest.icon ? `folia-mod://${entry.manifest.id}/${entry.manifest.icon}?v=${versionTag(entry)}` : null,
-            previewUrl: entry.manifest.preview ? `folia-mod://${entry.manifest.id}/${entry.manifest.preview}?v=${versionTag(entry)}` : null,
+            iconUrl: modAssetUrl(entry, entry.manifest.icon),
+            previewUrl: modAssetUrl(entry, entry.manifest.preview),
             status: entry.status,
             error: entry.error,
             enabled: entry.enabled,

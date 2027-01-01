@@ -1,4 +1,11 @@
 import type { HifiTrackSource } from './hifiTrackLoad';
+import { resolveMobileLocalAudioUrl } from '../mobile/mobileLocalLibrary';
+
+const resolveLocalTapUrl = (source: HifiTrackSource): string | null => (
+    source.kind === 'local' && source.file.size <= 0
+        ? resolveMobileLocalAudioUrl(source.localSong)
+        : null
+);
 
 // src/services/hifi/hifiSpectrumTap.ts
 // HiFi 路线下的真实频谱旁路（带手势自愈 + 未就绪/独占模式平滑律动兜底）。
@@ -105,7 +112,8 @@ const ensureGraph = (): boolean => {
 };
 
 const applySpectrumSourceNow = (source: HifiTrackSource) => {
-    const identity = source.kind === 'local' ? source.file : source.streamUrl;
+    const localTapUrl = resolveLocalTapUrl(source);
+    const identity = localTapUrl ?? (source.kind === 'local' ? source.file : source.streamUrl);
     if (identity === currentIdentity && audioEl && audioEl.getAttribute('src')) return;
     if (!ensureGraph() || !audioEl) return;
     if (objectUrl) {
@@ -131,6 +139,10 @@ const applySpectrumSourceNow = (source: HifiTrackSource) => {
         }
     };
     if (source.kind === 'local') {
+        if (localTapUrl) {
+            applyUrl(localTapUrl, false);
+            return;
+        }
         objectUrl = URL.createObjectURL(source.file);
         applyUrl(objectUrl, false);
         return;
@@ -157,7 +169,7 @@ const applySpectrumSourceNow = (source: HifiTrackSource) => {
 
 /** 起播/无缝换曲/冷启动接管时换上当前 HiFi 音轨的旁路源；手机端暂停恢复时延迟到首次播放才注册代理并加载，消灭冷启动 -2 ERR_FAILED。 */
 export const setHifiSpectrumSource = (source: HifiTrackSource) => {
-    const identity = source.kind === 'local' ? source.file : source.streamUrl;
+    const identity = resolveLocalTapUrl(source) ?? (source.kind === 'local' ? source.file : source.streamUrl);
     if (isMobileHost() && identity !== currentIdentity) {
         mobileTapErrorUntil = 0;
     }

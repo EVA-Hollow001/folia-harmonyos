@@ -418,6 +418,20 @@ async function handleAction(action, payload) {
       const includeMods = p.includeMods !== false;
       const includeDesktopMods = p.includeDesktopMods !== false;
       const includeModsData = p.includeModsData !== false;
+      const includeSecrets = p.includeSecrets !== false;
+      const SECRET_PATTERN = /(secret|token|cookie|password|passwd|apikey|api_key|auth|credential|session|private[_-]?key)/i;
+      const stripSecretKeys = (value) => {
+        if (Array.isArray(value)) return value.map(stripSecretKeys);
+        if (value && typeof value === 'object') {
+          const out = {};
+          for (const [k, v] of Object.entries(value)) {
+            if (SECRET_PATTERN.test(k)) continue;
+            out[k] = stripSecretKeys(v);
+          }
+          return out;
+        }
+        return value;
+      };
 
       const safeReadJson = (fp) => {
         try {
@@ -425,7 +439,10 @@ async function handleAction(action, payload) {
         } catch (_) {}
         return null;
       };
-      const electronConfig = safeReadJson(path.join(filesDir, 'config.json'));
+      const rawElectronConfig = safeReadJson(path.join(filesDir, 'config.json'));
+      const electronConfig = (!includeSecrets && rawElectronConfig)
+        ? stripSecretKeys(rawElectronConfig)
+        : rawElectronConfig;
       const hwPrefs = safeReadJson(path.join(filesDir, 'ohos_hw_center_prefs.json'))
         || safeReadJson(path.join(filesDir, 'ohos-hw-prefs.json'));
       const modSystem = safeReadJson(path.join(filesDir, 'mod-system.json'));
@@ -459,6 +476,8 @@ async function handleAction(action, payload) {
               if (st.isSymbolicLink()) continue;
               if (st.isDirectory()) {
                 walkData(rel);
+              } else if (!includeSecrets && SECRET_PATTERN.test(rel)) {
+                skippedDataFiles.push(`${rootName}/${rel} (secret omitted)`);
               } else if (st.size > MAX_SINGLE_FILE) {
                 skippedDataFiles.push(`${rootName}/${rel} (${Math.round(st.size / 1024)}KB)`);
               } else {

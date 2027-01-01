@@ -388,6 +388,7 @@ export class FoliaMobileBridge {
       if (action === 'httpFetch') {
         this.pruneExpiredHttpBlobs();
         const req = JSON.parse(payloadJson) as BridgeHttpFetchReq;
+        req.bodyFilePath = undefined;
         if (req.bodyBlobId && this.uploadBlobs.has(req.bodyBlobId)) {
           const upEntry = this.uploadBlobs.get(req.bodyBlobId);
           req.bodyFilePath = upEntry ? upEntry.path : undefined;

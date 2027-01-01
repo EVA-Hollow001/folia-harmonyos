@@ -1811,8 +1811,10 @@ bool ApplyHwVolumeLocked(int percent, bool hasMutedArg, bool muted, int& rcMaste
     }
     percent = std::max(0, std::min(100, percent));
     uint16_t wIndex = static_cast<uint16_t>((g_st.featureUnitId << 8) | (g_st.acInterface & 0xFF));
-    if (hasMutedArg || percent == 0 || (percent > 0 && !muted && g_st.cachedVolMuted)) {
-        uint8_t muteByte = muted ? 1 : 0;
+    const bool wantMuteCmd = (hasMutedArg || percent == 0 || (percent > 0 && !muted && g_st.cachedVolMuted));
+    const bool shouldMute = muted || (percent == 0);
+    auto sendMute = [&](bool m) -> bool {
+        uint8_t muteByte = m ? 1 : 0;
         rcMuteOut = UsbControl(g_st.fd, 0x21, 0x01, 0x0100, wIndex, &muteByte, 1, 80);
         if (rcMuteOut < 0) {
             errnoMuteOut = errno;
@@ -1824,6 +1826,10 @@ bool ApplyHwVolumeLocked(int percent, bool hasMutedArg, bool muted, int& rcMaste
                 return false;
             }
         }
+        return true;
+    };
+    if (wantMuteCmd && shouldMute) {
+        if (!sendMute(true)) return false;
     }
     int16_t dbVal = (g_st.vendorId == 0x2fc6 || g_st.volMinDb < 0) ? g_st.volMinDb : static_cast<int16_t>(0x8000);
     if (percent > 0 && g_st.volMaxDb > g_st.volMinDb) {
@@ -1856,6 +1862,9 @@ bool ApplyHwVolumeLocked(int percent, bool hasMutedArg, bool muted, int& rcMaste
         if (!(rcLeft < 0 && (leftErr == EBUSY || leftErr == ETIMEDOUT || leftErr == ENODEV || leftErr == ESHUTDOWN || leftErr == EBADF))) {
             rcRight = UsbControl(g_st.fd, 0x21, 0x01, 0x0202, wIndex, buf, 2, 80);
         }
+    }
+    if (wantMuteCmd && !shouldMute) {
+        if (!sendMute(false)) return false;
     }
     dbOut = dbVal;
     if (rcMasterOut >= 0 || rcLeft >= 0 || rcRight >= 0) {
@@ -1964,7 +1973,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
     int rc = g_ff.avformat_open_input(&fmt, url.c_str(), nullptr, &opts);
     g_ff.av_dict_free(&opts);
     if (rc < 0 || !fmt) {
-        SetDirectDiag("failed", "avformat_open_input: " + FfErrStr(rc));
+        setDiagForMe("failed", "avformat_open_input: " + FfErrStr(rc));
         maybeRestartHid();
         return;
     }
@@ -1983,7 +1992,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
 
     rc = g_ff.avformat_find_stream_info(fmt, nullptr);
     if (rc < 0) {
-        SetDirectDiag("failed", "avformat_find_stream_info: " + FfErrStr(rc));
+        setDiagForMe("failed", "avformat_find_stream_info: " + FfErrStr(rc));
         cleanupFf();
         maybeRestartHid();
         return;
@@ -1992,7 +2001,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
     const void* decoder = nullptr;
     int audioIdx = g_ff.av_find_best_stream(fmt, ff_off::kMediaTypeAudio, -1, -1, &decoder, 0);
     if (audioIdx < 0) {
-        SetDirectDiag("failed", "no audio stream: " + FfErrStr(audioIdx));
+        setDiagForMe("failed", "no audio stream: " + FfErrStr(audioIdx));
         cleanupFf();
         maybeRestartHid();
         return;
@@ -2002,7 +2011,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
     void* stream = streams ? streams[audioIdx] : nullptr;
     void* par = stream ? ReadField<void*>(stream, ff_off::kStreamCodecpar) : nullptr;
     if (!par) {
-        SetDirectDiag("failed", "missing codecpar");
+        setDiagForMe("failed", "missing codecpar");
         cleanupFf();
         maybeRestartHid();
         return;
@@ -2011,7 +2020,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
     int codecId = ReadField<int32_t>(par, ff_off::kParCodecId);
     if (!decoder) decoder = g_ff.avcodec_find_decoder(codecId);
     if (!decoder) {
-        SetDirectDiag("failed", "decoder not found for codecId=" + std::to_string(codecId));
+        setDiagForMe("failed", "decoder not found for codecId=" + std::to_string(codecId));
         cleanupFf();
         maybeRestartHid();
         return;
@@ -2019,7 +2028,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
 
     decCtx = g_ff.avcodec_alloc_context3(decoder);
     if (!decCtx || g_ff.avcodec_parameters_to_context(decCtx, par) < 0 || g_ff.avcodec_open2(decCtx, decoder, nullptr) < 0) {
-        SetDirectDiag("failed", "avcodec_open2 failed");
+        setDiagForMe("failed", "avcodec_open2 failed");
         cleanupFf();
         maybeRestartHid();
         return;
@@ -2041,7 +2050,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
     double durSec = (durUs > 0) ? (static_cast<double>(durUs) / 1000000.0) : 0.0;
     const char* cName = g_ff.avcodec_get_name ? g_ff.avcodec_get_name(codecId) : "pcm";
     if (inSr < 8000 || inSr > 768000 || inCh <= 0 || inCh > 8) {
-        SetDirectDiag("failed", "invalid stream params sr=" + std::to_string(inSr) + " ch=" + std::to_string(inCh));
+        setDiagForMe("failed", "invalid stream params sr=" + std::to_string(inSr) + " ch=" + std::to_string(inCh));
         cleanupFf();
         maybeRestartHid();
         return;
@@ -2115,7 +2124,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
     {
         std::lock_guard<std::mutex> lk(g_st.mu);
         if (!g_st.open || g_st.fd < 0) {
-            SetDirectDiag("failed", "exclusive usb device not open");
+            setDiagForMe("failed", "exclusive usb device not open");
             cleanupFf();
             return;
         }
@@ -2141,7 +2150,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
 
     const AltSettingInfo* best = SelectBestPcmAlt(altSettingsSnap, uacVer, static_cast<uint8_t>(inCh), desiredBits);
     if (!best) {
-        SetDirectDiag("failed", "no valid PCM AudioStreaming altSetting found (DSD filtered)");
+        setDiagForMe("failed", "no valid PCM AudioStreaming altSetting found (DSD filtered)");
         cleanupFf();
         maybeRestartHid();
         return;
@@ -2195,7 +2204,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
         si.altsetting = static_cast<unsigned int>(chosen.altSetting);
         if (ioctl(fd, USBDEVFS_SETINTERFACE, &si) != 0) {
             int e = errno;
-            SetDirectDiag("failed", "SETINTERFACE alt=" + std::to_string(chosen.altSetting) + " errno=" + std::to_string(e));
+            setDiagForMe("failed", "SETINTERFACE alt=" + std::to_string(chosen.altSetting) + " errno=" + std::to_string(e));
             cleanupFf();
             releaseAudioIfaces(true);
             maybeRestartHid();
@@ -2241,7 +2250,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
             }
         }
         if (lockedSr != static_cast<uint32_t>(inSr)) {
-            SetDirectDiag("failed", "UAC2 clock lock mismatch: want=" + std::to_string(inSr) + " got=" + std::to_string(lockedSr) + " setRc=" + std::to_string(sRc) + " getRc=" + std::to_string(gRc));
+            setDiagForMe("failed", "UAC2 clock lock mismatch: want=" + std::to_string(inSr) + " got=" + std::to_string(lockedSr) + " setRc=" + std::to_string(sRc) + " getRc=" + std::to_string(gRc));
             cleanupFf();
             releaseAudioIfaces(true);
             maybeRestartHid();
@@ -2255,7 +2264,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
         };
         int sRc = UsbControl(fd, 0x22, 0x01, 0x0100, chosen.outEp, rateBytes, 3, 200);
         if (sRc < 0) {
-            SetDirectDiag("failed", "UAC1 endpoint clock set failed rc=" + std::to_string(sRc));
+            setDiagForMe("failed", "UAC1 endpoint clock set failed rc=" + std::to_string(sRc));
             cleanupFf();
             releaseAudioIfaces(true);
             maybeRestartHid();
@@ -2405,7 +2414,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
         pkt = g_ff.av_packet_alloc();
         frame = g_ff.av_frame_alloc();
         if (!pkt || !frame) {
-            SetDirectDiag("failed", "av_packet_alloc/av_frame_alloc failed");
+            setDiagForMe("failed", "av_packet_alloc/av_frame_alloc failed");
             cleanupFf();
             releaseAudioIfaces(true);
             maybeRestartHid();
@@ -2414,6 +2423,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
 
         // 3) Launch FFmpeg decode thread (writes lossless PCM into ring buffer)
         std::atomic<bool> decStop{false};
+        std::atomic<bool> decFailed{false};
         std::thread decThread([&] {
             std::vector<uint8_t> packBuf;
             bool readEof = false;
@@ -2467,7 +2477,8 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
                     }
                     consecReadErr++;
                     if (consecReadErr > 50) {
-                        SetDirectDiag("failed", "av_read_frame error: " + FfErrStr(rr));
+                        decFailed.store(true);
+                        setDiagForMe("failed", "av_read_frame error: " + FfErrStr(rr));
                         readEof = true;
                         g_direct.ring.SetEof();
                         break;
@@ -2772,6 +2783,9 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
                     hitIso->inFlight = false;
                     if (hitIso->hasAudioData && tailAudioInFlight > 0) tailAudioInFlight--;
                     if (ringDrainedAtEof && tailAudioInFlight == 0 && g_direct.ring.IsEofAndEmpty() && g_direct.generation.load() == myGen) {
+                        if (decFailed.load()) {
+                            goto stream_done;
+                        }
                         g_direct.eofReached.store(true);
                     }
                     if (rUrb->status == -ENODEV || rUrb->status == -ESHUTDOWN) {
@@ -2790,6 +2804,9 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
                 fdGone = true;
                 g_st.hidDisconnected.store(true);
                 setDiagForMe("failed", "usb device disconnected during ISO");
+                break;
+            }
+            if (decFailed.load() && ringDrainedAtEof && tailAudioInFlight == 0) {
                 break;
             }
         }
@@ -2932,26 +2949,30 @@ void IsoThreadLoop(int fd, std::string fifoPath, int uacVersion, uint8_t outEp, 
         std::vector<uint8_t> dataBuf;
         bool inFlight = false;
     };
-    std::vector<UrbSlot> slots(kNumUrbs);
+    std::vector<UrbSlot*> slots(kNumUrbs, nullptr);
     size_t urbStructSize = sizeof(struct usbdevfs_urb) + sizeof(struct usbdevfs_iso_packet_desc) * kPktsPerUrb;
     for (int i = 0; i < kNumUrbs; i++) {
-        slots[i].urbMem.assign(urbStructSize, 0);
-        slots[i].dataBuf.assign(urbBufSize, 0);
+        auto* s = new UrbSlot();
+        s->urbMem.assign(urbStructSize, 0);
+        s->dataBuf.assign(urbBufSize, 0);
+        slots[i] = s;
     }
 
     int fifoFd = -1;
     std::vector<uint8_t> inBuf(frameBytesIn * 512, 0);
+    std::vector<uint8_t> partialCarry;
+    partialCarry.reserve(frameBytesIn);
     uint64_t fracAcc = 0;
 
-    auto fillAndSubmit = [&](UrbSlot& slot) -> bool {
-        struct usbdevfs_urb* urb = reinterpret_cast<struct usbdevfs_urb*>(slot.urbMem.data());
+    auto fillAndSubmit = [&](UrbSlot* slot) -> bool {
+        struct usbdevfs_urb* urb = reinterpret_cast<struct usbdevfs_urb*>(slot->urbMem.data());
         memset(urb, 0, urbStructSize);
         urb->type = USBDEVFS_URB_TYPE_ISO;
         urb->endpoint = outEp;
         urb->flags = USBDEVFS_URB_ISO_ASAP;
         urb->number_of_packets = kPktsPerUrb;
-        urb->buffer = slot.dataBuf.data();
-        urb->usercontext = &slot;
+        urb->buffer = slot->dataBuf.data();
+        urb->usercontext = slot;
 
         size_t outOff = 0;
         for (int p = 0; p < kPktsPerUrb; p++) {
@@ -2964,6 +2985,16 @@ void IsoThreadLoop(int fd, std::string fifoPath, int uacVersion, uint8_t outEp, 
             size_t needIn = frames * frameBytesIn;
             if (inBuf.size() < needIn) inBuf.resize(needIn);
             size_t got = 0;
+            if (!partialCarry.empty()) {
+                size_t copyCarry = std::min(partialCarry.size(), needIn);
+                memcpy(inBuf.data(), partialCarry.data(), copyCarry);
+                got = copyCarry;
+                if (copyCarry < partialCarry.size()) {
+                    partialCarry.erase(partialCarry.begin(), partialCarry.begin() + static_cast<ptrdiff_t>(copyCarry));
+                } else {
+                    partialCarry.clear();
+                }
+            }
             if (fifoFd >= 0) {
                 while (got < needIn && !g_st.isoStop.load()) {
                     ssize_t r = read(fifoFd, inBuf.data() + got, needIn - got);
@@ -2971,14 +3002,19 @@ void IsoThreadLoop(int fd, std::string fifoPath, int uacVersion, uint8_t outEp, 
                     else break;
                 }
             }
+            size_t rem = frameBytesIn > 0 ? (got % frameBytesIn) : 0;
+            if (rem > 0) {
+                partialCarry.assign(inBuf.data() + (got - rem), inBuf.data() + got);
+                got -= rem;
+            }
             if (got < needIn) {
                 memset(inBuf.data() + got, 0, needIn - got);
                 g_st.isoUnderruns.fetch_add(1);
             }
 
             size_t pktBytes = frames * frameBytesOut;
-            if (outOff + pktBytes > slot.dataBuf.size()) break;
-            uint8_t* dst = slot.dataBuf.data() + outOff;
+            if (outOff + pktBytes > slot->dataBuf.size()) break;
+            uint8_t* dst = slot->dataBuf.data() + outOff;
             if (subslotSize == 4) {
                 memcpy(dst, inBuf.data(), pktBytes);
             } else if (subslotSize == 3) {
@@ -3001,7 +3037,7 @@ void IsoThreadLoop(int fd, std::string fifoPath, int uacVersion, uint8_t outEp, 
         if (ioctl(fd, USBDEVFS_SUBMITURB, urb) < 0) {
             return false;
         }
-        slot.inFlight = true;
+        slot->inFlight = true;
         return true;
     };
 
@@ -3009,6 +3045,7 @@ void IsoThreadLoop(int fd, std::string fifoPath, int uacVersion, uint8_t outEp, 
         fifoFd = open(fifoPath.c_str(), O_RDONLY | O_NONBLOCK);
     }
 
+    bool fdGone = false;
     for (int i = 0; i < kNumUrbs && !g_st.isoStop.load(); i++) {
         if (!fillAndSubmit(slots[i])) break;
     }
@@ -3027,7 +3064,7 @@ void IsoThreadLoop(int fd, std::string fifoPath, int uacVersion, uint8_t outEp, 
         }
         auto findIsoSlot = [&](void* ptr) -> UrbSlot* {
             for (int i = 0; i < kNumUrbs; i++) {
-                if (slots[i].inFlight && ptr == slots[i].urbMem.data()) return &slots[i];
+                if (slots[i] && slots[i]->inFlight && ptr == slots[i]->urbMem.data()) return slots[i];
             }
             return nullptr;
         };
@@ -3035,7 +3072,7 @@ void IsoThreadLoop(int fd, std::string fifoPath, int uacVersion, uint8_t outEp, 
             UrbSlot* slot = findIsoSlot(hUrb);
             if (slot) {
                 slot->inFlight = false;
-                if (!fillAndSubmit(*slot)) {
+                if (!fillAndSubmit(slot)) {
                     g_st.isoStop.store(true);
                     break;
                 }
@@ -3055,6 +3092,7 @@ void IsoThreadLoop(int fd, std::string fifoPath, int uacVersion, uint8_t outEp, 
             if (ioctl(fd, USBDEVFS_REAPURBNDELAY, &reapedPtr) != 0) {
                 int re = errno;
                 if (re == ENODEV || re == EBADF || re == ESHUTDOWN || re == ENXIO) {
+                    fdGone = true;
                     g_st.hidDisconnected.store(true);
                     g_st.isoStop.store(true);
                 }
@@ -3072,13 +3110,14 @@ void IsoThreadLoop(int fd, std::string fifoPath, int uacVersion, uint8_t outEp, 
             UrbSlot* slot = findIsoSlot(rUrb);
             if (slot) {
                 slot->inFlight = false;
-                if (!fillAndSubmit(*slot)) {
+                if (!fillAndSubmit(slot)) {
                     g_st.isoStop.store(true);
                     break;
                 }
             }
         }
         if (reapedAny == 0 && (pfd.revents & (POLLHUP | POLLNVAL))) {
+            fdGone = true;
             g_st.hidDisconnected.store(true);
             g_st.isoStop.store(true);
             break;
@@ -3086,22 +3125,28 @@ void IsoThreadLoop(int fd, std::string fifoPath, int uacVersion, uint8_t outEp, 
     }
 
     for (int i = 0; i < kNumUrbs; i++) {
-        if (slots[i].inFlight) {
-            struct usbdevfs_urb* urb = reinterpret_cast<struct usbdevfs_urb*>(slots[i].urbMem.data());
+        if (slots[i] && slots[i]->inFlight) {
+            struct usbdevfs_urb* urb = reinterpret_cast<struct usbdevfs_urb*>(slots[i]->urbMem.data());
             ioctl(fd, USBDEVFS_DISCARDURB, urb);
         }
     }
-    for (int tries = 0; tries < 60; tries++) {
+    for (int tries = 0; tries < 60 && !fdGone; tries++) {
         bool anyLeft = false;
         for (int i = 0; i < kNumUrbs; i++) {
-            if (slots[i].inFlight) { anyLeft = true; break; }
+            if (slots[i] && slots[i]->inFlight) { anyLeft = true; break; }
         }
         if (!anyLeft) break;
         void* p = nullptr;
-        if (ioctl(fd, USBDEVFS_REAPURBNDELAY, &p) != 0 || !p) {
+        if (ioctl(fd, USBDEVFS_REAPURBNDELAY, &p) != 0) {
+            int re = errno;
+            if (re == ENODEV || re == EBADF || re == ESHUTDOWN || re == ENXIO) {
+                fdGone = true;
+                break;
+            }
             usleep(2000);
             continue;
         }
+        if (!p) continue;
         struct usbdevfs_urb* rUrb = static_cast<struct usbdevfs_urb*>(p);
         if (reinterpret_cast<uintptr_t>(rUrb->usercontext) == kHidUrbTag) {
             std::lock_guard<std::mutex> lk(g_st.urbDispatchMu);
@@ -3109,11 +3154,16 @@ void IsoThreadLoop(int fd, std::string fifoPath, int uacVersion, uint8_t outEp, 
             g_st.urbDispatchCv.notify_all();
         } else {
             for (int i = 0; i < kNumUrbs; i++) {
-                if (slots[i].inFlight && p == slots[i].urbMem.data()) {
-                    slots[i].inFlight = false;
+                if (slots[i] && slots[i]->inFlight && p == slots[i]->urbMem.data()) {
+                    slots[i]->inFlight = false;
                     break;
                 }
             }
+        }
+    }
+    for (int i = 0; i < kNumUrbs; i++) {
+        if (slots[i] && (!slots[i]->inFlight || fdGone)) {
+            delete slots[i];
         }
     }
     if (fifoFd >= 0) close(fifoFd);
