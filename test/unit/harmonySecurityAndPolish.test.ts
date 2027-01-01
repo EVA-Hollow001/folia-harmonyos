@@ -116,3 +116,27 @@ describe('mobile local cover URL detection', () => {
         expect(shouldConvertCoverToDataUrl('https://y.gtimg.cn/cover.jpg')).toBe(false);
     });
 });
+
+describe('HarmonyOS USB direct live handoff guards', () => {
+    it('wires onDirectModeChanged(true) to handoffOhaudioToDirect and releases AC before ohaudio loadfile', () => {
+        const mpvSrc = readFileSync(resolve(process.cwd(), 'harmonyos/electron-layer/ohos-hifi-mpv.cjs'), 'utf8');
+        expect(mpvSrc).toContain('handoffOhaudioToDirectFn');
+        const directCbIdx = mpvSrc.indexOf('const onDirectModeChanged = (enabled) => {');
+        expect(directCbIdx).toBeGreaterThan(-1);
+        const directCbSlice = mpvSrc.slice(directCbIdx, directCbIdx + 420);
+        expect(directCbSlice).toContain("handoffOhaudioToDirectFn('direct mode enabled')");
+        expect(mpvSrc).toContain('releasing USB AC before ohaudio/mpv loadfile');
+        expect(mpvSrc).toContain('usbDac.claimAudioControl(false)');
+    });
+
+    it('honors forWebActive in ohos-usb-dac setDirectEnabled and forwards it from ohos-system-features', () => {
+        const dacSrc = readFileSync(resolve(process.cwd(), 'harmonyos/electron-layer/ohos-usb-dac.cjs'), 'utf8');
+        expect(dacSrc).toContain('async function setDirectEnabled(enabled, deviceName, opts)');
+        expect(dacSrc).toContain('const forWebActive = Boolean(opts && opts.forWebActive);');
+        expect(dacSrc).toContain('claimAudioControl(false, { forWeb: true })');
+        expect(dacSrc).toContain('global.__ohosHifiOnDirectModeChanged(true)');
+
+        const sysSrc = readFileSync(resolve(process.cwd(), 'harmonyos/electron-layer/ohos-system-features.cjs'), 'utf8');
+        expect(sysSrc).toContain('forWebActive: Boolean(p.forWebActive)');
+    });
+});

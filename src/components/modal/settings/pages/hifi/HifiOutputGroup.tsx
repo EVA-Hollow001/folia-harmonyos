@@ -2,10 +2,13 @@ import React, { useEffect, useRef, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useShallow } from 'zustand/react/shallow';
+import { playbackKindOfSong } from '../../../../../services/hifi/hifiEligibility';
 import { hifiEngine, useHifiEngineStore } from '../../../../../services/hifi/hifiEngine';
 import { useAudioSettingsStore } from '../../../../../stores/useAudioSettingsStore';
 import { useHifiSettingsStore } from '../../../../../stores/useHifiSettingsStore';
+import { usePlaybackStore } from '../../../../../stores/usePlaybackStore';
 import { invokeOhosUsbDac, noteExternalUsbHwVolume, resetUsbHwVolumeDedup, useUsbHwVolumeStore } from '../../../../../stores/useUsbHwVolumeStore';
+import { PlayerState } from '../../../../../types';
 import type { HifiDevice } from '../../../../../types/hifi';
 import ConfirmDialog from '../../../../shared/ConfirmDialog';
 import { Button, Group, Row, Select, Toggle, useSettingsKitTheme } from '../../kit';
@@ -283,21 +286,59 @@ export const HifiOutputGroup: React.FC = () => {
             setAskingUsbDirectVolume(true);
             return;
         }
+        const playback = usePlaybackStore.getState();
+        const activeSong = playback.currentSong;
+        const isWebOnlineActive = Boolean(
+            next
+            && activeSong
+            && (playbackKindOfSong(activeSong) === 'online' || (playback.playbackRoute === 'web' && eqFallbackActive))
+            && (playback.playerState === PlayerState.PLAYING || playback.playerState === PlayerState.PAUSED || playback.isLoadingToPlay),
+        );
         const firstDev = usbDacState.devices[0]?.deviceName;
         setUsbDacState(prev => ({ ...prev, busy: true }));
         setTransientMsg(next ? '正在申请 USB 硬件独占授权…' : '正在释放 USB 独占…');
         try {
-            const res = await invokeHarmony<{ ok?: boolean; directModeEnabled?: boolean; error?: string }>('usbDacSetDirectMode', { enabled: next, deviceName: firstDev });
+            const res = await invokeHarmony<{
+                ok?: boolean;
+                directModeEnabled?: boolean;
+                acClaimed?: boolean;
+                acClaimOk?: boolean;
+                acYieldedForWeb?: boolean;
+                acClaim?: { acClaimed?: boolean };
+                status?: { open?: boolean; acClaimed?: boolean; hasFeatureUnit?: boolean; deviceName?: string };
+                error?: string;
+            }>('usbDacSetDirectMode', { enabled: next, deviceName: firstDev, forWebActive: isWebOnlineActive });
             if (!mountedRef.current) return;
             if (res?.ok && next && !settings.enabled) {
                 useHifiSettingsStore.getState().setEnabled(true);
                 useHifiSettingsStore.getState().setNavidrome(true);
             }
+            if (res?.ok) {
+                const resAcClaimed = Boolean(
+                    res.acClaimed ?? res.acClaimOk ?? res.acClaim?.acClaimed ?? res.status?.acClaimed ?? false,
+                );
+                useUsbHwVolumeStore.getState().setUsbHwStatus({
+                    directModeEnabled: Boolean(res.directModeEnabled),
+                    acClaimed: resAcClaimed,
+                    ...(res.status ? {
+                        active: Boolean(res.status.open && res.status.acClaimed && res.status.hasFeatureUnit),
+                        deviceName: String(res.status.deviceName || ''),
+                    } : (isWebOnlineActive || !next ? { active: false } : {})),
+                });
+            }
             setUsbDacState(prev => ({
                 ...prev,
                 directModeEnabled: Boolean(res?.directModeEnabled),
             }));
-            setTransientMsg(res?.ok ? (next ? '已开启 USB 硬件直通与 HID 联动（已自动启用 HiFi 引擎）' : '已切回系统音频模式') : (res?.error || '切换失败'));
+            setTransientMsg(
+                res?.ok
+                    ? (next
+                        ? (isWebOnlineActive
+                            ? '已开启 USB 硬件直通与 HID 联动（当前在线播放保持系统音频输出，切至本地/Navidrome 曲目后自动切入独占）'
+                            : '已开启 USB 硬件直通与 HID 联动（已自动启用 HiFi 引擎）')
+                        : '已切回系统音频模式')
+                    : (res?.error || '切换失败'),
+            );
             await refreshUsbDac();
         } finally {
             if (mountedRef.current) setUsbDacState(prev => ({ ...prev, busy: false }));

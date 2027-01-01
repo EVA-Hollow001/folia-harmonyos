@@ -770,6 +770,9 @@ export class MobileUsbDacService {
       const opened = this.openExclusive(targetName);
       if (opened.ok === true && this.directModeEnabled && !this.acYieldedForWeb && this.isAcClaimed()) {
         this.emit('usb:acChanged', JSON.stringify({ acClaimed: true, directModeEnabled: true }));
+        if (this.onDirectModeChanged) {
+          try { this.onDirectModeChanged(true); } catch { /* ignore */ }
+        }
       }
     }
     return {
@@ -782,9 +785,9 @@ export class MobileUsbDacService {
     };
   }
 
-  async setDirectMode(enabled: boolean, deviceName?: string): Promise<Record<string, Object | null>> {
-    this.acYieldedForWeb = false;
+  async setDirectMode(enabled: boolean, deviceName?: string, forWebActive: boolean = false): Promise<Record<string, Object | null>> {
     if (!enabled) {
+      this.acYieldedForWeb = false;
       this.directModeEnabled = false;
       this.cachedAcClaimed = false;
       this.savePrefs();
@@ -804,13 +807,19 @@ export class MobileUsbDacService {
         'directModeEnabled': false,
       };
     }
+    const prevDirect = this.directModeEnabled;
+    const prevYielded = this.acYieldedForWeb;
+    this.acYieldedForWeb = forWebActive;
+    // Set directModeEnabled before requestPermission/openExclusive so non-web open claims AC in a single step
+    this.directModeEnabled = true;
     const perm = await this.requestPermission(deviceName);
     if (!perm.granted) {
-      this.directModeEnabled = false;
+      this.directModeEnabled = prevDirect && !forWebActive ? prevDirect : false;
+      this.acYieldedForWeb = prevYielded;
       this.savePrefs();
       return {
         'ok': false,
-        'directModeEnabled': false,
+        'directModeEnabled': this.directModeEnabled,
         'error': perm.error ?? '未获得 USB 独占授权',
       };
     }
@@ -819,6 +828,7 @@ export class MobileUsbDacService {
       const opened = this.openExclusive(targetName);
       if (opened.ok !== true) {
         this.directModeEnabled = false;
+        this.acYieldedForWeb = false;
         this.savePrefs();
         return {
           'ok': false,
@@ -830,16 +840,32 @@ export class MobileUsbDacService {
     this.preferredDeviceName = deviceName ?? perm.deviceName ?? this.preferredDeviceName;
     this.directModeEnabled = true;
     this.savePrefs();
-    let acClaimedNow = false;
-    try {
-      const crRaw = foliaNative.usbClaimAudioControl(true);
-      const cr = JSON.parse(crRaw) as Record<string, Object>;
-      acClaimedNow = cr['acClaimed'] === true;
-      this.cachedAcClaimed = acClaimedNow;
-      this.log(`claimAudioControl(true) -> ${crRaw}`);
-    } catch (err) {
-      this.cachedAcClaimed = false;
-      this.log(`claimAudioControl(true) err: ${String(err)}`);
+    if (forWebActive) {
+      if (this.isAcClaimed()) {
+        try { foliaNative.usbClaimAudioControl(false); } catch { /* ignore */ }
+        this.cachedAcClaimed = false;
+      }
+      this.log('setDirectMode(true, forWebActive=true) -> keeping AC released for online Web Audio');
+      this.emit('usb:acChanged', JSON.stringify({ acClaimed: false, directModeEnabled: true }));
+      return {
+        'ok': true,
+        'directModeEnabled': true,
+        'acClaimed': false,
+        'acYieldedForWeb': true,
+      };
+    }
+    let acClaimedNow = this.isAcClaimed();
+    if (!acClaimedNow) {
+      try {
+        const crRaw = foliaNative.usbClaimAudioControl(true);
+        const cr = JSON.parse(crRaw) as Record<string, Object>;
+        acClaimedNow = cr['acClaimed'] === true;
+        this.cachedAcClaimed = acClaimedNow;
+        this.log(`claimAudioControl(true) -> ${crRaw}`);
+      } catch (err) {
+        this.cachedAcClaimed = false;
+        this.log(`claimAudioControl(true) err: ${String(err)}`);
+      }
     }
     if (this.onDirectModeChanged) {
       try { this.onDirectModeChanged(true); } catch { /* ignore */ }
@@ -1021,7 +1047,8 @@ export class MobileUsbDacService {
       this.nudgeAutoAttach();
       const enabled = payload['enabled'] === true;
       const devName = typeof payload['deviceName'] === 'string' ? (payload['deviceName'] as string) : undefined;
-      return (await this.setDirectMode(enabled, devName)) as Object;
+      const forWebActive = payload['forWebActive'] === true;
+      return (await this.setDirectMode(enabled, devName, forWebActive)) as Object;
     }
     if (action === 'usbDacRelease') {
       this.release();
@@ -1042,6 +1069,9 @@ export class MobileUsbDacService {
         this.cachedAcClaimed = cr['acClaimed'] === true;
         this.log(`claimAudioControl(${String(claim)}, forWeb=${String(forWeb)}) -> ${crRaw}`);
         this.emit('usb:acChanged', JSON.stringify({ acClaimed: this.cachedAcClaimed, directModeEnabled: this.directModeEnabled }));
+        if (claim && this.cachedAcClaimed && this.directModeEnabled && !this.acYieldedForWeb && this.onDirectModeChanged) {
+          try { this.onDirectModeChanged(true); } catch { /* ignore */ }
+        }
         return cr as Object;
       } catch (err) {
         const failRes: Record<string, Object> = { 'ok': false, 'error': String(err) };
@@ -1131,6 +1161,9 @@ export class MobileUsbDacService {
         const opened = this.openExclusive(target.deviceName);
         if (opened.ok === true && this.directModeEnabled && !this.acYieldedForWeb && this.isAcClaimed()) {
           this.emit('usb:acChanged', JSON.stringify({ acClaimed: true, directModeEnabled: true }));
+          if (this.onDirectModeChanged) {
+            try { this.onDirectModeChanged(true); } catch { /* ignore */ }
+          }
         }
       } else if (this.directModeEnabled && !this.acYieldedForWeb && st.open === true && st.acClaimed !== true) {
         try {
@@ -1140,6 +1173,9 @@ export class MobileUsbDacService {
             this.cachedAcClaimed = true;
             this.log(`auto-claimed AC interface: ${crRaw}`);
             this.emit('usb:acChanged', JSON.stringify({ acClaimed: true, directModeEnabled: true }));
+            if (this.onDirectModeChanged) {
+              try { this.onDirectModeChanged(true); } catch { /* ignore */ }
+            }
           }
         } catch (err) {
           this.log(`auto-claim AC err: ${String(err)}`);

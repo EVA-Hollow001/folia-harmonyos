@@ -202,7 +202,9 @@ export class FoliaMobileBridge {
     this.hifiProxy = new MobileHifiHttpProxy(this.onDebugLog ?? undefined);
     this.hifi = new MobileHifiService(emitFn, this.onDebugLog ?? undefined, this.usbDac);
     this.usbDac.setOnDirectModeChanged((enabled: boolean) => {
-      if (!enabled) {
+      if (enabled) {
+        this.hifi.handleDirectModeEnabled();
+      } else {
         this.hifi.handleDirectModeDisabled();
       }
     });

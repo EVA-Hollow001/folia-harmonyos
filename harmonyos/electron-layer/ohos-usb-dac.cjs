@@ -389,6 +389,9 @@ function autoAttachAuthorizedHid() {
       if (res && res.ok && (!permDev.hasHid || res.hidClaimed)) {
         lastAttachAttempt = { deviceName: permDev.deviceName, at: now, failCount: 0 };
         console.info('[ohos-usb-hid] auto-attached authorized USB device: ' + permDev.deviceName + ' hidClaimed=' + res.hidClaimed + ' hidMode=' + (res.hidMode || ''));
+        if (directModeEnabled && !acYieldedForWeb && res.acClaimed && typeof global.__ohosHifiOnDirectModeChanged === 'function') {
+          try { global.__ohosHifiOnDirectModeChanged(true); } catch (_) {}
+        }
       } else {
         lastAttachAttempt = { deviceName: permDev.deviceName, at: now, failCount: lastAttachAttempt.failCount + 1 };
         console.info('[ohos-usb-hid] auto-attach retry backoff #' + lastAttachAttempt.failCount + ' for ' + permDev.deviceName + ': hidClaimed=' + Boolean(res && res.hidClaimed));
@@ -397,6 +400,9 @@ function autoAttachAuthorizedHid() {
       const r = claimAudioControl(true);
       if (r && r.acClaimed) {
         acHealState.streak = 0;
+        if (typeof global.__ohosHifiOnDirectModeChanged === 'function') {
+          try { global.__ohosHifiOnDirectModeChanged(true); } catch (_) {}
+        }
       } else if (r && (r.stage === 'no_ac_interface' || r.stage === 'not_open')) {
         acHealState.streak += 1;
         const nowMs = Date.now();
@@ -512,11 +518,14 @@ async function requestPermission(deviceName) {
   const res = parseJson(raw, { ok: false, granted: false });
   console.info('[ohos-usb-dac] requestPermission(' + target + ') -> ' + JSON.stringify(res));
   if (res && res.granted) {
-    ensureOpen(target);
+    const opened = ensureOpen(target);
     loadPrefs();
     if (preferredDeviceName !== target) {
       preferredDeviceName = String(target);
       if (directModeEnabled) savePrefs();
+    }
+    if (opened && opened.ok && directModeEnabled && !acYieldedForWeb && opened.acClaimed && typeof global.__ohosHifiOnDirectModeChanged === 'function') {
+      try { global.__ohosHifiOnDirectModeChanged(true); } catch (_) {}
     }
   }
   return res;
@@ -673,7 +682,7 @@ function isDirectReady() {
   return true;
 }
 
-async function setDirectEnabled(enabled, deviceName) {
+async function setDirectEnabled(enabled, deviceName, opts) {
   loadPrefs();
   if (!enabled) {
     acYieldedForWeb = false;
@@ -692,23 +701,33 @@ async function setDirectEnabled(enabled, deviceName) {
     }
     return { ok: true, directModeEnabled: false, status: getStatus() };
   }
+  const forWebActive = Boolean(opts && opts.forWebActive);
+  const prevDirect = directModeEnabled;
+  const prevYielded = acYieldedForWeb;
+  acYieldedForWeb = forWebActive;
   const perm = await requestPermission(deviceName);
   if (!perm || !perm.granted) {
-    directModeEnabled = false;
+    directModeEnabled = prevDirect && !forWebActive ? prevDirect : false;
+    acYieldedForWeb = prevYielded;
     savePrefs();
-    return { ok: false, directModeEnabled: false, permission: perm, error: (perm && perm.error) || '未获得 USB 设备访问授权' };
+    return { ok: false, directModeEnabled, permission: perm, error: (perm && perm.error) || '未获得 USB 设备访问授权' };
   }
   preferredDeviceName = String(deviceName || perm.deviceName || preferredDeviceName || '');
-  acYieldedForWeb = false;
   directModeEnabled = true;
   savePrefs();
   const opened = ensureOpen(preferredDeviceName || perm.deviceName);
   if (!opened || !opened.ok) {
     directModeEnabled = false;
+    acYieldedForWeb = false;
     savePrefs();
     return { ok: false, directModeEnabled: false, permission: perm, error: (opened && opened.error) || '打开 USB 声卡独占句柄失败' };
   }
-  const cr = claimAudioControl(true, { verbose: true });
+  if (forWebActive) {
+    claimAudioControl(false, { forWeb: true });
+    console.info('[ohos-usb-dac] setDirectEnabled(true, forWebActive=true) -> keeping AC released for online Web Audio');
+    return { ok: true, directModeEnabled: true, permission: perm, acClaimed: false, acClaimOk: false, acYieldedForWeb: true, status: getStatus() };
+  }
+  const cr = opened.acClaimed ? { ok: true, acClaimed: true } : claimAudioControl(true, { verbose: true });
   let finalClaim = cr;
   if (!cr || !cr.acClaimed) {
     release({ keepDirectPref: true });

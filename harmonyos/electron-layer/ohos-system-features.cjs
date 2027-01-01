@@ -346,7 +346,7 @@ async function handleAction(action, payload) {
     }
     case 'usbDacSetDirectMode': {
       const dac = global.__ohosUsbDac || require('./ohos-usb-dac.cjs');
-      return await dac.setDirectEnabled(Boolean(p.enabled), p.deviceName || '');
+      return await dac.setDirectEnabled(Boolean(p.enabled), p.deviceName || '', { forWebActive: Boolean(p.forWebActive) });
     }
     case 'usbDacRelease': {
       const dac = global.__ohosUsbDac || require('./ohos-usb-dac.cjs');
