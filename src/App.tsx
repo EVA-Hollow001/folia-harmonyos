@@ -79,6 +79,9 @@ import { createQueueMutations } from './components/app/player-panel/createQueueM
 import { Album, Artist, LyricData, Theme, PlayerState, SongResult, ReplayGainMode, StatusMessage, PlaybackContext, StageLoopMode, UnifiedSong } from './types';
 import type { LocalSong } from './types';
 import { getLocalSongArrayBuffer } from './services/localMusicService';
+import { indexMobilePickedAudioItem } from './services/mobile/mobileLocalLibrary';
+import { indexElectronExternalAudioItem, parseExternalAudioPayload } from './services/externalAudioService';
+import { isHarmonyMobile } from './services/mobile/harmonyMobileHost';
 import { registerLocalTrackFileReader } from './services/analysis/trackAudio';
 import type { MediaId } from './types/onlineMusic';
 import { resolveSongCatalogRef } from './services/onlineMusic/catalogRefs';
@@ -1133,6 +1136,80 @@ export default function App() {
         volumePreviewFrameRef,
         onClearPendingUnavailableSkip: clearPendingUnavailableSkip,
     });
+
+    const onPlayLocalSongRef = useRef(onPlayLocalSong);
+    onPlayLocalSongRef.current = onPlayLocalSong;
+    const loadLocalSongsRef = useRef(loadLocalSongs);
+    loadLocalSongsRef.current = loadLocalSongs;
+    const lastHandledExternalAudioSeqRef = useRef('');
+
+    useEffect(() => {
+        let disposed = false;
+        const handleExternalPayload = async (raw: unknown, platform: 'mobile' | 'electron') => {
+            const payload = parseExternalAudioPayload(raw);
+            if (!payload) return;
+            if (payload.seq && lastHandledExternalAudioSeqRef.current === payload.seq) return;
+            lastHandledExternalAudioSeqRef.current = payload.seq;
+            if (platform === 'mobile') {
+                const mobileApi = (window as unknown as {
+                    foliaMobile?: { ackExternalAudio?: (seq: string) => Promise<void> };
+                }).foliaMobile;
+                if (payload.seq && mobileApi?.ackExternalAudio) {
+                    void mobileApi.ackExternalAudio(payload.seq).catch(() => undefined);
+                }
+            } else if (payload.seq && window.electron?.externalAudio?.ack) {
+                void window.electron.externalAudio.ack(payload.seq).catch(() => undefined);
+            }
+            const indexed = platform === 'mobile'
+                ? await indexMobilePickedAudioItem(payload.item)
+                : await indexElectronExternalAudioItem(payload.item);
+            if (!indexed || disposed) return;
+            await loadLocalSongsRef.current().catch(() => undefined);
+            if (disposed) return;
+            await onPlayLocalSongRef.current(indexed, [indexed], {
+                autoplay: true,
+                shouldNavigateToPlayer: true,
+            });
+        };
+
+        const cleanups: Array<() => void> = [];
+        if (isHarmonyMobile()) {
+            const mobileApi = (window as unknown as {
+                foliaMobile?: {
+                    on?: (event: string, cb: (data: unknown) => void) => () => void;
+                    consumePendingExternalAudio?: () => Promise<unknown>;
+                };
+            }).foliaMobile;
+            if (mobileApi?.on) {
+                cleanups.push(mobileApi.on('externalAudio:open', (data) => {
+                    void handleExternalPayload(data, 'mobile');
+                }));
+            }
+            if (mobileApi?.consumePendingExternalAudio) {
+                void mobileApi.consumePendingExternalAudio().then((pending) => {
+                    if (pending && !disposed) {
+                        void handleExternalPayload(pending, 'mobile');
+                    }
+                }).catch(() => undefined);
+            }
+        } else if (window.electron?.externalAudio) {
+            cleanups.push(window.electron.externalAudio.onOpen((data) => {
+                void handleExternalPayload(data, 'electron');
+            }));
+            void window.electron.externalAudio.consumePending().then((pending) => {
+                if (pending && !disposed) {
+                    void handleExternalPayload(pending, 'electron');
+                }
+            }).catch(() => undefined);
+        }
+
+        return () => {
+            disposed = true;
+            for (const off of cleanups) {
+                try { off(); } catch { /* ignore */ }
+            }
+        };
+    }, []);
 
     // Bridges the automix hook (built here) to the media-cache writer (built a little further down in
     // usePlaybackAudioBridge). A ref rather than a prop because the writer does not exist yet at this

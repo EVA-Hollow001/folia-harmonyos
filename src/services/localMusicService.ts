@@ -23,6 +23,7 @@ import { readLyricFile } from '../utils/lyrics/lyricFileDecoding';
 import { isLocalFolderIgnored, normalizeLocalFolderPath, runLocalFolderMutation, setLocalFolderIgnored } from './localLibraryFolderIgnore';
 import { LOCAL_MUSIC_UPDATED_EVENT, notifyLocalMusicUpdated } from './localMusicEvents';
 import { resolveMobileLocalAudioUrl, importMobileLocalAudio } from './mobile/mobileLocalLibrary';
+import { resolveElectronExternalAudioUrl } from './externalAudioService';
 import { isHarmonyMobile } from './mobile/harmonyMobileHost';
 import { handleLocalSongFilesChanged } from './localMetadataFill';
 import { autoMatchedCoverLane } from './localMetadataCoverDownloads';
@@ -1671,6 +1672,10 @@ export async function getAudioFromLocalSong(song: LocalSong): Promise<string | n
     if (mobileUrl) {
         return mobileUrl;
     }
+    const extUrl = resolveElectronExternalAudioUrl(song);
+    if (extUrl) {
+        return extUrl;
+    }
 
     const fileHandle = await getAccessibleFileHandle(song);
 
@@ -1703,6 +1708,22 @@ export async function getAudioFromLocalSong(song: LocalSong): Promise<string | n
 
 /** Resolves the current File for playback recovery without changing the song or minting a URL. */
 export async function getFileFromLocalSong(song: LocalSong): Promise<File | null> {
+    const extUrl = resolveElectronExternalAudioUrl(song);
+    if (extUrl) {
+        try {
+            const resp = await fetch(extUrl);
+            if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+            const blob = await resp.blob();
+            return new File([blob], song.fileName || `${song.id}.audio`, {
+                type: song.mimeType || blob.type || 'audio/mpeg',
+                lastModified: song.fileLastModified || 0,
+            });
+        } catch (error) {
+            console.warn(`[LocalMusic] Failed to fetch external audio file for ${song.id}:`, error);
+            return null;
+        }
+    }
+
     const fileHandle = await getAccessibleFileHandle(song);
     if (fileHandle) {
         try {
@@ -1733,6 +1754,18 @@ export async function getFileFromLocalSong(song: LocalSong): Promise<File | null
  * but returns the ArrayBuffer. Null when no handle can be reached - permission not restored, or moved.
  */
 export async function getLocalSongArrayBuffer(song: LocalSong): Promise<ArrayBuffer | null> {
+    const extUrl = resolveElectronExternalAudioUrl(song);
+    if (extUrl) {
+        try {
+            const resp = await fetch(extUrl);
+            if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+            return await resp.arrayBuffer();
+        } catch (error) {
+            console.warn(`[LocalMusic] Failed to read external audio bytes for ${song.id}:`, error);
+            return null;
+        }
+    }
+
     const fileHandle = await getAccessibleFileHandle(song);
     if (!fileHandle) {
         console.warn(`[LocalMusic] No accessible handle for song ${song.id} (automix bytes)`);

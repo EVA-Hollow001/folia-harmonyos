@@ -41,6 +41,72 @@ export default class EntryAbility extends UIAbility {
   private winSizeCb: ((size: window.Size) => void) | null = null;
   private keyboardHeightCb: ((height: number) => void) | null = null;
   private keyboardHeightPx: number = 0;
+  private openAudioSeq: number = 0;
+
+  private extractQueryParam(rawUrl: string, paramName: string): string {
+    const qIdx = rawUrl.indexOf('?');
+    if (qIdx < 0) return '';
+    const hashIdx = rawUrl.indexOf('#', qIdx);
+    const query = hashIdx >= 0 ? rawUrl.substring(qIdx + 1, hashIdx) : rawUrl.substring(qIdx + 1);
+    const pairs = query.split('&');
+    const prefix = `${paramName}=`;
+    for (let i = 0; i < pairs.length; i++) {
+      const part = pairs[i];
+      if (part.startsWith(prefix)) {
+        const rawVal = part.substring(prefix.length).replace(/\+/g, ' ');
+        try {
+          return decodeURIComponent(rawVal).trim();
+        } catch {
+          return rawVal.trim();
+        }
+      }
+    }
+    return '';
+  }
+
+  private extractExternalAudioUri(want: Want): string {
+    const rawUri = typeof want.uri === 'string' ? want.uri.trim() : '';
+    if (rawUri.length > 0) {
+      const lowerUri = rawUri.toLowerCase();
+      if (lowerUri.startsWith('file://')) {
+        return rawUri;
+      }
+      if (lowerUri.startsWith('folia://')) {
+        const qUri = this.extractQueryParam(rawUri, 'uri') || this.extractQueryParam(rawUri, 'file');
+        if (qUri.toLowerCase().startsWith('file://')) {
+          return qUri;
+        }
+        return '';
+      }
+    }
+    const params = want.parameters;
+    if (params) {
+      const streamParam = params['ability.params.stream'];
+      if (Array.isArray(streamParam) && streamParam.length > 0 && typeof streamParam[0] === 'string') {
+        const candidate = streamParam[0].trim();
+        if (candidate.toLowerCase().startsWith('file://')) {
+          return candidate;
+        }
+      }
+      const fallbackUri = params['ohos.aafwk.param.uri'];
+      if (typeof fallbackUri === 'string') {
+        const candidate = fallbackUri.trim();
+        if (candidate.toLowerCase().startsWith('file://')) {
+          return candidate;
+        }
+      }
+    }
+    return '';
+  }
+
+  private captureExternalAudioWant(want: Want): void {
+    const uri = this.extractExternalAudioUri(want);
+    if (uri.length === 0) return;
+    this.openAudioSeq += 1;
+    const payload = JSON.stringify({ uri: uri, seq: `${Date.now()}_${this.openAudioSeq}` });
+    AppStorage.setOrCreate<string>('foliaPendingOpenAudioPayload', payload);
+    console.info(`[FoliaMobile] captured external audio want uri=${uri}`);
+  }
 
   private syncColorMode(colorMode?: ConfigurationConstant.ColorMode): void {
     if (colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK) {
@@ -58,6 +124,7 @@ export default class EntryAbility extends UIAbility {
     AppStorage.setOrCreate<string>('mobileGlassMode', 'off');
     AppStorage.setOrCreate<boolean>('mobileImmersiveLight', false);
     AppStorage.setOrCreate<string>('mobileThemeBg', '#FF09090B');
+    AppStorage.setOrCreate<string>('foliaPendingOpenAudioPayload', '');
     this.syncColorMode(this.context.config?.colorMode);
     if (want.parameters) {
       const lanUrl = want.parameters['syncModsFromLan'];
@@ -76,6 +143,7 @@ export default class EntryAbility extends UIAbility {
         AppStorage.setOrCreate<string>('foliaPendingContinuation', payload);
       }
     }
+    this.captureExternalAudioWant(want);
     console.info(`[FoliaMobile] onCreate ${want.abilityName ?? ''}`);
   }
 
@@ -101,6 +169,7 @@ export default class EntryAbility extends UIAbility {
         AppStorage.setOrCreate<string>('foliaPendingContinuation', payload);
       }
     }
+    this.captureExternalAudioWant(want);
   }
 
   onContinue(wantParam: Record<string, Object>): AbilityConstant.OnContinueResult {

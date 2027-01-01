@@ -8,7 +8,7 @@ import { window } from '@kit.ArkUI';
 import { HttpProxyRequest, NetProxyService } from './NetProxyService';
 import { AvSessionManager, AvSessionPayload } from './AvSessionManager';
 import { BackgroundTaskManager } from './BackgroundTaskManager';
-import { LocalAudioBridge } from './LocalAudioBridge';
+import { LocalAudioBridge, PickedAudioItem } from './LocalAudioBridge';
 import { PreferencesVault } from './PreferencesVault';
 import { MobileHifiConfig, MobileHifiLoadReq, MobileHifiService } from './MobileHifiService';
 import { MobileHifiHttpProxy } from './MobileHifiHttpProxy';
@@ -17,6 +17,15 @@ import { MobileModBundleItem, MobileModStore } from './MobileModStore';
 import { MobileUsbDacService } from './MobileUsbDacService';
 import { MobileMediaBridge } from './MobileMediaBridge';
 import { MobileSocketBridge, WsCloseReq, WsConnectReq, WsSendReq } from './MobileSocketBridge';
+
+export interface ExternalAudioOpenEvent {
+  seq: string;
+  item: PickedAudioItem;
+}
+
+interface AckExternalAudioPayload {
+  seq?: string;
+}
 
 export interface CastAnchorRect {
   visible: boolean;
@@ -168,6 +177,7 @@ export class FoliaMobileBridge {
   private initPromise: Promise<void>;
   private httpBlobs: Map<string, HttpBlobEntry> = new Map<string, HttpBlobEntry>();
   private uploadBlobs: Map<string, HttpBlobEntry> = new Map<string, HttpBlobEntry>();
+  private pendingExternalAudio: ExternalAudioOpenEvent | null = null;
 
   constructor(
     context: common.UIAbilityContext,
@@ -208,6 +218,27 @@ export class FoliaMobileBridge {
     this.avSession.init(context, (event: string, dataJson: string) => {
       this.emitEvent(`avsession:${event}`, dataJson);
     }, this.onDebugLog ?? undefined);
+  }
+
+  async handleExternalAudioUri(uri: string, seq: string): Promise<ExternalAudioOpenEvent | null> {
+    await this.initPromise;
+    const item = await this.localAudio.importExternalAudioUri(uri);
+    if (!item) return null;
+    const ev: ExternalAudioOpenEvent = { seq: seq, item: item };
+    this.pendingExternalAudio = ev;
+    return ev;
+  }
+
+  consumePendingExternalAudio(): ExternalAudioOpenEvent | null {
+    const current = this.pendingExternalAudio;
+    this.pendingExternalAudio = null;
+    return current;
+  }
+
+  ackExternalAudio(seq: string): void {
+    if (this.pendingExternalAudio && this.pendingExternalAudio.seq === seq) {
+      this.pendingExternalAudio = null;
+    }
   }
 
   private sanitizeInlineJson(raw: string): string {
@@ -504,6 +535,18 @@ export class FoliaMobileBridge {
         await this.initPromise;
         const items = this.localAudio.listEntries();
         this.resolveCall(callId, { ok: true, data: items as Object });
+        return;
+      }
+      if (action === 'consumePendingExternalAudio') {
+        await this.initPromise;
+        const ev = this.consumePendingExternalAudio();
+        this.resolveCall(callId, { ok: true, data: ev ? (ev as Object) : null });
+        return;
+      }
+      if (action === 'ackExternalAudio') {
+        const p: AckExternalAudioPayload = payloadJson ? (JSON.parse(payloadJson) as AckExternalAudioPayload) : {};
+        this.ackExternalAudio(p.seq ?? '');
+        this.resolveCall(callId, { ok: true, data: null });
         return;
       }
       if (action === 'readLocalAudioSlice') {

@@ -198,6 +198,11 @@ async function indexPickedAudioItems(items: MobilePickedAudioItem[]): Promise<Lo
     return songs;
 }
 
+export async function indexMobilePickedAudioItem(item: MobilePickedAudioItem): Promise<LocalSong | null> {
+    const indexed = await indexPickedAudioItems([item]);
+    return indexed[0] ?? null;
+}
+
 export async function importMobileLocalAudio(maxSelect = 200): Promise<LocalSong[]> {
     const bridge = getBridge();
     if (!bridge?.pickLocalAudio) return [];

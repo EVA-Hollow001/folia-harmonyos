@@ -754,6 +754,20 @@ declare global {
         /** Resolves the OS path of a dropped File (File.path was removed in modern Electron). */
         getPathForFile: (file: File) => string;
       };
+      /** External local audio open (viewData / folia://) bridge (ohos-external-audio.cjs). */
+      externalAudio?: {
+        consumePending: () => Promise<{
+          seq: string;
+          item: { id: string; name: string; uri: string; url: string; size: number; mimeType: string; mtimeMs?: number };
+        } | null>;
+        ack: (seq: string) => Promise<boolean>;
+        readRange: (id: string, offset: number, length: number) => Promise<Uint8Array | null>;
+        getUrl: (id: string) => Promise<string | null>;
+        onOpen: (callback: (payload: {
+          seq: string;
+          item: { id: string; name: string; uri: string; url: string; size: number; mimeType: string; mtimeMs?: number };
+        }) => void) => () => void;
+      };
       /** Beat This! on the CPU in the analysis worker - automix's fallback only. Null when the weights are absent. */
       runBeatThis?: (
         chunks: Array<{ data: Float32Array; frames: number }>,

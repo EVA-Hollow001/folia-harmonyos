@@ -15,6 +15,11 @@ interface LanSyncPullPayload {
   snapshot?: LanSyncSnapshotPayload;
 }
 
+interface PendingOpenAudioPayload {
+  uri?: string;
+  seq?: string;
+}
+
 const APP_ORIGIN = 'https://folia.local';
 const LOCAL_AUDIO_PREFIX = 'https://folia.local/local-audio/';
 const MOBILE_MEDIA_PREFIX = 'https://folia.local/mobile-media/';
@@ -118,7 +123,9 @@ struct Index {
   @StorageProp('systemColorMode') @Watch('onSystemColorModeChanged') systemColorMode: string = '';
   @StorageProp('foliaPendingContinuation') @Watch('onPendingContinuationChanged') pendingContinuation: string = '';
   @StorageProp('foliaPendingLanSyncUrl') @Watch('onPendingLanSyncChanged') pendingLanSyncUrl: string = '';
+  @StorageProp('foliaPendingOpenAudioPayload') @Watch('onPendingOpenAudioChanged') pendingOpenAudioPayload: string = '';
   private lanSyncRunning: boolean = false;
+  private externalAudioInFlight: boolean = false;
   @State webReady: boolean = false;
 
   private appendDebugLog(line: string): void {
@@ -227,6 +234,45 @@ struct Index {
       const payload = this.pendingContinuation;
       AppStorage.setOrCreate<string>('foliaPendingContinuation', '');
       this.bridge.emitEvent('continuation:restore', payload);
+    }
+  }
+
+  onPendingOpenAudioChanged(): void {
+    if (this.pendingOpenAudioPayload && this.bridge) {
+      void this.flushPendingExternalAudio();
+    }
+  }
+
+  private async flushPendingExternalAudio(): Promise<void> {
+    if (this.externalAudioInFlight || !this.bridge || !this.pendingOpenAudioPayload) return;
+    const raw = this.pendingOpenAudioPayload;
+    AppStorage.setOrCreate<string>('foliaPendingOpenAudioPayload', '');
+    this.externalAudioInFlight = true;
+    try {
+      const parsed = JSON.parse(raw) as PendingOpenAudioPayload;
+      const uri = typeof parsed?.uri === 'string' ? parsed.uri.trim() : '';
+      const seq = typeof parsed?.seq === 'string' ? parsed.seq : `${Date.now()}`;
+      if (!uri) return;
+      const ev = await this.bridge.handleExternalAudioUri(uri, seq);
+      if (ev) {
+        const line = `[FoliaMobile] externalAudio ready id=${ev.item.id} name=${ev.item.name} size=${ev.item.size}`;
+        console.info(line);
+        this.appendDebugLog(line);
+        if (this.webReady) {
+          this.bridge.emitEvent('externalAudio:open', JSON.stringify(ev));
+        }
+      } else {
+        const line = `[FoliaMobile] externalAudio import failed uri=${uri}`;
+        console.warn(line);
+        this.appendDebugLog(line);
+      }
+    } catch (err) {
+      this.appendDebugLog(`[FoliaMobile] flushPendingExternalAudio error: ${String(err)}`);
+    } finally {
+      this.externalAudioInFlight = false;
+      if (this.pendingOpenAudioPayload && this.bridge) {
+        void this.flushPendingExternalAudio();
+      }
     }
   }
 
@@ -801,6 +847,8 @@ struct Index {
                   pickTextFiles: function(maxSelect, extensions) { return call('pickTextFiles', { maxSelect: maxSelect || 50, extensions: extensions || ['.js', '.json', '.txt'] }); },
                   setWebCookie: function(url, cookie) { return call('setWebCookie', { url: url, cookie: cookie }); },
                   listLocalAudio: function() { return call('listLocalAudio', {}); },
+                  consumePendingExternalAudio: function() { return call('consumePendingExternalAudio', {}); },
+                  ackExternalAudio: function(seq) { return call('ackExternalAudio', { seq: seq || '' }); },
                   readLocalAudioSlice: function(id, offset, length) { return call('readLocalAudioSlice', { id: id, offset: offset || 0, length: length || 262144 }); },
                   vaultGet: function(key) { return call('vaultGet', { key: key }); },
                   vaultSet: function(key, value) { return call('vaultSet', { key: key, value: value }); },
@@ -1425,6 +1473,7 @@ struct Index {
             console.info(line);
             this.appendDebugLog(line);
             this.onPendingContinuationChanged();
+            void this.flushPendingExternalAudio();
           }
           console.info('[FoliaWeb] onPageEnd');
           this.appendDebugLog('[FoliaWeb] onPageEnd');

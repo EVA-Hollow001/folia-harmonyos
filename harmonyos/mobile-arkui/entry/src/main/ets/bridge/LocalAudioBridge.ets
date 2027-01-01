@@ -226,6 +226,54 @@ export class LocalAudioBridge {
     }
   }
 
+  async importExternalAudioUri(rawUri: string): Promise<PickedAudioItem | null> {
+    const uri = rawUri.trim();
+    if (uri.length === 0 || !uri.toLowerCase().startsWith('file://')) {
+      return null;
+    }
+    await this.tryPersistUriPermission([uri]);
+    let size = 0;
+    let f: fs.File | null = null;
+    try {
+      f = fs.openSync(uri, fs.OpenMode.READ_ONLY);
+      const stat = fs.statSync(f.fd);
+      size = stat.size;
+    } catch (err) {
+      const e = err as BusinessError;
+      console.warn(`[FoliaLocalAudio] importExternalAudioUri open failed: ${e?.code} ${e?.message} uri=${uri}`);
+      return null;
+    } finally {
+      if (f) {
+        try { fs.closeSync(f); } catch { /* ignore */ }
+      }
+    }
+    let existing: PickedAudioItem | null = null;
+    this.entries.forEach((v: PickedAudioItem) => {
+      if (!existing && v.uri === uri) {
+        existing = v;
+      }
+    });
+    if (existing !== null) {
+      const found = existing as PickedAudioItem;
+      if (size > 0 && found.size !== size) {
+        found.size = size;
+        await this.saveRegistry();
+      }
+      console.info(`[FoliaLocalAudio] reused external uri -> ${found.id} (${found.name}, ${found.size}B)`);
+      return found;
+    }
+    const existingUris = new Set<string>();
+    this.entries.forEach((v: PickedAudioItem) => {
+      existingUris.add(v.uri);
+    });
+    const name = fileNameFromUri(uri);
+    const item = this.registerUriIfNew(uri, name, size, existingUris);
+    if (!item) return null;
+    await this.saveRegistry();
+    console.info(`[FoliaLocalAudio] imported external uri -> ${item.id} (${item.name}, ${item.size}B)`);
+    return item;
+  }
+
   private registerUriIfNew(uri: string, name: string, size: number, existingUris: Set<string>): PickedAudioItem | null {
     if (existingUris.has(uri)) return null;
     existingUris.add(uri);

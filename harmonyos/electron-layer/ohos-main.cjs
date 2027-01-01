@@ -190,6 +190,12 @@ try {
   cont.install();
 } catch (e) { console.warn('[OHOS-CONT] install failed:', e); }
 
+// External local audio viewData & folia:// deep link opener bridge.
+try {
+  global.__ohosExternalAudio = require('./ohos-external-audio.cjs');
+  global.__ohosExternalAudio.install();
+} catch (e) { console.warn('[ohos-ext-audio] install failed:', e); }
+
 require('./electron/main.cjs');
 
 const { ipcMain, BrowserWindow } = require('electron');
@@ -199,6 +205,13 @@ try { require('./ohos-xengine-sr.cjs').installIpc(ipcMain); } catch (e) { consol
 
 // 鸿蒙 7 全量原生系统特性 IPC（渲染端经 window.electron.ohosHarmony.invoke 调用 ohos-harmony-action）。
 try { require('./ohos-system-features.cjs').installIpc(); } catch (e) { console.warn('[ohos-sys-features] IPC install err:', e); }
+
+// External local audio IPC handlers.
+try {
+  if (global.__ohosExternalAudio && typeof global.__ohosExternalAudio.installIpc === 'function') {
+    global.__ohosExternalAudio.installIpc(ipcMain);
+  }
+} catch (e) { console.warn('[ohos-ext-audio] IPC install err:', e); }
 
 
 function installSingleWindowPerfCheck() {

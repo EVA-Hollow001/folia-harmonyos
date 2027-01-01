@@ -16,6 +16,18 @@ contextBridge.exposeInMainWorld('electron', {
     ohosHarmony: {
       invoke: (action, payload) => ipcRenderer.invoke('ohos-harmony-action', action, payload),
     },
+    // External local audio open (viewData / folia://) bridge (ohos-external-audio.cjs).
+    externalAudio: {
+      consumePending: () => ipcRenderer.invoke('ohos-ext-audio:consume-pending'),
+      ack: (seq) => ipcRenderer.invoke('ohos-ext-audio:ack', seq),
+      readRange: (id, offset, length) => ipcRenderer.invoke('ohos-ext-audio:read-range', id, offset, length),
+      getUrl: (id) => ipcRenderer.invoke('ohos-ext-audio:get-url', id),
+      onOpen: (callback) => {
+        const listener = (_event, payload) => callback(payload);
+        ipcRenderer.on('ohos-ext-audio:open', listener);
+        return () => ipcRenderer.removeListener('ohos-ext-audio:open', listener);
+      },
+    },
     // Beat This! on the CPU, automix's fallback when the renderer's GPU path cannot run. Returns null
     // whenever the weights are not there, which is the browser build's permanent answer.
     runBeatThis: (chunks) => ipcRenderer.invoke('automix-beat-this', chunks),
