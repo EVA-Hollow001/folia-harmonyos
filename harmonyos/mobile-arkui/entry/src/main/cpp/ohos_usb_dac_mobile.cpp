@@ -237,6 +237,10 @@ struct ExclusiveState {
     std::atomic<bool> acKernelBusy{false};
     std::atomic<bool> directAudioBusy{false};
     std::atomic<int> acClaimErrno{0};
+    int cfgDescRc = -999;
+    int cfgDescErrno = 0;
+    int acInterfaceHint = -1;
+    std::string lastClaimStage;
     std::atomic<int> lastSetVolRc{-999};
     std::atomic<int> lastSetVolErrno{0};
     int activeAsInterface = -1;
@@ -1001,13 +1005,69 @@ void QueryFeatureUnitVolumeRange(int fd, ExclusiveState& st) {
     }
 }
 
+// Reads + parses the USB configuration descriptor with retries (sets acInterface/altSettings/clockId/featureUnitId).
+// Parse only: never queries sample rates / volume range (caller decides).
+bool ReadAndParseConfigDescriptorLocked(int fd) {
+    for (int attempt = 0; attempt < 4; attempt++) {
+        if (attempt > 0) usleep(40000 * attempt);
+        uint8_t cfgHdr[9] = {0};
+        int hn = UsbControl(fd, 0x80, 0x06, 0x0200, 0, cfgHdr, sizeof(cfgHdr), 500);
+        if (hn < 4) {
+            int e = errno;
+            g_st.cfgDescRc = hn;
+            g_st.cfgDescErrno = e;
+            if (e == ENODEV || e == ESHUTDOWN || e == EBADF) break;
+            continue;
+        }
+        uint16_t totalLen = static_cast<uint16_t>(cfgHdr[2] | (cfgHdr[3] << 8));
+        if (totalLen < 9 || totalLen > 4096) {
+            g_st.cfgDescRc = -2;
+            g_st.cfgDescErrno = 0;
+            continue;
+        }
+        std::vector<uint8_t> cfgBuf(totalLen, 0);
+        int bn = UsbControl(fd, 0x80, 0x06, 0x0200, 0, cfgBuf.data(), totalLen, 500);
+        if (bn < 9) {
+            int e = errno;
+            g_st.cfgDescRc = bn;
+            g_st.cfgDescErrno = e;
+            if (e == ENODEV || e == ESHUTDOWN || e == EBADF) break;
+            continue;
+        }
+        cfgBuf.resize(static_cast<size_t>(bn));
+        ParseConfigDescriptor(cfgBuf, g_st);
+        g_st.cfgDescRc = bn;
+        g_st.cfgDescErrno = 0;
+        break;
+    }
+    if (g_st.acInterface < 0 && g_st.acInterfaceHint >= 0) {
+        g_st.acInterface = g_st.acInterfaceHint;
+    }
+    return g_st.acInterface >= 0;
+}
+
 bool EnsureAcClaimedLocked(bool requeryRange) {
-    if (!g_st.open || g_st.fd < 0 || g_st.acInterface < 0) return false;
-    if (g_st.acClaimed.load()) return true;
+    if (!g_st.open || g_st.fd < 0) {
+        g_st.lastClaimStage = "not_open";
+        return false;
+    }
+    if ((g_st.acInterface < 0 || g_st.altSettings.empty()) && !g_st.asClaimed.load() && !g_st.directAudioBusy.load()) {
+        ReadAndParseConfigDescriptorLocked(g_st.fd);
+        requeryRange = true;
+    }
+    if (g_st.acInterface < 0) {
+        g_st.lastClaimStage = "no_ac_interface";
+        return false;
+    }
+    if (g_st.acClaimed.load()) {
+        g_st.lastClaimStage = "claimed";
+        return true;
+    }
     if (DisconnectAndClaim(g_st.fd, static_cast<unsigned int>(g_st.acInterface)) == 0) {
         g_st.acClaimed.store(true);
         g_st.acKernelBusy.store(false);
         g_st.acClaimErrno.store(0);
+        g_st.lastClaimStage = "claimed";
         if (requeryRange) {
             QuerySampleRates(g_st.fd, g_st);
             QueryFeatureUnitVolumeRange(g_st.fd, g_st);
@@ -1016,6 +1076,7 @@ bool EnsureAcClaimedLocked(bool requeryRange) {
     }
     int e = errno;
     g_st.acClaimErrno.store(e);
+    g_st.lastClaimStage = "claim_errno";
     if (e == EBUSY || e == EACCES || e == EPERM) {
         g_st.acKernelBusy.store(true);
     }
@@ -2128,6 +2189,11 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
             cleanupFf();
             return;
         }
+        if (g_st.altSettings.empty() || g_st.acInterface < 0) {
+            ReadAndParseConfigDescriptorLocked(g_st.fd);
+            QuerySampleRates(g_st.fd, g_st);
+            QueryFeatureUnitVolumeRange(g_st.fd, g_st);
+        }
         fd = g_st.fd;
         uacVer = g_st.uacVersion;
         acIface = g_st.acInterface;
@@ -2911,6 +2977,13 @@ void CloseExclusiveLocked() {
     g_st.directAudioBusy.store(false);
     g_st.lastSetVolRc.store(-999);
     g_st.lastSetVolErrno.store(0);
+    g_st.volRangeRc = -999;
+    g_st.volCurRc.store(-999);
+    g_st.volCurDb.store(0);
+    g_st.cfgDescRc = -999;
+    g_st.cfgDescErrno = 0;
+    g_st.acInterfaceHint = -1;
+    g_st.lastClaimStage.clear();
     if (!g_st.activeFifoPath.empty()) {
         unlink(g_st.activeFifoPath.c_str());
         g_st.activeFifoPath.clear();
@@ -3395,25 +3468,16 @@ napi_value RequestUsbPermission(napi_env env, napi_callback_info info) {
 std::string FinishOpenExclusiveLocked(napi_env env, napi_value jsHidCb, const std::string& devName, const std::string& prodName, uint16_t vendorId, uint16_t productId, int32_t fd, bool claimAc) {
     g_st.acKernelBusy.store(false);
     g_st.keepAcClaimed.store(claimAc);
-    // Read full USB Configuration Descriptor via control transfer
-    uint8_t cfgHdr[9] = {0};
-    int hn = UsbControl(fd, 0x80, 0x06, 0x0200, 0, cfgHdr, sizeof(cfgHdr), 150);
-    if (hn >= 4) {
-        uint16_t totalLen = static_cast<uint16_t>(cfgHdr[2] | (cfgHdr[3] << 8));
-        if (totalLen >= 9 && totalLen <= 4096) {
-            std::vector<uint8_t> cfgBuf(totalLen, 0);
-            int bn = UsbControl(fd, 0x80, 0x06, 0x0200, 0, cfgBuf.data(), totalLen, 150);
-            if (bn >= 9) {
-                cfgBuf.resize(static_cast<size_t>(bn));
-                ParseConfigDescriptor(cfgBuf, g_st);
-                if (claimAc && g_st.acInterface >= 0) {
-                    EnsureAcClaimedLocked(false);
-                }
-                QuerySampleRates(fd, g_st);
-                QueryFeatureUnitVolumeRange(fd, g_st);
-            }
-        }
+    g_st.cfgDescRc = -999;
+    g_st.cfgDescErrno = 0;
+    g_st.lastClaimStage.clear();
+    // Read + parse the USB Configuration Descriptor (with retries), then claim AC first, then query.
+    ReadAndParseConfigDescriptorLocked(fd);
+    if (claimAc && g_st.acInterface >= 0) {
+        EnsureAcClaimedLocked(false);
     }
+    QuerySampleRates(fd, g_st);
+    QueryFeatureUnitVolumeRange(fd, g_st);
 
     // Prioritize low-packet-size HID interfaces (Consumer Control is typically 1..8 bytes, Vendor HID is 64 bytes)
     std::sort(g_st.hidCandidates.begin(), g_st.hidCandidates.end(), [](const HidCandidate& a, const HidCandidate& b) {
@@ -3531,6 +3595,10 @@ std::string FinishOpenExclusiveLocked(napi_env env, napi_value jsHidCb, const st
       << ",\"uacVersion\":" << g_st.uacVersion
       << ",\"sampleRates\":" << rs.str()
       << ",\"altSettingsCount\":" << g_st.altSettings.size()
+      << ",\"acInterface\":" << g_st.acInterface
+      << ",\"cfgDescRc\":" << g_st.cfgDescRc
+      << ",\"cfgDescErrno\":" << g_st.cfgDescErrno
+      << ",\"claimStage\":\"" << EscapeJson(g_st.lastClaimStage) << "\""
       << ",\"hasClockSource\":" << (g_st.clockId != 0 ? "true" : "false")
       << ",\"clockId\":" << static_cast<int>(g_st.clockId)
       << ",\"hasFeatureUnit\":" << (g_st.featureUnitId != 0 ? "true" : "false")
@@ -3750,6 +3818,7 @@ napi_value OpenExclusiveDevice(napi_env env, napi_callback_info info) {
     }
     int foundIdx = -1;
     uint16_t vendorId = 0, productId = 0;
+    int acHint = -1;
     std::vector<HidCandidate> hidCandidates;
     std::string prodName;
     for (uint32_t i = 0; i < count; i++) {
@@ -3764,6 +3833,9 @@ napi_value OpenExclusiveDevice(napi_env env, napi_callback_info info) {
                 const auto& cfg = d.configs[c];
                 for (uint32_t j = 0; j < cfg.interfaceCount && cfg.interfaces; j++) {
                     const auto& iface = cfg.interfaces[j];
+                    if (iface.clazz == 0x01 && iface.subClass == 0x01 && acHint < 0) {
+                        acHint = static_cast<int>(iface.id);
+                    }
                     if (iface.clazz == 0x03) {
                         for (uint32_t e = 0; e < iface.endpointCount && iface.endpoints; e++) {
                             const auto& ep = iface.endpoints[e];
@@ -3815,6 +3887,7 @@ napi_value OpenExclusiveDevice(napi_env env, napi_callback_info info) {
     g_st.hidInterval = 4;
     g_st.externalFd = false;
     g_st.hidDescLen = 0;
+    g_st.acInterfaceHint = acHint;
     return MakeString(env, FinishOpenExclusiveLocked(env, jsHidCb, devName, prodName, vendorId, productId, fd, claimAc));
 }
 
@@ -3969,6 +4042,13 @@ napi_value ClaimAudioControl(napi_env env, napi_callback_info info) {
     }
     std::ostringstream o;
     o << "{\"ok\":" << (ok ? "true" : "false")
+      << ",\"stage\":\"" << EscapeJson(g_st.lastClaimStage) << "\""
+      << ",\"open\":" << (g_st.open ? "true" : "false")
+      << ",\"acInterface\":" << g_st.acInterface
+      << ",\"altSettingsCount\":" << g_st.altSettings.size()
+      << ",\"uacVersion\":" << g_st.uacVersion
+      << ",\"cfgDescRc\":" << g_st.cfgDescRc
+      << ",\"cfgDescErrno\":" << g_st.cfgDescErrno
       << ",\"acClaimed\":" << (g_st.acClaimed.load() ? "true" : "false")
       << ",\"acClaimErrno\":" << g_st.acClaimErrno.load()
       << ",\"volMinDb\":" << static_cast<int>(g_st.volMinDb)
@@ -4219,6 +4299,11 @@ napi_value GetStatus(napi_env env, napi_callback_info) {
       << ",\"featureUnitId\":" << static_cast<int>(g_st.featureUnitId)
       << ",\"acClaimed\":" << (g_st.acClaimed.load() ? "true" : "false")
       << ",\"acClaimErrno\":" << g_st.acClaimErrno.load()
+      << ",\"acInterface\":" << g_st.acInterface
+      << ",\"altSettingsCount\":" << g_st.altSettings.size()
+      << ",\"cfgDescRc\":" << g_st.cfgDescRc
+      << ",\"cfgDescErrno\":" << g_st.cfgDescErrno
+      << ",\"lastClaimStage\":\"" << EscapeJson(g_st.lastClaimStage) << "\""
       << ",\"lastSetVolRc\":" << g_st.lastSetVolRc.load()
       << ",\"lastSetVolErrno\":" << g_st.lastSetVolErrno.load()
       << ",\"keepAcClaimed\":" << (g_st.keepAcClaimed.load() ? "true" : "false")

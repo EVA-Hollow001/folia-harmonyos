@@ -23,6 +23,8 @@ const autoPromptedDevices = new Set();
 let autoPromptInFlight = false;
 let lastHwVolPct = -1;
 let acYieldedForWeb = false;
+let lastClaimLogKey = '';
+const acHealState = { streak: 0, at: 0 };
 
 function prefsPath() {
   try { return path.join(app.getPath('userData'), PREFS_FILE); } catch (_) { return ''; }
@@ -227,7 +229,11 @@ function claimAudioControl(claim, opts) {
   const m = loadNative();
   if (!m || typeof m.claimAudioControl !== 'function') return { ok: false, error: 'claimAudioControl unavailable' };
   const res = parseJson(m.claimAudioControl(want), { ok: false });
-  console.info('[ohos-usb-dac] claimAudioControl(' + want + ', forWeb=' + forWeb + ') -> ' + JSON.stringify(res));
+  const claimLogKey = [res && res.ok, res && res.acClaimed, res && res.stage, res && res.acClaimErrno].join('|');
+  if ((opts && opts.verbose) || claimLogKey !== lastClaimLogKey) {
+    lastClaimLogKey = claimLogKey;
+    console.info('[ohos-usb-dac] claimAudioControl(' + want + ', forWeb=' + forWeb + ') -> ' + JSON.stringify(res));
+  }
   if (want && res && res.acClaimed) {
     syncCurrentAppVolumeToHw();
   }
@@ -359,7 +365,19 @@ function autoAttachAuthorizedHid() {
         console.info('[ohos-usb-hid] auto-attach retry backoff #' + lastAttachAttempt.failCount + ' for ' + permDev.deviceName + ': hidClaimed=' + Boolean(res && res.hidClaimed));
       }
     } else if (directModeEnabled && !acYieldedForWeb && cur.open && !cur.acClaimed) {
-      claimAudioControl(true);
+      const r = claimAudioControl(true);
+      if (r && r.acClaimed) {
+        acHealState.streak = 0;
+      } else if (r && (r.stage === 'no_ac_interface' || r.stage === 'not_open')) {
+        acHealState.streak += 1;
+        const nowMs = Date.now();
+        if (acHealState.streak >= 2 && nowMs - acHealState.at >= Math.min(60000, 15000 * (acHealState.streak - 1))) {
+          acHealState.at = nowMs;
+          console.info('[ohos-usb-dac] AC self-heal reopen #' + acHealState.streak + ' stage=' + r.stage + ' cfgDescRc=' + r.cfgDescRc + ' cfgDescErrno=' + r.cfgDescErrno);
+          release({ keepDirectPref: true });
+          ensureOpen(permDev.deviceName);
+        }
+      }
     }
   } catch (e) {
     console.warn('[ohos-usb-hid] autoAttach err: ' + String(e));
@@ -469,7 +487,7 @@ async function requestPermission(deviceName) {
   return res;
 }
 
-function ensureOpen(deviceName) {
+function ensureOpen(deviceName, forcedOnce) {
   const m = loadNative();
   if (!m) return { ok: false, error: nativeLoadErr };
   let target = deviceName;
@@ -480,11 +498,20 @@ function ensureOpen(deviceName) {
   }
   if (!target) return { ok: false, error: 'no authorized usb dac' };
   loadPrefs();
-  const raw = m.openExclusiveDevice(String(target), (jsonStr) => {
+  const openArgs = () => m.openExclusiveDevice(String(target), (jsonStr) => {
     const evt = parseJson(jsonStr, null);
     if (evt) dispatchHidAction(evt);
   }, Boolean(directModeEnabled && !acYieldedForWeb));
-  const res = parseJson(raw, { ok: false });
+  let raw = openArgs();
+  let res = parseJson(raw, { ok: false });
+  if (!forcedOnce && res && res.ok && res.alreadyOpen && directModeEnabled
+    && (res.uacVersion === 0 || res.altSettingsCount === 0 || (typeof res.acInterface === 'number' && res.acInterface < 0))) {
+    console.info('[ohos-usb-dac] ensureOpen: device open but descriptor missing, forcing one reopen: ' + JSON.stringify({ uacVersion: res.uacVersion, altSettingsCount: res.altSettingsCount, acInterface: res.acInterface }));
+    try { if (typeof m.directStop === 'function') m.directStop(); } catch (_) {}
+    try { m.closeExclusiveDevice(); } catch (_) {}
+    raw = openArgs();
+    res = parseJson(raw, { ok: false });
+  }
   if (res && res.ok) {
     lastOpenInfo = (res.alreadyOpen && lastOpenInfo) ? Object.assign({}, lastOpenInfo, res) : res;
     if (directModeEnabled && !acYieldedForWeb && res.acClaimed) {
@@ -635,11 +662,23 @@ async function setDirectEnabled(enabled, deviceName) {
     savePrefs();
     return { ok: false, directModeEnabled: false, permission: perm, error: (opened && opened.error) || '打开 USB 声卡独占句柄失败' };
   }
-  const cr = claimAudioControl(true);
+  const cr = claimAudioControl(true, { verbose: true });
+  let finalClaim = cr;
+  if (!cr || !cr.acClaimed) {
+    release({ keepDirectPref: true });
+    ensureOpen(preferredDeviceName || perm.deviceName, true);
+    finalClaim = claimAudioControl(true, { verbose: true });
+    if (!finalClaim || !finalClaim.acClaimed) {
+      pushStatusToast('USB 独占未能接管声卡控制接口（' + ((finalClaim && finalClaim.stage) || '') + ((finalClaim && finalClaim.acClaimErrno) ? ' errno=' + finalClaim.acClaimErrno : '') + '）');
+    }
+  }
   if (typeof global.__ohosHifiOnDirectModeChanged === 'function') {
     try { global.__ohosHifiOnDirectModeChanged(true); } catch (_) {}
   }
-  return { ok: true, directModeEnabled: true, permission: perm, acClaim: cr, status: getStatus() };
+  const claimOk = Boolean(finalClaim && finalClaim.acClaimed);
+  const out = { ok: true, directModeEnabled: true, permission: perm, acClaim: finalClaim, acClaimOk: claimOk, status: getStatus() };
+  if (!claimOk) out.warning = 'USB 独占已开启，但未能接管声卡控制接口（音量/静音可能不可控）';
+  return out;
 }
 
 function setHardwareVolume(percent, muted) {

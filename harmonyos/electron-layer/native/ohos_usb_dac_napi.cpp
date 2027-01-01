@@ -236,6 +236,10 @@ struct ExclusiveState {
     std::atomic<bool> acKernelBusy{false};
     std::atomic<bool> directAudioBusy{false};
     std::atomic<int> acClaimErrno{0};
+    int cfgDescRc = -999;
+    int cfgDescErrno = 0;
+    int acInterfaceHint = -1;
+    std::string lastClaimStage;
     std::atomic<int> lastSetVolRc{-999};
     std::atomic<int> lastSetVolErrno{0};
     int activeAsInterface = -1;
@@ -1000,13 +1004,69 @@ void QueryFeatureUnitVolumeRange(int fd, ExclusiveState& st) {
     }
 }
 
+// Reads + parses the USB configuration descriptor with retries (sets acInterface/altSettings/clockId/featureUnitId).
+// Parse only: never queries sample rates / volume range (caller decides).
+bool ReadAndParseConfigDescriptorLocked(int fd) {
+    for (int attempt = 0; attempt < 4; attempt++) {
+        if (attempt > 0) usleep(40000 * attempt);
+        uint8_t cfgHdr[9] = {0};
+        int hn = UsbControl(fd, 0x80, 0x06, 0x0200, 0, cfgHdr, sizeof(cfgHdr), 500);
+        if (hn < 4) {
+            int e = errno;
+            g_st.cfgDescRc = hn;
+            g_st.cfgDescErrno = e;
+            if (e == ENODEV || e == ESHUTDOWN || e == EBADF) break;
+            continue;
+        }
+        uint16_t totalLen = static_cast<uint16_t>(cfgHdr[2] | (cfgHdr[3] << 8));
+        if (totalLen < 9 || totalLen > 4096) {
+            g_st.cfgDescRc = -2;
+            g_st.cfgDescErrno = 0;
+            continue;
+        }
+        std::vector<uint8_t> cfgBuf(totalLen, 0);
+        int bn = UsbControl(fd, 0x80, 0x06, 0x0200, 0, cfgBuf.data(), totalLen, 500);
+        if (bn < 9) {
+            int e = errno;
+            g_st.cfgDescRc = bn;
+            g_st.cfgDescErrno = e;
+            if (e == ENODEV || e == ESHUTDOWN || e == EBADF) break;
+            continue;
+        }
+        cfgBuf.resize(static_cast<size_t>(bn));
+        ParseConfigDescriptor(cfgBuf, g_st);
+        g_st.cfgDescRc = bn;
+        g_st.cfgDescErrno = 0;
+        break;
+    }
+    if (g_st.acInterface < 0 && g_st.acInterfaceHint >= 0) {
+        g_st.acInterface = g_st.acInterfaceHint;
+    }
+    return g_st.acInterface >= 0;
+}
+
 bool EnsureAcClaimedLocked(bool requeryRange) {
-    if (!g_st.open || g_st.fd < 0 || g_st.acInterface < 0) return false;
-    if (g_st.acClaimed.load()) return true;
+    if (!g_st.open || g_st.fd < 0) {
+        g_st.lastClaimStage = "not_open";
+        return false;
+    }
+    if ((g_st.acInterface < 0 || g_st.altSettings.empty()) && !g_st.asClaimed.load() && !g_st.directAudioBusy.load()) {
+        ReadAndParseConfigDescriptorLocked(g_st.fd);
+        requeryRange = true;
+    }
+    if (g_st.acInterface < 0) {
+        g_st.lastClaimStage = "no_ac_interface";
+        return false;
+    }
+    if (g_st.acClaimed.load()) {
+        g_st.lastClaimStage = "claimed";
+        return true;
+    }
     if (DisconnectAndClaim(g_st.fd, static_cast<unsigned int>(g_st.acInterface)) == 0) {
         g_st.acClaimed.store(true);
         g_st.acKernelBusy.store(false);
         g_st.acClaimErrno.store(0);
+        g_st.lastClaimStage = "claimed";
         if (requeryRange) {
             QuerySampleRates(g_st.fd, g_st);
             QueryFeatureUnitVolumeRange(g_st.fd, g_st);
@@ -1015,6 +1075,7 @@ bool EnsureAcClaimedLocked(bool requeryRange) {
     }
     int e = errno;
     g_st.acClaimErrno.store(e);
+    g_st.lastClaimStage = "claim_errno";
     if (e == EBUSY || e == EACCES || e == EPERM) {
         g_st.acKernelBusy.store(true);
     }
@@ -1810,8 +1871,10 @@ bool ApplyHwVolumeLocked(int percent, bool hasMutedArg, bool muted, int& rcMaste
     }
     percent = std::max(0, std::min(100, percent));
     uint16_t wIndex = static_cast<uint16_t>((g_st.featureUnitId << 8) | (g_st.acInterface & 0xFF));
-    if (hasMutedArg || percent == 0 || (percent > 0 && !muted && g_st.cachedVolMuted)) {
-        uint8_t muteByte = muted ? 1 : 0;
+    const bool wantMuteCmd = (hasMutedArg || percent == 0 || (percent > 0 && !muted && g_st.cachedVolMuted));
+    const bool shouldMute = muted || (percent == 0);
+    auto sendMute = [&](bool m) -> bool {
+        uint8_t muteByte = m ? 1 : 0;
         rcMuteOut = UsbControl(g_st.fd, 0x21, 0x01, 0x0100, wIndex, &muteByte, 1, 80);
         if (rcMuteOut < 0) {
             errnoMuteOut = errno;
@@ -1823,6 +1886,10 @@ bool ApplyHwVolumeLocked(int percent, bool hasMutedArg, bool muted, int& rcMaste
                 return false;
             }
         }
+        return true;
+    };
+    if (wantMuteCmd && shouldMute) {
+        if (!sendMute(true)) return false;
     }
     int16_t dbVal = (g_st.vendorId == 0x2fc6 || g_st.volMinDb < 0) ? g_st.volMinDb : static_cast<int16_t>(0x8000);
     if (percent > 0 && g_st.volMaxDb > g_st.volMinDb) {
@@ -1855,6 +1922,9 @@ bool ApplyHwVolumeLocked(int percent, bool hasMutedArg, bool muted, int& rcMaste
         if (!(rcLeft < 0 && (leftErr == EBUSY || leftErr == ETIMEDOUT || leftErr == ENODEV || leftErr == ESHUTDOWN || leftErr == EBADF))) {
             rcRight = UsbControl(g_st.fd, 0x21, 0x01, 0x0202, wIndex, buf, 2, 80);
         }
+    }
+    if (wantMuteCmd && !shouldMute) {
+        if (!sendMute(false)) return false;
     }
     dbOut = dbVal;
     if (rcMasterOut >= 0 || rcLeft >= 0 || rcRight >= 0) {
@@ -1963,7 +2033,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
     int rc = g_ff.avformat_open_input(&fmt, url.c_str(), nullptr, &opts);
     g_ff.av_dict_free(&opts);
     if (rc < 0 || !fmt) {
-        SetDirectDiag("failed", "avformat_open_input: " + FfErrStr(rc));
+        setDiagForMe("failed", "avformat_open_input: " + FfErrStr(rc));
         maybeRestartHid();
         return;
     }
@@ -1982,7 +2052,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
 
     rc = g_ff.avformat_find_stream_info(fmt, nullptr);
     if (rc < 0) {
-        SetDirectDiag("failed", "avformat_find_stream_info: " + FfErrStr(rc));
+        setDiagForMe("failed", "avformat_find_stream_info: " + FfErrStr(rc));
         cleanupFf();
         maybeRestartHid();
         return;
@@ -1991,7 +2061,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
     const void* decoder = nullptr;
     int audioIdx = g_ff.av_find_best_stream(fmt, ff_off::kMediaTypeAudio, -1, -1, &decoder, 0);
     if (audioIdx < 0) {
-        SetDirectDiag("failed", "no audio stream: " + FfErrStr(audioIdx));
+        setDiagForMe("failed", "no audio stream: " + FfErrStr(audioIdx));
         cleanupFf();
         maybeRestartHid();
         return;
@@ -2001,7 +2071,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
     void* stream = streams ? streams[audioIdx] : nullptr;
     void* par = stream ? ReadField<void*>(stream, ff_off::kStreamCodecpar) : nullptr;
     if (!par) {
-        SetDirectDiag("failed", "missing codecpar");
+        setDiagForMe("failed", "missing codecpar");
         cleanupFf();
         maybeRestartHid();
         return;
@@ -2010,7 +2080,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
     int codecId = ReadField<int32_t>(par, ff_off::kParCodecId);
     if (!decoder) decoder = g_ff.avcodec_find_decoder(codecId);
     if (!decoder) {
-        SetDirectDiag("failed", "decoder not found for codecId=" + std::to_string(codecId));
+        setDiagForMe("failed", "decoder not found for codecId=" + std::to_string(codecId));
         cleanupFf();
         maybeRestartHid();
         return;
@@ -2018,7 +2088,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
 
     decCtx = g_ff.avcodec_alloc_context3(decoder);
     if (!decCtx || g_ff.avcodec_parameters_to_context(decCtx, par) < 0 || g_ff.avcodec_open2(decCtx, decoder, nullptr) < 0) {
-        SetDirectDiag("failed", "avcodec_open2 failed");
+        setDiagForMe("failed", "avcodec_open2 failed");
         cleanupFf();
         maybeRestartHid();
         return;
@@ -2040,7 +2110,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
     double durSec = (durUs > 0) ? (static_cast<double>(durUs) / 1000000.0) : 0.0;
     const char* cName = g_ff.avcodec_get_name ? g_ff.avcodec_get_name(codecId) : "pcm";
     if (inSr < 8000 || inSr > 768000 || inCh <= 0 || inCh > 8) {
-        SetDirectDiag("failed", "invalid stream params sr=" + std::to_string(inSr) + " ch=" + std::to_string(inCh));
+        setDiagForMe("failed", "invalid stream params sr=" + std::to_string(inSr) + " ch=" + std::to_string(inCh));
         cleanupFf();
         maybeRestartHid();
         return;
@@ -2114,9 +2184,14 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
     {
         std::lock_guard<std::mutex> lk(g_st.mu);
         if (!g_st.open || g_st.fd < 0) {
-            SetDirectDiag("failed", "exclusive usb device not open");
+            setDiagForMe("failed", "exclusive usb device not open");
             cleanupFf();
             return;
+        }
+        if (g_st.altSettings.empty() || g_st.acInterface < 0) {
+            ReadAndParseConfigDescriptorLocked(g_st.fd);
+            QuerySampleRates(g_st.fd, g_st);
+            QueryFeatureUnitVolumeRange(g_st.fd, g_st);
         }
         fd = g_st.fd;
         uacVer = g_st.uacVersion;
@@ -2140,7 +2215,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
 
     const AltSettingInfo* best = SelectBestPcmAlt(altSettingsSnap, uacVer, static_cast<uint8_t>(inCh), desiredBits);
     if (!best) {
-        SetDirectDiag("failed", "no valid PCM AudioStreaming altSetting found (DSD filtered)");
+        setDiagForMe("failed", "no valid PCM AudioStreaming altSetting found (DSD filtered; altSettings=" + std::to_string(altSettingsSnap.size()) + " cfgDescRc=" + std::to_string(g_st.cfgDescRc) + " errno=" + std::to_string(g_st.cfgDescErrno) + ")");
         cleanupFf();
         maybeRestartHid();
         return;
@@ -2194,7 +2269,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
         si.altsetting = static_cast<unsigned int>(chosen.altSetting);
         if (ioctl(fd, USBDEVFS_SETINTERFACE, &si) != 0) {
             int e = errno;
-            SetDirectDiag("failed", "SETINTERFACE alt=" + std::to_string(chosen.altSetting) + " errno=" + std::to_string(e));
+            setDiagForMe("failed", "SETINTERFACE alt=" + std::to_string(chosen.altSetting) + " errno=" + std::to_string(e));
             cleanupFf();
             releaseAudioIfaces(true);
             maybeRestartHid();
@@ -2240,7 +2315,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
             }
         }
         if (lockedSr != static_cast<uint32_t>(inSr)) {
-            SetDirectDiag("failed", "UAC2 clock lock mismatch: want=" + std::to_string(inSr) + " got=" + std::to_string(lockedSr) + " setRc=" + std::to_string(sRc) + " getRc=" + std::to_string(gRc));
+            setDiagForMe("failed", "UAC2 clock lock mismatch: want=" + std::to_string(inSr) + " got=" + std::to_string(lockedSr) + " setRc=" + std::to_string(sRc) + " getRc=" + std::to_string(gRc));
             cleanupFf();
             releaseAudioIfaces(true);
             maybeRestartHid();
@@ -2254,7 +2329,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
         };
         int sRc = UsbControl(fd, 0x22, 0x01, 0x0100, chosen.outEp, rateBytes, 3, 200);
         if (sRc < 0) {
-            SetDirectDiag("failed", "UAC1 endpoint clock set failed rc=" + std::to_string(sRc));
+            setDiagForMe("failed", "UAC1 endpoint clock set failed rc=" + std::to_string(sRc));
             cleanupFf();
             releaseAudioIfaces(true);
             maybeRestartHid();
@@ -2404,7 +2479,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
         pkt = g_ff.av_packet_alloc();
         frame = g_ff.av_frame_alloc();
         if (!pkt || !frame) {
-            SetDirectDiag("failed", "av_packet_alloc/av_frame_alloc failed");
+            setDiagForMe("failed", "av_packet_alloc/av_frame_alloc failed");
             cleanupFf();
             releaseAudioIfaces(true);
             maybeRestartHid();
@@ -2466,7 +2541,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
                     }
                     consecReadErr++;
                     if (consecReadErr > 50) {
-                        SetDirectDiag("failed", "av_read_frame error: " + FfErrStr(rr));
+                        setDiagForMe("failed", "av_read_frame error: " + FfErrStr(rr));
                         readEof = true;
                         g_direct.ring.SetEof();
                         break;
@@ -2892,6 +2967,13 @@ void CloseExclusiveLocked() {
     g_st.directAudioBusy.store(false);
     g_st.lastSetVolRc.store(-999);
     g_st.lastSetVolErrno.store(0);
+    g_st.volRangeRc = -999;
+    g_st.volCurRc.store(-999);
+    g_st.volCurDb.store(0);
+    g_st.cfgDescRc = -999;
+    g_st.cfgDescErrno = 0;
+    g_st.acInterfaceHint = -1;
+    g_st.lastClaimStage.clear();
     if (!g_st.activeFifoPath.empty()) {
         unlink(g_st.activeFifoPath.c_str());
         g_st.activeFifoPath.clear();
@@ -3395,6 +3477,11 @@ napi_value OpenExclusiveDevice(napi_env env, napi_callback_info info) {
           << "\",\"uacVersion\":" << g_st.uacVersion
           << ",\"sampleRates\":" << rs.str()
           << ",\"altSettingsCount\":" << g_st.altSettings.size()
+          << ",\"uacVersionFull\":" << g_st.uacVersion
+          << ",\"acInterface\":" << g_st.acInterface
+          << ",\"cfgDescRc\":" << g_st.cfgDescRc
+          << ",\"cfgDescErrno\":" << g_st.cfgDescErrno
+          << ",\"claimStage\":\"" << EscapeJson(g_st.lastClaimStage) << "\""
           << ",\"hasClockSource\":" << (g_st.clockId != 0 ? "true" : "false")
           << ",\"clockId\":" << static_cast<int>(g_st.clockId)
           << ",\"hasFeatureUnit\":" << (g_st.featureUnitId != 0 ? "true" : "false")
@@ -3427,6 +3514,7 @@ napi_value OpenExclusiveDevice(napi_env env, napi_callback_info info) {
     }
     int foundIdx = -1;
     uint16_t vendorId = 0, productId = 0;
+    int acHint = -1;
     std::vector<HidCandidate> hidCandidates;
     std::string prodName;
     for (uint32_t i = 0; i < count; i++) {
@@ -3441,6 +3529,9 @@ napi_value OpenExclusiveDevice(napi_env env, napi_callback_info info) {
                 const auto& cfg = d.configs[c];
                 for (uint32_t j = 0; j < cfg.interfaceCount && cfg.interfaces; j++) {
                     const auto& iface = cfg.interfaces[j];
+                    if (iface.clazz == 0x01 && iface.subClass == 0x01 && acHint < 0) {
+                        acHint = static_cast<int>(iface.id);
+                    }
                     if (iface.clazz == 0x03) {
                         for (uint32_t e = 0; e < iface.endpointCount && iface.endpoints; e++) {
                             const auto& ep = iface.endpoints[e];
@@ -3493,26 +3584,18 @@ napi_value OpenExclusiveDevice(napi_env env, napi_callback_info info) {
     g_st.hidInterval = 4;
     g_st.hidDescLen = 0;
     g_st.keepAcClaimed.store(claimAc);
+    g_st.acInterfaceHint = acHint;
+    g_st.cfgDescRc = -999;
+    g_st.cfgDescErrno = 0;
+    g_st.lastClaimStage.clear();
 
-    // Read full USB Configuration Descriptor via control transfer
-    uint8_t cfgHdr[9] = {0};
-    int hn = UsbControl(fd, 0x80, 0x06, 0x0200, 0, cfgHdr, sizeof(cfgHdr), 150);
-    if (hn >= 4) {
-        uint16_t totalLen = cfgHdr[2] | (cfgHdr[3] << 8);
-        if (totalLen >= 9 && totalLen <= 4096) {
-            std::vector<uint8_t> cfgBuf(totalLen, 0);
-            int bn = UsbControl(fd, 0x80, 0x06, 0x0200, 0, cfgBuf.data(), totalLen, 150);
-            if (bn >= 9) {
-                cfgBuf.resize(static_cast<size_t>(bn));
-                ParseConfigDescriptor(cfgBuf, g_st);
-                if (claimAc && g_st.acInterface >= 0) {
-                    EnsureAcClaimedLocked(false);
-                }
-                QuerySampleRates(fd, g_st);
-                QueryFeatureUnitVolumeRange(fd, g_st);
-            }
-        }
+    // Read + parse the USB Configuration Descriptor (with retries), then claim AC first, then query.
+    ReadAndParseConfigDescriptorLocked(fd);
+    if (claimAc && g_st.acInterface >= 0) {
+        EnsureAcClaimedLocked(false);
     }
+    QuerySampleRates(fd, g_st);
+    QueryFeatureUnitVolumeRange(fd, g_st);
 
     // Prioritize low-packet-size HID interfaces (Consumer Control is typically 1..8 bytes, Vendor HID is 64 bytes)
     std::sort(g_st.hidCandidates.begin(), g_st.hidCandidates.end(), [](const HidCandidate& a, const HidCandidate& b) {
@@ -3632,6 +3715,10 @@ napi_value OpenExclusiveDevice(napi_env env, napi_callback_info info) {
       << ",\"uacVersion\":" << g_st.uacVersion
       << ",\"sampleRates\":" << rs.str()
       << ",\"altSettingsCount\":" << g_st.altSettings.size()
+      << ",\"acInterface\":" << g_st.acInterface
+      << ",\"cfgDescRc\":" << g_st.cfgDescRc
+      << ",\"cfgDescErrno\":" << g_st.cfgDescErrno
+      << ",\"claimStage\":\"" << EscapeJson(g_st.lastClaimStage) << "\""
       << ",\"hasClockSource\":" << (g_st.clockId != 0 ? "true" : "false")
       << ",\"clockId\":" << static_cast<int>(g_st.clockId)
       << ",\"hasFeatureUnit\":" << (g_st.featureUnitId != 0 ? "true" : "false")
@@ -3807,6 +3894,13 @@ napi_value ClaimAudioControl(napi_env env, napi_callback_info info) {
     }
     std::ostringstream o;
     o << "{\"ok\":" << (ok ? "true" : "false")
+      << ",\"stage\":\"" << EscapeJson(g_st.lastClaimStage) << "\""
+      << ",\"open\":" << (g_st.open ? "true" : "false")
+      << ",\"acInterface\":" << g_st.acInterface
+      << ",\"altSettingsCount\":" << g_st.altSettings.size()
+      << ",\"uacVersion\":" << g_st.uacVersion
+      << ",\"cfgDescRc\":" << g_st.cfgDescRc
+      << ",\"cfgDescErrno\":" << g_st.cfgDescErrno
       << ",\"acClaimed\":" << (g_st.acClaimed.load() ? "true" : "false")
       << ",\"acClaimErrno\":" << g_st.acClaimErrno.load()
       << ",\"volMinDb\":" << static_cast<int>(g_st.volMinDb)
@@ -4057,6 +4151,11 @@ napi_value GetStatus(napi_env env, napi_callback_info) {
       << ",\"featureUnitId\":" << static_cast<int>(g_st.featureUnitId)
       << ",\"acClaimed\":" << (g_st.acClaimed.load() ? "true" : "false")
       << ",\"acClaimErrno\":" << g_st.acClaimErrno.load()
+      << ",\"acInterface\":" << g_st.acInterface
+      << ",\"altSettingsCount\":" << g_st.altSettings.size()
+      << ",\"cfgDescRc\":" << g_st.cfgDescRc
+      << ",\"cfgDescErrno\":" << g_st.cfgDescErrno
+      << ",\"lastClaimStage\":\"" << EscapeJson(g_st.lastClaimStage) << "\""
       << ",\"lastSetVolRc\":" << g_st.lastSetVolRc.load()
       << ",\"lastSetVolErrno\":" << g_st.lastSetVolErrno.load()
       << ",\"keepAcClaimed\":" << (g_st.keepAcClaimed.load() ? "true" : "false")
