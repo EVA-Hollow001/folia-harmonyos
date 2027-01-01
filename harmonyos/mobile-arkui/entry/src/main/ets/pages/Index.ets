@@ -81,6 +81,7 @@ struct Index {
   @StorageProp('safeAreaBottom') @Watch('onSafeAreaChanged') safeAreaBottom: number = 0;
   @StorageProp('safeAreaLeft') @Watch('onSafeAreaChanged') safeAreaLeft: number = 0;
   @StorageProp('safeAreaRight') @Watch('onSafeAreaChanged') safeAreaRight: number = 0;
+  @StorageProp('keyboardHeight') @Watch('onKeyboardHeightChanged') keyboardHeight: number = 0;
   @StorageProp('mobileGlassMode') mobileGlassMode: string = 'off';
   @StorageProp('mobileImmersiveLight') mobileImmersiveLight: boolean = false;
   @StorageProp('mobileThemeBg') mobileThemeBg: string = '#FF09090B';
@@ -130,6 +131,9 @@ struct Index {
       (_rect: CastAnchorRect) => {},
       (line: string) => {
         this.appendDebugLog(line);
+      },
+      () => {
+        this.focusWebComponent();
       }
     );
   }
@@ -149,6 +153,27 @@ struct Index {
         left: this.safeAreaLeft,
         right: this.safeAreaRight,
       }));
+    }
+  }
+
+  onKeyboardHeightChanged(): void {
+    if (this.bridge && this.webReady) {
+      this.bridge.emitEvent('keyboardHeight', JSON.stringify({
+        height: this.keyboardHeight > 0 ? this.keyboardHeight : 0,
+      }));
+    }
+  }
+
+  private focusWebComponent(): void {
+    try {
+      this.getUIContext().getFocusController().requestFocus('foliaWeb');
+    } catch {
+      // ignore
+    }
+    try {
+      this.webController.requestFocus();
+    } catch {
+      // ignore
     }
   }
 
@@ -548,8 +573,18 @@ struct Index {
   build() {
     Stack({ alignContent: Alignment.TopStart }) {
       Web({ src: `${APP_ORIGIN}/index.html`, controller: this.webController })
+        .id('foliaWeb')
         .width('100%')
         .height('100%')
+        .focusable(true)
+        .defaultFocus(true)
+        .focusOnTouch(true)
+        .keyboardAvoidMode(WebKeyboardAvoidMode.RESIZE_CONTENT)
+        .blurOnKeyboardHideMode(BlurOnKeyboardHideMode.SILENT)
+        .onInterceptKeyboardAttach((info: WebKeyboardCallbackInfo): WebKeyboardOptions => {
+          this.appendDebugLog(`[FoliaIME] attach attrs=${JSON.stringify(info?.attributes ?? {})}`);
+          return { useSystemKeyboard: true };
+        })
         .backgroundColor(this.mobileGlassMode === 'desktop' ? Color.Transparent : this.mobileThemeBg)
         .javaScriptAccess(true)
         .domStorageAccess(true)
@@ -599,6 +634,9 @@ struct Index {
                     document.documentElement.style.setProperty('--safe-area-bottom', (data.bottom || 0) + 'px');
                     document.documentElement.style.setProperty('--safe-area-left', (data.left || 0) + 'px');
                     document.documentElement.style.setProperty('--safe-area-right', (data.right || 0) + 'px');
+                  }
+                  if (name === 'keyboardHeight' && data) {
+                    document.documentElement.style.setProperty('--keyboard-height', (data.height || 0) + 'px');
                   }
                   if (name === 'backPress') {
                     if (arr && arr.length > 0) {
@@ -726,6 +764,7 @@ struct Index {
                   openCastPicker: function() { return call('openCastPicker', {}); },
                   setCastAnchor: function(rect) { return call('setCastAnchor', rect); },
                   getSafeArea: function() { return call('getSafeArea', {}); },
+                  requestWebFocus: function() { return call('requestWebFocus', {}); },
                   getNativeCapabilities: function() { return call('getNativeCapabilities', {}); },
                   mnnStatus: function() { return call('mnnStatus', {}); },
                   hifiConfigure: function(cfg) { return call('hifiConfigure', cfg); },
@@ -1216,7 +1255,7 @@ struct Index {
                   } catch (e) {}
                   var style = document.createElement('style');
                   style.textContent = [
-                    ':root { --safe-area-top: 0px; --safe-area-bottom: 0px; --safe-area-left: 0px; --safe-area-right: 0px; --folia-root-bg: #09090B; }',
+                    ':root { --safe-area-top: 0px; --safe-area-bottom: 0px; --safe-area-left: 0px; --safe-area-right: 0px; --keyboard-height: 0px; --folia-root-bg: #09090B; }',
                     'html, body { background: var(--folia-root-bg, transparent); overscroll-behavior: none; -webkit-tap-highlight-color: transparent; overflow: hidden; height: 100%; margin: 0; }',
                     '#root { position: fixed; inset: 0 !important; width: 100% !important; height: 100% !important; min-height: 100% !important; }',
                     '#root > .fixed.inset-0 { inset: 0 !important; width: 100% !important; height: 100% !important; }',
@@ -1226,6 +1265,38 @@ struct Index {
                     '.scratchpad-edge.is-strip { display: none !important; }'
                   ].join('\\n');
                   document.head.appendChild(style);
+                  var lastWebFocusReqAt = 0;
+                  var nonTextInputTypes = { checkbox: 1, radio: 1, range: 1, button: 1, submit: 1, reset: 1, file: 1, color: 1, image: 1, hidden: 1 };
+                  var getDeepActive = function() {
+                    var active = document.activeElement;
+                    while (active && active.shadowRoot && active.shadowRoot.activeElement) {
+                      active = active.shadowRoot.activeElement;
+                    }
+                    return active;
+                  };
+                  document.addEventListener('focusin', function(ev) {
+                    try {
+                      var el = (ev.composedPath && ev.composedPath()[0]) || ev.target;
+                      if (!el || !el.tagName) return;
+                      var tag = String(el.tagName).toUpperCase();
+                      var isEditable = tag === 'TEXTAREA' || el.isContentEditable === true || (tag === 'INPUT' && !nonTextInputTypes[String(el.type || 'text').toLowerCase()]);
+                      if (!isEditable) return;
+                      var now = Date.now();
+                      if (now - lastWebFocusReqAt >= 150) {
+                        lastWebFocusReqAt = now;
+                        if (window.foliaMobile && typeof window.foliaMobile.requestWebFocus === 'function') {
+                          window.foliaMobile.requestWebFocus().catch(function() {});
+                        }
+                      }
+                      setTimeout(function() {
+                        try {
+                          if (getDeepActive() === el && typeof el.scrollIntoView === 'function') {
+                            el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+                          }
+                        } catch (e) {}
+                      }, 280);
+                    } catch (e) {}
+                  }, { passive: true, capture: true });
                 });
               })();
             `,
@@ -1271,7 +1342,9 @@ struct Index {
         })
         .onPageEnd(() => {
           this.webReady = true;
+          this.focusWebComponent();
           this.onSafeAreaChanged();
+          this.onKeyboardHeightChanged();
           this.onSystemColorModeChanged();
           if (this.bridge) {
             const caps = this.bridge.hifi.getCapabilities();
@@ -1283,6 +1356,56 @@ struct Index {
           console.info('[FoliaWeb] onPageEnd');
           this.appendDebugLog('[FoliaWeb] onPageEnd');
           void this.triggerPendingLanSync();
+        })
+        .onKeyEvent((event: KeyEvent): boolean => {
+          if (!event || event.type !== KeyType.Down || !this.bridge || !this.webReady) {
+            return false;
+          }
+          const code = event.keyCode;
+          // OpenHarmony KeyCode: MEDIA_PLAY_PAUSE=10, MEDIA_STOP=11, MEDIA_NEXT=12, MEDIA_PREVIOUS=13,
+          // VOLUME_UP=16, VOLUME_DOWN=17, VOLUME_MUTE=22, MEDIA_PLAY=2085, MEDIA_PAUSE=2086
+          if (code === 10) {
+            this.bridge.usbDac.emitExternalKey('toggle-play', 'arkui-key', code);
+            return true;
+          }
+          if (code === 2085) {
+            this.bridge.usbDac.emitExternalKey('play', 'arkui-key', code);
+            return true;
+          }
+          if (code === 2086 || code === 11) {
+            this.bridge.usbDac.emitExternalKey('pause', 'arkui-key', code);
+            return true;
+          }
+          if (code === 12) {
+            this.bridge.usbDac.emitExternalKey('next', 'arkui-key', code);
+            return true;
+          }
+          if (code === 13) {
+            this.bridge.usbDac.emitExternalKey('previous', 'arkui-key', code);
+            return true;
+          }
+          if (code === 22) {
+            if (this.bridge.usbDac.isDirectAudioActive()) {
+              this.bridge.usbDac.emitExternalKey('toggle-mute', 'arkui-key', code);
+              return true;
+            }
+            return false;
+          }
+          if (code === 16) {
+            if (this.bridge.usbDac.isDirectAudioActive()) {
+              this.bridge.usbDac.emitExternalKey('volume-up', 'arkui-key', code);
+              return true;
+            }
+            return false;
+          }
+          if (code === 17) {
+            if (this.bridge.usbDac.isDirectAudioActive()) {
+              this.bridge.usbDac.emitExternalKey('volume-down', 'arkui-key', code);
+              return true;
+            }
+            return false;
+          }
+          return false;
         })
     }
     .width('100%')
@@ -1296,55 +1419,5 @@ struct Index {
         policy: BlurStyleActivePolicy.ALWAYS_ACTIVE,
       }
     )
-    .onKeyEvent((event: KeyEvent): boolean => {
-      if (!event || event.type !== KeyType.Down || !this.bridge || !this.webReady) {
-        return false;
-      }
-      const code = event.keyCode;
-      // OpenHarmony KeyCode: MEDIA_PLAY_PAUSE=10, MEDIA_STOP=11, MEDIA_NEXT=12, MEDIA_PREVIOUS=13,
-      // VOLUME_UP=16, VOLUME_DOWN=17, VOLUME_MUTE=22, MEDIA_PLAY=2085, MEDIA_PAUSE=2086
-      if (code === 10) {
-        this.bridge.usbDac.emitExternalKey('toggle-play', 'arkui-key', code);
-        return true;
-      }
-      if (code === 2085) {
-        this.bridge.usbDac.emitExternalKey('play', 'arkui-key', code);
-        return true;
-      }
-      if (code === 2086 || code === 11) {
-        this.bridge.usbDac.emitExternalKey('pause', 'arkui-key', code);
-        return true;
-      }
-      if (code === 12) {
-        this.bridge.usbDac.emitExternalKey('next', 'arkui-key', code);
-        return true;
-      }
-      if (code === 13) {
-        this.bridge.usbDac.emitExternalKey('previous', 'arkui-key', code);
-        return true;
-      }
-      if (code === 22) {
-        if (this.bridge.usbDac.isDirectAudioActive()) {
-          this.bridge.usbDac.emitExternalKey('toggle-mute', 'arkui-key', code);
-          return true;
-        }
-        return false;
-      }
-      if (code === 16) {
-        if (this.bridge.usbDac.isDirectAudioActive()) {
-          this.bridge.usbDac.emitExternalKey('volume-up', 'arkui-key', code);
-          return true;
-        }
-        return false;
-      }
-      if (code === 17) {
-        if (this.bridge.usbDac.isDirectAudioActive()) {
-          this.bridge.usbDac.emitExternalKey('volume-down', 'arkui-key', code);
-          return true;
-        }
-        return false;
-      }
-      return false;
-    })
   }
 }

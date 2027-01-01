@@ -1,5 +1,5 @@
 import { AbilityConstant, Configuration, ConfigurationConstant, UIAbility, Want } from '@kit.AbilityKit';
-import { window } from '@kit.ArkUI';
+import { KeyboardAvoidMode, window } from '@kit.ArkUI';
 import { BusinessError } from '@kit.BasicServicesKit';
 
 export default class EntryAbility extends UIAbility {
@@ -7,6 +7,8 @@ export default class EntryAbility extends UIAbility {
   private avoidAreaCb: ((area: window.AvoidAreaOptions) => void) | null = null;
   private winEventCb: ((ev: window.WindowEventType) => void) | null = null;
   private winSizeCb: ((size: window.Size) => void) | null = null;
+  private keyboardHeightCb: ((height: number) => void) | null = null;
+  private keyboardHeightPx: number = 0;
 
   private syncColorMode(colorMode?: ConfigurationConstant.ColorMode): void {
     if (colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK) {
@@ -105,6 +107,22 @@ export default class EntryAbility extends UIAbility {
         this.mainWin = mainWin;
         AppStorage.setOrCreate<window.Window>('foliaMainWindow', mainWin);
         this.applyImmersive(mainWin);
+        try {
+          mainWin.getUIContext().setKeyboardAvoidMode(KeyboardAvoidMode.RESIZE);
+        } catch (kbErr) {
+          const kbe = kbErr as BusinessError;
+          console.warn(`[FoliaMobile] setKeyboardAvoidMode warn: ${kbe?.code} ${kbe?.message}`);
+        }
+        this.keyboardHeightCb = (height: number) => {
+          this.keyboardHeightPx = height > 0 ? height : 0;
+          try {
+            const kbVp = Math.round(mainWin.getUIContext().px2vp(this.keyboardHeightPx));
+            AppStorage.setOrCreate<number>('keyboardHeight', kbVp);
+          } catch {
+            // ignore
+          }
+        };
+        mainWin.on('keyboardHeightChange', this.keyboardHeightCb);
 
         const updateSafeArea = (): void => {
           try {
@@ -146,13 +164,17 @@ export default class EntryAbility extends UIAbility {
         };
         this.winEventCb = (ev: window.WindowEventType) => {
           if (ev === window.WindowEventType.WINDOW_ACTIVE || ev === window.WindowEventType.WINDOW_SHOWN) {
-            this.applyImmersive(mainWin);
+            if (this.keyboardHeightPx === 0) {
+              this.applyImmersive(mainWin);
+            }
             updateSafeArea();
           }
         };
         this.winSizeCb = () => {
           updateSafeArea();
-          this.applyImmersive(mainWin);
+          if (this.keyboardHeightPx === 0) {
+            this.applyImmersive(mainWin);
+          }
         };
         mainWin.on('avoidAreaChange', this.avoidAreaCb);
         mainWin.on('windowEvent', this.winEventCb);
@@ -170,14 +192,18 @@ export default class EntryAbility extends UIAbility {
         if (this.avoidAreaCb) this.mainWin.off('avoidAreaChange', this.avoidAreaCb);
         if (this.winEventCb) this.mainWin.off('windowEvent', this.winEventCb);
         if (this.winSizeCb) this.mainWin.off('windowSizeChange', this.winSizeCb);
+        if (this.keyboardHeightCb) this.mainWin.off('keyboardHeightChange', this.keyboardHeightCb);
       } catch {
         // ignore
       }
       this.avoidAreaCb = null;
       this.winEventCb = null;
       this.winSizeCb = null;
+      this.keyboardHeightCb = null;
+      this.keyboardHeightPx = 0;
       this.mainWin = null;
     }
+    AppStorage.delete('keyboardHeight');
     AppStorage.delete('foliaMainWindow');
   }
 

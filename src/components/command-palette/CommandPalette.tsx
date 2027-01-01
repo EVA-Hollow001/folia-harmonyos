@@ -20,6 +20,7 @@ import { FILTER_VIEW_COMMAND_ID } from './commands/filterViewCommand';
 import { CAPSULE_HANDBACK_DELAY_MS, capsuleBodyHeight, installOpenPointerTracker, listArrowStep, readCapsuleFrame, type CapsuleFrame } from './capsuleFrame';
 import CommandPaletteCapsuleFrame from './CommandPaletteCapsuleFrame';
 import { useCapsulePaletteStore } from '../../stores/useCapsulePaletteStore';
+import { isHarmonyMobile } from '../../services/mobile/harmonyMobileHost';
 
 // src/components/command-palette/CommandPalette.tsx
 // Full-screen command input overlay with autocomplete and keyboard execution.
@@ -538,7 +539,8 @@ const CommandPalette: React.FC<CommandPaletteProps> = ({
                 className={`overflow-y-auto p-2 ${capsuleFrame ? '' : 'h-[min(496px,50vh)]'} ${isReversedList ? 'flex flex-col-reverse' : ''}`}
                 // 胶囊模式另加「胶囊上方放得下」这一条上限，仍由 CSS 解出；匹配列表倒着排，第一名贴着底部的输入框。
                 style={capsuleFrame ? { height: capsuleBodyHeight(capsuleFrame) } : undefined}
-                onTouchStart={() => inputRef.current?.blur()}
+                onTouchStart={() => { if (!isHarmonyMobile()) inputRef.current?.blur(); }}
+                onTouchMove={() => { if (isHarmonyMobile()) inputRef.current?.blur(); }}
             >
                 <CommandPaletteSyntaxHints
                     suggestions={syntaxSuggestions}
@@ -700,8 +702,8 @@ const CommandPalette: React.FC<CommandPaletteProps> = ({
     const blurInputOnTouch = () => {
         // iOS Safari blocks overflow scrolling in sibling containers
         // when an input is focused inside a fixed + backdrop-blur panel.
-        // Blur proactively so the first touch-scroll works immediately.
-        if (isTouchInput()) {
+        // On HarmonyOS mobile ArkWeb, blurring proactively kills the soft keyboard right after opening.
+        if (isTouchInput() && !isHarmonyMobile()) {
             inputRef.current?.blur();
         }
     };

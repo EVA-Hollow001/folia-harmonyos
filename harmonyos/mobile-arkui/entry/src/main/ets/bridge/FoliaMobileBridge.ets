@@ -162,6 +162,7 @@ export class FoliaMobileBridge {
   public mods: MobileModStore = new MobileModStore();
   private onCastAnchorChange: (rect: CastAnchorRect) => void;
   private onDebugLog: ((line: string) => void) | null = null;
+  private onRequestWebFocus: (() => void) | null = null;
   private bgStopTimer: number = -1;
   private destroyed: boolean = false;
   private initPromise: Promise<void>;
@@ -172,12 +173,14 @@ export class FoliaMobileBridge {
     context: common.UIAbilityContext,
     webController: webview.WebviewController,
     onCastAnchorChange: (rect: CastAnchorRect) => void,
-    onDebugLog?: (line: string) => void
+    onDebugLog?: (line: string) => void,
+    onRequestWebFocus?: () => void
   ) {
     this.context = context;
     this.webController = webController;
     this.onCastAnchorChange = onCastAnchorChange;
     this.onDebugLog = onDebugLog ?? null;
+    this.onRequestWebFocus = onRequestWebFocus ?? null;
     const emitFn = (event: string, dataJson: string): void => {
       this.emitEvent(event, dataJson);
     };
@@ -568,6 +571,13 @@ export class FoliaMobileBridge {
         } else {
           this.resolveCall(callId, { ok: false, error: res.error ?? 'openCastPicker failed' });
         }
+        return;
+      }
+      if (action === 'requestWebFocus') {
+        if (this.onRequestWebFocus) {
+          this.onRequestWebFocus();
+        }
+        this.resolveCall(callId, { ok: true, data: null });
         return;
       }
       if (action === 'getSafeArea') {

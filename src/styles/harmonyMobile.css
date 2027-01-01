@@ -15,9 +15,12 @@ html[data-harmony-mobile="1"] body {
 }
 
 html[data-harmony-mobile="1"] input,
-html[data-harmony-mobile="1"] textarea {
+html[data-harmony-mobile="1"] textarea,
+html[data-harmony-mobile="1"] [contenteditable="true"],
+html[data-harmony-mobile="1"] [contenteditable=""] {
   -webkit-user-select: text;
   user-select: text;
+  touch-action: auto;
 }
 
 /* 增强移动窄屏/阔折叠弹窗内边距与顺滑滚动 */
