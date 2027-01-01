@@ -168,6 +168,14 @@ export class MobileHifiHttpProxy {
     }
   }
 
+  private detachAndDestroyClient(target: http.HttpRequest | null): void {
+    if (!target) return;
+    try { target.off('headersReceive'); } catch { /* ignore */ }
+    try { target.off('dataReceive'); } catch { /* ignore */ }
+    try { target.off('dataEnd'); } catch { /* ignore */ }
+    try { target.destroy(); } catch { /* ignore */ }
+  }
+
   private handleConnection(conn: socket.TCPSocketConnection): void {
     let headerBuf = '';
     let handled = false;
@@ -192,14 +200,7 @@ export class MobileHifiHttpProxy {
       try { conn.off('error'); } catch { /* ignore */ }
       try { conn.off('message'); } catch { /* ignore */ }
       if (client) {
-        try { client.off('headersReceive'); } catch { /* ignore */ }
-        try { client.off('dataReceive'); } catch { /* ignore */ }
-        try { client.off('dataEnd'); } catch { /* ignore */ }
-        try {
-          client.destroy();
-        } catch {
-          // ignore
-        }
+        this.detachAndDestroyClient(client);
         client = null;
       }
       try {
@@ -268,18 +269,23 @@ export class MobileHifiHttpProxy {
       this.entries.delete(token);
       this.entries.set(token, entry);
       client = http.createHttp();
-      this.pumpUpstream(conn, client, entry, parsed, state, cleanup);
+      const setActiveClient = (next: http.HttpRequest | null): void => {
+        client = next;
+      };
+      this.pumpUpstream(conn, client, entry, parsed, state, cleanup, setActiveClient);
     });
   }
 
   private pumpUpstream(
     conn: socket.TCPSocketConnection,
-    client: http.HttpRequest,
+    initialClient: http.HttpRequest,
     entry: ProxyStreamEntry,
     parsed: ParsedProxyRequest,
     state: ProxyConnState,
     cleanup: () => void,
+    setActiveClient: (next: http.HttpRequest | null) => void,
   ): void {
+    let activeClient: http.HttpRequest | null = initialClient;
     const reqHeaders: Record<string, string> = {};
     const eKeys = Object.keys(entry.headers);
     for (let i = 0; i < eKeys.length; i++) {
@@ -419,7 +425,14 @@ export class MobileHifiHttpProxy {
       remoteValidation: 'skip',
     };
     const runAttempt = (targetUrl: string, headersMap: Record<string, string>, hop: number): void => {
-      const attemptClient = hop === 0 ? client : http.createHttp();
+      const attemptClient = hop === 0 && activeClient ? activeClient : http.createHttp();
+      if (hop > 0) {
+        if (activeClient && activeClient !== attemptClient) {
+          this.detachAndDestroyClient(activeClient);
+        }
+        activeClient = attemptClient;
+        setActiveClient(attemptClient);
+      }
       redirectLocation = '';
       let hopStatus = 0;
       let hopIsRedirect = false;
@@ -443,9 +456,11 @@ export class MobileHifiHttpProxy {
           }
         }
         const loc = norm['location'] ?? '';
-        if (loc && hop < 5 && (hopStatus === 301 || hopStatus === 302 || hopStatus === 303 || hopStatus === 307 || hopStatus === 308 || !norm['content-type'])) {
+        if (loc && hop < 5) {
           redirectLocation = loc;
           hopIsRedirect = true;
+          pendingRespHead = buildHeadText(norm);
+          headersDeferred = true;
           return;
         }
         if (headersSent || headersDeferred) return;
@@ -529,7 +544,22 @@ export class MobileHifiHttpProxy {
       void attemptClient.requestInStream(targetUrl, attemptOpts).then((code: number) => {
         hopStatus = code;
         if ((code === 301 || code === 302 || code === 303 || code === 307 || code === 308) && redirectLocation && hop < 5 && !state.closed) {
-          const nextUrl = redirectLocation.trim();
+          let nextUrl = redirectLocation.trim();
+          const lowerNext = nextUrl.toLowerCase();
+          if (!lowerNext.startsWith('http://') && !lowerNext.startsWith('https://')) {
+            const originMatch = /^(https?:\/\/[^/?#]+)/i.exec(targetUrl);
+            if (originMatch && originMatch[1]) {
+              if (nextUrl.startsWith('//')) {
+                const schemeMatch = /^(https?:)/i.exec(targetUrl);
+                nextUrl = `${schemeMatch ? schemeMatch[1] : 'https:'}${nextUrl}`;
+              } else if (nextUrl.startsWith('/')) {
+                nextUrl = `${originMatch[1]}${nextUrl}`;
+              } else {
+                const baseDir = targetUrl.split('?')[0].split('#')[0].replace(/\/[^/]*$/, '/');
+                nextUrl = `${baseDir}${nextUrl}`;
+              }
+            }
+          }
           if (nextUrl.toLowerCase().startsWith('http://') || nextUrl.toLowerCase().startsWith('https://')) {
             const origOrigin = targetUrl.replace(/^(https?:\/\/[^/?#]+).*$/i, '$1').toLowerCase();
             const nextOrigin = nextUrl.replace(/^(https?:\/\/[^/?#]+).*$/i, '$1').toLowerCase();
@@ -540,12 +570,17 @@ export class MobileHifiHttpProxy {
               if (origOrigin !== nextOrigin && (k.toLowerCase() === 'authorization' || k.toLowerCase() === 'cookie')) continue;
               nextHeaders[k] = headersMap[k];
             }
-            if (hop > 0) {
-              try { attemptClient.destroy(); } catch { /* ignore */ }
+            if (activeClient === attemptClient) {
+              activeClient = null;
+              setActiveClient(null);
             }
+            this.detachAndDestroyClient(attemptClient);
             runAttempt(nextUrl, nextHeaders, hop + 1);
             return;
           }
+        }
+        if (hopIsRedirect) {
+          hopIsRedirect = false;
         }
         upstreamStatus = code;
         upstreamDone = true;

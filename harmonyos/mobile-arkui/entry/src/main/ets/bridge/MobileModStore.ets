@@ -582,6 +582,20 @@ export class MobileModStore {
     return false;
   }
 
+  private sanitizeRelPath(rawRel: string): string {
+    const normalized = rawRel.replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!normalized || normalized.indexOf('\0') >= 0) return '';
+    const segs = normalized.split('/');
+    const out: string[] = [];
+    for (let i = 0; i < segs.length; i++) {
+      const seg = segs[i];
+      if (!seg || seg === '.') continue;
+      if (seg === '..') return '';
+      out.push(seg);
+    }
+    return out.join('/');
+  }
+
   uninstallMod(modId: string): MobileModEntry[] {
     if (!modId || modId.indexOf('/') >= 0 || modId.indexOf('\\') >= 0 || modId.indexOf('..') >= 0) {
       return this.listMods();
@@ -798,8 +812,10 @@ export class MobileModStore {
       this.ensureDir(targetDir);
       const relKeys = Object.keys(mod.files);
       for (let j = 0; j < relKeys.length; j++) {
-        const rel = relKeys[j].replace(/\\/g, '/').replace(/\.\./g, '').replace(/^\/+/, '');
-        if (!rel || rel.endsWith('/')) continue;
+        const rawRel = relKeys[j];
+        if (!rawRel || rawRel.endsWith('/')) continue;
+        const rel = this.sanitizeRelPath(rawRel);
+        if (!rel) continue;
         const full = `${targetDir}/${rel}`;
         const slash = full.lastIndexOf('/');
         if (slash > 0) {
@@ -851,10 +867,10 @@ export class MobileModStore {
   }
 
   readModFile(modId: string, relPath: string): ArrayBuffer | null {
-    if (!modId || modId.indexOf('/') >= 0 || modId.indexOf('\\') >= 0 || modId.indexOf('..') >= 0) {
+    if (!modId || modId.indexOf('/') >= 0 || modId.indexOf('\\') >= 0 || modId.indexOf('..') >= 0 || modId.indexOf('\0') >= 0) {
       return null;
     }
-    const cleanRel = relPath.replace(/\\/g, '/').replace(/\.\./g, '').replace(/^\/+/, '');
+    const cleanRel = this.sanitizeRelPath(relPath);
     if (!cleanRel) return null;
     const cacheKey = `${modId}/${cleanRel}`;
     const cached = this.fileCache.get(cacheKey);

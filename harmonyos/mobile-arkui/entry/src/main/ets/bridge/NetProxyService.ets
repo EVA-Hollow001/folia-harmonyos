@@ -231,9 +231,10 @@ export class NetProxyService {
     if (upperMethod !== 'GET' && upperMethod !== 'HEAD') {
       if (req.bodyFilePath) {
         const fileBuf = this.readAllFileBytes(req.bodyFilePath);
-        if (fileBuf) {
-          options.extraData = fileBuf;
+        if (!fileBuf) {
+          throw new Error('staged upload body unavailable');
         }
+        options.extraData = fileBuf;
       } else if (req.bodyBase64 !== undefined && req.bodyBase64.length > 0) {
         const rawBytes = this.base64Helper.decodeSync(req.bodyBase64.replace(/\s+/g, ''));
         options.extraData = rawBytes.buffer.slice(rawBytes.byteOffset, rawBytes.byteOffset + rawBytes.byteLength);
@@ -352,6 +353,16 @@ export class NetProxyService {
       outFile = fs.openSync(destPath, fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.WRITE_ONLY);
       const options = this.buildRequestOptions(req, true);
       client.on('headersReceive', (h: Object) => {
+        if (totalBytes > 0 && outFile) {
+          // Reset file on redirect hop so prior redirect HTML body never corrupts binary downloads
+          try {
+            fs.closeSync(outFile);
+            outFile = fs.openSync(destPath, fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.WRITE_ONLY);
+            totalBytes = 0;
+          } catch (err) {
+            writeErr = this.formatError(err as Object);
+          }
+        }
         rawHeader = h;
       });
       client.on('dataReceive', (chunk: ArrayBuffer) => {

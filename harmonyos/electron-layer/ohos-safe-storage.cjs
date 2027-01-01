@@ -46,17 +46,29 @@ function getMasterKey() {
   }
   const key = crypto.randomBytes(32);
   fs.mkdirSync(path.dirname(keyFile), { recursive: true });
-  const tmpFile = `${keyFile}.tmp.${process.pid}.${Date.now()}`;
   try {
-    fs.writeFileSync(tmpFile, key.toString('hex'), { encoding: 'utf8', mode: 0o600 });
-    fs.renameSync(tmpFile, keyFile);
+    fs.writeFileSync(keyFile, key.toString('hex'), { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    cachedKey = key;
+    return cachedKey;
   } catch (err) {
-    try { fs.unlinkSync(tmpFile); } catch (_) {}
+    if (err && err.code === 'EEXIST') {
+      const hex = fs.readFileSync(keyFile, 'utf8').trim();
+      if (/^[0-9a-f]{64}$/i.test(hex)) {
+        cachedKey = Buffer.from(hex, 'hex');
+        return cachedKey;
+      }
+    }
     console.error('[ohos-safe-storage] persist key failed:', err && err.message);
     throw err;
   }
-  cachedKey = key;
-  return cachedKey;
+}
+
+function tryGetMasterKey() {
+  try {
+    return getMasterKey();
+  } catch (_) {
+    return null;
+  }
 }
 
 function install() {
@@ -74,7 +86,7 @@ function install() {
     ? safeStorage.isEncryptionAvailable.bind(safeStorage)
     : null;
 
-  safeStorage.isEncryptionAvailable = () => true;
+  safeStorage.isEncryptionAvailable = () => Boolean(tryGetMasterKey());
 
   safeStorage.encryptString = (plaintext) => {
     const key = getMasterKey();

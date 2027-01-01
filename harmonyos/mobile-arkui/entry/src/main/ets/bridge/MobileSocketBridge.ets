@@ -26,9 +26,22 @@ export class MobileSocketBridge {
     this.emit = emit;
   }
 
+  private detachSocket(ws: webSocket.WebSocket): void {
+    try { ws.off('open'); } catch { /* ignore */ }
+    try { ws.off('message'); } catch { /* ignore */ }
+    try { ws.off('close'); } catch { /* ignore */ }
+    try { ws.off('error'); } catch { /* ignore */ }
+  }
+
   async connect(req: WsConnectReq): Promise<boolean> {
     if (!req.id || !req.url) return false;
     await this.close({ id: req.id });
+    const existing = this.sockets.get(req.id);
+    if (existing) {
+      this.sockets.delete(req.id);
+      this.detachSocket(existing);
+      try { void existing.close({ code: 1000, reason: 'replaced' }); } catch { /* ignore */ }
+    }
 
     const ws = webSocket.createWebSocket();
     this.sockets.set(req.id, ws);
@@ -55,6 +68,7 @@ export class MobileSocketBridge {
     ws.on('close', (err: BusinessError, value: webSocket.CloseResult) => {
       if (this.sockets.get(id) !== ws) return;
       this.sockets.delete(id);
+      this.detachSocket(ws);
       const code = value ? value.code : 1006;
       const reason = value ? value.reason : (err?.message ?? '');
       this.emit('ws:close', JSON.stringify({ id, code, reason }));
@@ -70,11 +84,18 @@ export class MobileSocketBridge {
         options.header = req.headers as Object;
       }
       const ok = await ws.connect(req.url, options);
+      if (!ok && this.sockets.get(id) === ws) {
+        this.sockets.delete(id);
+        this.detachSocket(ws);
+        try { void ws.close({ code: 1006, reason: 'connect failed' }); } catch { /* ignore */ }
+      }
       return ok;
     } catch (err) {
       const e = err as BusinessError;
       if (this.sockets.get(id) === ws) {
         this.sockets.delete(id);
+        this.detachSocket(ws);
+        try { void ws.close({ code: 1006, reason: 'connect error' }); } catch { /* ignore */ }
         this.emit('ws:error', JSON.stringify({ id, message: e?.message ?? String(err) }));
       }
       return false;
@@ -97,10 +118,7 @@ export class MobileSocketBridge {
     const ws = this.sockets.get(req.id);
     if (!ws) return true;
     this.sockets.delete(req.id);
-    try { ws.off('open'); } catch { /* ignore */ }
-    try { ws.off('message'); } catch { /* ignore */ }
-    try { ws.off('close'); } catch { /* ignore */ }
-    try { ws.off('error'); } catch { /* ignore */ }
+    this.detachSocket(ws);
     try {
       const closeOpts: webSocket.WebSocketCloseOptions = {
         code: req.code ?? 1000,

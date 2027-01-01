@@ -14,6 +14,7 @@ import {
     usePlaybackStore,
 } from '../stores/usePlaybackStore';
 import { useAudioSettingsStore } from '../stores/useAudioSettingsStore';
+import { useLyricSettingsStore } from '../stores/useLyricSettingsStore';
 import { currentTime as motionCurrentTime } from '../stores/motionSignals';
 import { getObservedMedia } from '../services/hifi/hifiMediaShim';
 import { seekHifiRoute } from '../components/hifi/hifiRouteTransport';
@@ -135,6 +136,10 @@ export const useMobileAvSessionSync = ({
     const currentLineIndex = usePlaybackStore(state => state.currentLineIndex);
     const playQueueLength = usePlaybackStore(state => state.playQueue.length);
     const lyricTimelineOffsetMs = usePlaybackStore(state => state.lyricTimelineOffsetMs);
+    const globalLyricTimelineOffsetMs = useLyricSettingsStore(state => state.globalLyricTimelineOffsetMs);
+    const effectiveLyricOffsetMs = lyricTimelineOffsetMs + globalLyricTimelineOffsetMs;
+    const clearedEmptySessionRef = useRef(false);
+    const activeDeck = getDisplayAudioElement?.() ?? audioRef.current;
 
     const lrcCacheRef = useRef<{ ref: LyricData | null; offsetMs: number; lrc: string }>({
         ref: null,
@@ -152,8 +157,9 @@ export const useMobileAvSessionSync = ({
         displayPlayerState,
         currentLineIndex,
         playQueueLength,
-        lyricTimelineOffsetMs,
+        lyricTimelineOffsetMs: effectiveLyricOffsetMs,
         effectiveLoopMode,
+        playbackRoute,
         isLiked,
         onLike,
         onRemoteTransitionSeek,
@@ -171,8 +177,9 @@ export const useMobileAvSessionSync = ({
             displayPlayerState,
             currentLineIndex,
             playQueueLength,
-            lyricTimelineOffsetMs,
+            lyricTimelineOffsetMs: effectiveLyricOffsetMs,
             effectiveLoopMode,
+            playbackRoute,
             isLiked,
             onLike,
             onRemoteTransitionSeek,
@@ -186,7 +193,31 @@ export const useMobileAvSessionSync = ({
         const bridge = getMobileBridge();
         if (!bridge?.syncAvSession) return;
         const cur = latestRef.current;
-        if (!cur.displaySong || cur.isNowPlayingStageActive) return;
+        if (cur.isNowPlayingStageActive) return;
+        if (!cur.displaySong) {
+            if (!clearedEmptySessionRef.current) {
+                clearedEmptySessionRef.current = true;
+                void bridge.syncAvSession({
+                    assetId: 'empty',
+                    title: '',
+                    artist: '',
+                    album: '',
+                    coverUrl: '',
+                    lyric: '',
+                    singleLyricText: '',
+                    durationMs: 0,
+                    positionMs: 0,
+                    playing: false,
+                    favorite: false,
+                    loopMode: cur.effectiveLoopMode,
+                    speed: 1,
+                    hasPrev: false,
+                    hasNext: false,
+                }).catch(() => {});
+            }
+            return;
+        }
+        clearedEmptySessionRef.current = false;
 
         const media = getObservedMedia(cur.getDisplayAudioElement?.() ?? cur.audioRef.current);
         const rawPosSec = Number.isFinite(media?.currentTime) ? Number(media?.currentTime) : motionCurrentTime.get();
@@ -210,7 +241,7 @@ export const useMobileAvSessionSync = ({
             : 1.0;
         const artist = getSongArtistLabel(cur.displaySong) || cur.unknownArtistLabel;
         const album = getSongAlbumLabel(cur.displaySong) || '';
-        const assetId = `${cur.displaySong.id ?? cur.displaySong.name}|${Math.round(durationSec)}`;
+        const assetId = String(cur.displaySong.id ?? cur.displaySong.name);
 
         void bridge.syncAvSession({
             assetId,
@@ -225,7 +256,7 @@ export const useMobileAvSessionSync = ({
             playing: isPlaying,
             favorite: cur.isLiked,
             loopMode: cur.effectiveLoopMode,
-            speed: isPlaying ? playbackSpeed : 0,
+            speed: playbackSpeed,
             hasPrev: cur.playQueueLength > 1,
             hasNext: cur.playQueueLength > 1,
         }).catch(() => {});
@@ -243,7 +274,7 @@ export const useMobileAvSessionSync = ({
 
     // 关键状态（歌名、封面、歌词、行号、播放态、收藏、循环）变化立即推送
     useEffect(() => {
-        if (!mobileEnabled || !displaySong || isNowPlayingStageActive) return;
+        if (!mobileEnabled || isNowPlayingStageActive) return;
         pushNowRef.current();
     }, [
         mobileEnabled,
@@ -254,7 +285,7 @@ export const useMobileAvSessionSync = ({
         displayPlayerState,
         currentLineIndex,
         playQueueLength,
-        lyricTimelineOffsetMs,
+        effectiveLyricOffsetMs,
         effectiveLoopMode,
         isLiked,
         isNowPlayingStageActive,
@@ -263,7 +294,7 @@ export const useMobileAvSessionSync = ({
     // 播放中每 4 秒心跳同步一次位置，并监听原生 seeked/playing/pause 事件
     useEffect(() => {
         if (!mobileEnabled || !displaySong || isNowPlayingStageActive) return undefined;
-        const media = getObservedMedia(getDisplayAudioElement?.() ?? audioRef.current);
+        const media = getObservedMedia(activeDeck);
         const onEvent = () => pushNowRef.current();
         if (media) {
             media.addEventListener('seeked', onEvent);
@@ -283,13 +314,21 @@ export const useMobileAvSessionSync = ({
             }
             if (timerId) window.clearInterval(timerId);
         };
-    }, [mobileEnabled, displaySong, displayPlayerState, playbackRoute, isNowPlayingStageActive, audioRef, getDisplayAudioElement]);
+    }, [mobileEnabled, displaySong, displayPlayerState, playbackRoute, isNowPlayingStageActive, activeDeck]);
 
     // 双向接收鸿蒙下拉媒体卡片 / 实况窗控制指令
     useEffect(() => {
         if (!mobileEnabled) return undefined;
         const bridge = getMobileBridge();
         if (!bridge?.on) return undefined;
+        const pendingTimers = new Set<number>();
+        const schedulePush = (delayMs: number) => {
+            const id = window.setTimeout(() => {
+                pendingTimers.delete(id);
+                pushNowRef.current();
+            }, delayMs);
+            pendingTimers.add(id);
+        };
 
         const performSeek = (targetSec: number) => {
             const clamped = Math.max(0, Number.isFinite(targetSec) ? targetSec : 0);
@@ -304,7 +343,7 @@ export const useMobileAvSessionSync = ({
                 if (el) el.currentTime = clamped;
             }
             motionCurrentTime.set(clamped);
-            window.setTimeout(() => pushNowRef.current(), 80);
+            schedulePush(80);
         };
 
         const readCurrentSec = (): number => {
@@ -316,13 +355,13 @@ export const useMobileAvSessionSync = ({
 
         const offFav = bridge.on('avsession:toggleFavorite', () => {
             latestRef.current.onLike?.();
-            window.setTimeout(() => pushNowRef.current(), 120);
+            schedulePush(120);
         });
         const offLoop = bridge.on('avsession:setLoopMode', (data: unknown) => {
             const modeNum = Number((data as { loopMode?: number } | null)?.loopMode ?? 0);
             const nextMode: StageLoopMode = modeNum === 1 ? 'one' : (modeNum === 2 ? 'all' : 'off');
             useAudioSettingsStore.getState().handleSetLoopMode(nextMode);
-            window.setTimeout(() => pushNowRef.current(), 80);
+            schedulePush(80);
         });
         const offFf = bridge.on('avsession:fastForward', (data: unknown) => {
             const step = Number((data as { time?: number } | null)?.time ?? 15);
@@ -335,17 +374,24 @@ export const useMobileAvSessionSync = ({
             performSeek(readCurrentSec() - safeStep);
         });
         const offSpeed = bridge.on('avsession:setSpeed', (data: unknown) => {
+            if (latestRef.current.playbackRoute !== 'web') return;
             const raw = Number((data as { speed?: number } | null)?.speed ?? 1);
             if (!Number.isFinite(raw) || raw <= 0) return;
             const speed = Math.min(2, Math.max(0.5, raw));
-            const el = latestRef.current.getDisplayAudioElement?.() ?? latestRef.current.audioRef.current;
-            if (el) {
+            const seen = new Set<HTMLAudioElement>();
+            const el1 = latestRef.current.getDisplayAudioElement?.();
+            const el2 = latestRef.current.audioRef.current;
+            if (el1) seen.add(el1);
+            if (el2) seen.add(el2);
+            seen.forEach((el) => {
                 try { el.playbackRate = speed; } catch { /* noop */ }
-            }
-            window.setTimeout(() => pushNowRef.current(), 80);
+            });
+            schedulePush(80);
         });
 
         return () => {
+            pendingTimers.forEach((id) => window.clearTimeout(id));
+            pendingTimers.clear();
             offFav();
             offLoop();
             offFf();

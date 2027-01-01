@@ -591,9 +591,9 @@ function release(opts) {
   if (!keepDirectPref) {
     directModeEnabled = false;
     savePrefs();
-  }
-  if (typeof global.__ohosHifiOnDirectModeChanged === 'function') {
-    try { global.__ohosHifiOnDirectModeChanged(false); } catch (_) {}
+    if (typeof global.__ohosHifiOnDirectModeChanged === 'function') {
+      try { global.__ohosHifiOnDirectModeChanged(false); } catch (_) {}
+    }
   }
   lastOpenInfo = null;
   const m = loadNative();

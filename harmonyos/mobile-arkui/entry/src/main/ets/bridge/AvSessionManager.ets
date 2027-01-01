@@ -211,6 +211,7 @@ export class AvSessionManager {
 
   private async fetchCoverToPixelMap(url: string): Promise<image.PixelMap | null> {
     const req = http.createHttp();
+    const isPrivateLan = /^https?:\/\/(?:localhost|127\.0\.0\.1|10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)/i.test(url);
     try {
       const res = await req.request(url, {
         method: http.RequestMethod.GET,
@@ -218,6 +219,7 @@ export class AvSessionManager {
         connectTimeout: 5000,
         readTimeout: 6000,
         maxLimit: 8 * 1024 * 1024,
+        remoteValidation: isPrivateLan ? 'skip' : 'system',
         header: {
           'User-Agent': 'Folia-HarmonyOS/0.8.6',
         },
@@ -298,7 +300,10 @@ export class AvSessionManager {
           if (this.onEvent) this.onEvent('toggleFavorite', JSON.stringify({ assetId }));
         });
         s.on('setLoopMode', (mode: avSession.LoopMode) => {
-          if (this.onEvent) this.onEvent('setLoopMode', JSON.stringify({ loopMode: mode }));
+          const nextMode = (this.lastLoop !== null && mode === this.lastLoop)
+            ? ((mode + 1) % 3) as avSession.LoopMode
+            : mode;
+          if (this.onEvent) this.onEvent('setLoopMode', JSON.stringify({ loopMode: nextMode }));
         });
         s.on('setTargetLoopMode', (mode: avSession.LoopMode) => {
           if (this.onEvent) this.onEvent('setLoopMode', JSON.stringify({ loopMode: mode }));
@@ -425,69 +430,88 @@ export class AvSessionManager {
 
         if (metaChanged) {
           const myMetaGen = ++this.metaGen;
-          let oldPmToRelease: image.PixelMap | null = null;
-          let mediaImageValue: image.PixelMap | string | undefined = undefined;
+          const needCoverFetch = coverKey !== this.lastCoverKey;
+          if (needCoverFetch) {
+            this.lastCoverUrlForFallback = isPublicHttpCover ? rawCover : '';
+          }
+          const mediaImageValue: image.PixelMap | string | undefined = (!needCoverFetch && this.lastPixelMap)
+            ? this.lastPixelMap
+            : (this.lastCoverUrlForFallback ? this.lastCoverUrlForFallback : undefined);
 
-          try {
-            if (coverKey !== this.lastCoverKey) {
+          const meta: avSession.AVMetadata = {
+            assetId: this.currentAssetId,
+            title: payload.title,
+            artist: payload.artist ?? '',
+            album: payload.album ?? '',
+            duration: durMs,
+            filter: avSession.ProtocolType.TYPE_CAST_PLUS_AUDIO,
+            lyric: lrc,
+            singleLyricText: singleLyric,
+          };
+          if (mediaImageValue !== undefined) {
+            meta.mediaImage = mediaImageValue;
+          }
+          if (hasPrev) {
+            meta.previousAssetId = 'prev_track';
+          }
+          if (hasNext) {
+            meta.nextAssetId = 'next_track';
+          }
+
+          await s.setAVMetadata(meta);
+          this.lastBaseMetaKey = baseMetaKey;
+          this.lastSingleLyric = singleLyric;
+
+          if (needCoverFetch && coverKey.length > 0) {
+            const targetAssetId = this.currentAssetId;
+            const targetMeta: avSession.AVMetadata = {
+              assetId: targetAssetId,
+              title: payload.title,
+              artist: payload.artist ?? '',
+              album: payload.album ?? '',
+              duration: durMs,
+              filter: avSession.ProtocolType.TYPE_CAST_PLUS_AUDIO,
+              lyric: lrc,
+              singleLyricText: singleLyric,
+            };
+            if (hasPrev) targetMeta.previousAssetId = 'prev_track';
+            if (hasNext) targetMeta.nextAssetId = 'next_track';
+            void (async (): Promise<void> => {
               let decoded: image.PixelMap | null = null;
               if (isDataCover) {
                 decoded = await this.decodeDataUrlToPixelMap(rawCover);
               } else if (isHttpCover) {
                 decoded = await this.fetchCoverToPixelMap(rawCover);
               }
-              if (this.destroyed || myMetaGen !== this.metaGen) {
+              if (this.destroyed || myMetaGen !== this.metaGen || !this.session) {
                 if (decoded) {
                   try { await decoded.release(); } catch { /* ignore */ }
                 }
-                return false;
+                return;
               }
-              oldPmToRelease = this.lastPixelMap;
+              if (!decoded) {
+                // Do not latch lastCoverKey on transient failure so next sync can retry
+                return;
+              }
+              const oldPm = this.lastPixelMap;
               this.lastPixelMap = decoded;
               this.lastCoverKey = coverKey;
-              this.lastCoverUrlForFallback = (!decoded && isPublicHttpCover) ? rawCover : '';
-            }
-
-            if (this.lastPixelMap) {
-              mediaImageValue = this.lastPixelMap;
-            } else if (this.lastCoverUrlForFallback) {
-              mediaImageValue = this.lastCoverUrlForFallback;
-            }
-
-            const meta: avSession.AVMetadata = {
-              assetId: this.currentAssetId,
-              title: payload.title,
-              artist: payload.artist ?? '',
-              album: payload.album ?? '',
-              duration: durMs,
-              filter: avSession.ProtocolType.TYPE_CAST_PLUS_AUDIO,
-            };
-            if (mediaImageValue !== undefined) {
-              meta.mediaImage = mediaImageValue;
-            }
-            if (lrc.length > 0) {
-              meta.lyric = lrc;
-            }
-            if (singleLyric.length > 0) {
-              meta.singleLyricText = singleLyric;
-            }
-            if (hasPrev) {
-              meta.previousAssetId = 'prev_track';
-            }
-            if (hasNext) {
-              meta.nextAssetId = 'next_track';
-            }
-
-            await s.setAVMetadata(meta);
-            this.lastBaseMetaKey = baseMetaKey;
-            this.lastSingleLyric = singleLyric;
-          } finally {
-            if (oldPmToRelease) {
+              this.lastCoverUrlForFallback = '';
+              targetMeta.mediaImage = decoded;
               try {
-                await oldPmToRelease.release();
-              } catch {
-                // ignore
+                await this.session.setAVMetadata(targetMeta);
+              } catch { /* ignore */ }
+              if (oldPm) {
+                try { await oldPm.release(); } catch { /* ignore */ }
               }
+            })();
+          } else if (needCoverFetch && coverKey.length === 0) {
+            const oldPm = this.lastPixelMap;
+            this.lastPixelMap = null;
+            this.lastCoverKey = '';
+            this.lastCoverUrlForFallback = '';
+            if (oldPm) {
+              try { await oldPm.release(); } catch { /* ignore */ }
             }
           }
         }
@@ -499,15 +523,16 @@ export class AvSessionManager {
       const curDurMs = Math.max(0, Math.floor(payload.durationMs ?? 0));
       const isFav = payload.favorite === true;
       const loopMode = mapLoopMode(payload.loopMode);
-      const speedVal = isPlaying
-        ? (typeof payload.speed === 'number' && Number.isFinite(payload.speed) && payload.speed > 0 ? payload.speed : 1.0)
-        : 0.0;
+      const speedVal = (typeof payload.speed === 'number' && Number.isFinite(payload.speed) && payload.speed >= 0.5)
+        ? payload.speed
+        : 1.0;
 
       const discreteChanged = isPlaying !== this.lastPlaying
         || isFav !== this.lastFav
         || loopMode !== this.lastLoop
         || Math.abs(speedVal - this.lastSpeed) > 0.01
-        || curDurMs !== this.lastDurationMs;
+        || curDurMs !== this.lastDurationMs
+        || (payload.assetId !== undefined && payload.assetId !== this.currentAssetId);
 
       const elapsedSincePush = this.lastPushAtMs > 0 ? Math.max(0, nowMs - this.lastPushAtMs) : 0;
       const expectedPosMs = (this.lastPlaying === true && this.lastPosMs >= 0)

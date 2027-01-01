@@ -7,9 +7,21 @@ export class BackgroundTaskManager {
   private running: boolean = false;
   private desiredRunning: boolean = false;
   private opChain: Promise<void> = Promise.resolve();
+  private cancelRegistered: boolean = false;
 
   init(context: common.UIAbilityContext): void {
     this.context = context;
+    if (!this.cancelRegistered) {
+      try {
+        backgroundTaskManager.on('continuousTaskCancel', () => {
+          this.running = false;
+          console.info('[FoliaBG] continuousTaskCancel received, reset running=false');
+        });
+        this.cancelRegistered = true;
+      } catch {
+        // ignore if unsupported on API version
+      }
+    }
   }
 
   startAudioPlayback(): Promise<boolean> {
@@ -35,7 +47,7 @@ export class BackgroundTaskManager {
           ],
           actionType: wantAgent.OperationType.START_ABILITY,
           requestCode: 0,
-          wantAgentFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG],
+          actionFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG],
         };
         const agent: WantAgent = await wantAgent.getWantAgent(info);
         if (!this.desiredRunning) {

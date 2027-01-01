@@ -80,7 +80,12 @@ import { Album, Artist, LyricData, Theme, PlayerState, SongResult, ReplayGainMod
 import type { LocalSong } from './types';
 import { getLocalSongArrayBuffer } from './services/localMusicService';
 import { indexMobilePickedAudioItem } from './services/mobile/mobileLocalLibrary';
-import { indexElectronExternalAudioItem, parseExternalAudioPayload } from './services/externalAudioService';
+import {
+    consumeInitialExternalAudio,
+    indexElectronExternalAudioItem,
+    parseExternalAudioPayload,
+    pruneStaleElectronExternalSongs,
+} from './services/externalAudioService';
 import { isHarmonyMobile } from './services/mobile/harmonyMobileHost';
 import { registerLocalTrackFileReader } from './services/analysis/trackAudio';
 import type { MediaId } from './types/onlineMusic';
@@ -978,6 +983,10 @@ export default function App() {
         lastAudioRecoverySourceRef,
     });
 
+    const [externalAudioBootStatus, setExternalAudioBootStatus] = useState<'checking' | 'opening' | 'none'>(() => (
+        (isHarmonyMobile() || Boolean(window.electron?.externalAudio)) ? 'checking' : 'none'
+    ));
+
     useSessionRestoreController({
         blobUrlRef,
         currentOnlineAudioUrlFetchedAtRef,
@@ -987,7 +996,7 @@ export default function App() {
         clearPersistedStagePlaybackCache,
         loadLocalSongs,
         loadFoliaPlaylists,
-        canRestoreSession: windowPlaybackHandoffRestoreStatus === 'none',
+        canRestoreSession: windowPlaybackHandoffRestoreStatus === 'none' && externalAudioBootStatus === 'none',
         shouldAutoPlayRef: shouldAutoPlay,
     });
 
@@ -1141,15 +1150,24 @@ export default function App() {
     onPlayLocalSongRef.current = onPlayLocalSong;
     const loadLocalSongsRef = useRef(loadLocalSongs);
     loadLocalSongsRef.current = loadLocalSongs;
-    const lastHandledExternalAudioSeqRef = useRef('');
+    const seenExternalAudioSeqsRef = useRef<Set<string>>(new Set());
+    const externalAudioGenRef = useRef(0);
 
     useEffect(() => {
         let disposed = false;
         const handleExternalPayload = async (raw: unknown, platform: 'mobile' | 'electron') => {
             const payload = parseExternalAudioPayload(raw);
             if (!payload) return;
-            if (payload.seq && lastHandledExternalAudioSeqRef.current === payload.seq) return;
-            lastHandledExternalAudioSeqRef.current = payload.seq;
+            if (payload.seq) {
+                if (seenExternalAudioSeqsRef.current.has(payload.seq)) return;
+                seenExternalAudioSeqsRef.current.add(payload.seq);
+                if (seenExternalAudioSeqsRef.current.size > 64) {
+                    const first = seenExternalAudioSeqsRef.current.values().next().value as string | undefined;
+                    if (first) seenExternalAudioSeqsRef.current.delete(first);
+                }
+            }
+            const myGen = ++externalAudioGenRef.current;
+            setExternalAudioBootStatus('opening');
             if (platform === 'mobile') {
                 const mobileApi = (window as unknown as {
                     foliaMobile?: { ackExternalAudio?: (seq: string) => Promise<void> };
@@ -1163,9 +1181,9 @@ export default function App() {
             const indexed = platform === 'mobile'
                 ? await indexMobilePickedAudioItem(payload.item)
                 : await indexElectronExternalAudioItem(payload.item);
-            if (!indexed || disposed) return;
+            if (!indexed || disposed || myGen !== externalAudioGenRef.current) return;
             await loadLocalSongsRef.current().catch(() => undefined);
-            if (disposed) return;
+            if (disposed || myGen !== externalAudioGenRef.current) return;
             await onPlayLocalSongRef.current(indexed, [indexed], {
                 autoplay: true,
                 shouldNavigateToPlayer: true,
@@ -1173,11 +1191,11 @@ export default function App() {
         };
 
         const cleanups: Array<() => void> = [];
-        if (isHarmonyMobile()) {
+        const isMobile = isHarmonyMobile();
+        if (isMobile) {
             const mobileApi = (window as unknown as {
                 foliaMobile?: {
                     on?: (event: string, cb: (data: unknown) => void) => () => void;
-                    consumePendingExternalAudio?: () => Promise<unknown>;
                 };
             }).foliaMobile;
             if (mobileApi?.on) {
@@ -1185,22 +1203,26 @@ export default function App() {
                     void handleExternalPayload(data, 'mobile');
                 }));
             }
-            if (mobileApi?.consumePendingExternalAudio) {
-                void mobileApi.consumePendingExternalAudio().then((pending) => {
-                    if (pending && !disposed) {
-                        void handleExternalPayload(pending, 'mobile');
-                    }
-                }).catch(() => undefined);
-            }
         } else if (window.electron?.externalAudio) {
             cleanups.push(window.electron.externalAudio.onOpen((data) => {
                 void handleExternalPayload(data, 'electron');
             }));
-            void window.electron.externalAudio.consumePending().then((pending) => {
-                if (pending && !disposed) {
-                    void handleExternalPayload(pending, 'electron');
+        }
+
+        if (isMobile || Boolean(window.electron?.externalAudio)) {
+            if (!isMobile) {
+                void pruneStaleElectronExternalSongs();
+            }
+            void consumeInitialExternalAudio(isMobile).then((initial) => {
+                if (disposed) return;
+                if (initial) {
+                    void handleExternalPayload(initial.payload, initial.platform);
+                } else {
+                    setExternalAudioBootStatus('none');
                 }
-            }).catch(() => undefined);
+            }).catch(() => {
+                if (!disposed) setExternalAudioBootStatus('none');
+            });
         }
 
         return () => {

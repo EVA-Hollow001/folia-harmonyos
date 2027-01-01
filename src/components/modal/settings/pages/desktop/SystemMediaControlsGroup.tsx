@@ -63,9 +63,11 @@ export const SystemMediaControlsGroup: React.FC = () => {
                 <Row label="Continuable 跨设备接续" hint="已启用应用接续，携带当前曲目与进度跨设备流转">
                     <Status tone="ok">已就绪</Status>
                 </Row>
-                <Row label="屏幕高刷与 LTPO 帧率" hint="打开系统刷新率设置页（支持最高 144Hz）">
-                    <Button onClick={() => void invokeOhosHarmony('openRefreshRateSettings')}>高刷设置</Button>
-                </Row>
+                {IS_OHOS_DESKTOP && (
+                    <Row label="屏幕高刷与 LTPO 帧率" hint="打开系统刷新率设置页（支持最高 144Hz）">
+                        <Button onClick={() => void invokeOhosHarmony('openRefreshRateSettings')}>高刷设置</Button>
+                    </Row>
+                )}
             </Group>
         );
     }

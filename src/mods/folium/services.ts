@@ -131,8 +131,14 @@ const installNativeHidBridge = (actions: FoliumHostActions | null) => {
                     const nextVol = Math.max(0, Math.min(1, Math.round(rawVol * 100) / 100));
                     const nextMuted = meta && typeof meta.muted === 'boolean' ? meta.muted : nextVol <= 0;
                     actions.noteExternalHardwareVolume?.(nextVol, nextMuted);
-                    actions.setVolume(nextVol);
-                    actions.setMuted(nextMuted);
+                    if (nextMuted) {
+                        actions.setMuted(true);
+                        actions.setVolume(nextVol);
+                        actions.setMuted(true);
+                    } else {
+                        actions.setVolume(nextVol);
+                        actions.setMuted(false);
+                    }
                     return { ok: true, action, volume: nextVol, muted: nextMuted };
                 }
                 if (action === 'toggle-mute') {
@@ -151,9 +157,15 @@ const installNativeHidBridge = (actions: FoliumHostActions | null) => {
                     if (cur.muted && action === 'volume-up' && nextVol > 0) {
                         actions.setMuted(false);
                     }
-                    actions.setVolume(nextVol);
-                    actions.toast(`音量 ${Math.round(nextVol * 100)}%`, 'info', 900);
-                    return { ok: true, action, volume: nextVol, muted: action === 'volume-up' ? false : cur.muted };
+                    if (cur.muted && action === 'volume-down') {
+                        actions.setVolume(nextVol);
+                        actions.setMuted(true);
+                    } else {
+                        actions.setVolume(nextVol);
+                    }
+                    const finalVol = actions.getVolume();
+                    actions.toast(`音量 ${Math.round(finalVol.volume * 100)}%`, 'info', 900);
+                    return { ok: true, action, volume: finalVol.volume, muted: finalVol.muted };
                 }
                 return { ok: false, action, error: `unknown-action:${action}` };
             } catch (e) {

@@ -77,7 +77,7 @@ import { useLyricSettingsStore } from '../../../../stores/useLyricSettingsStore'
 import { setActiveLocalLyricsSource, setAudioSrc, setCachedCoverUrl, setCurrentLineIndex, setCurrentSong, setPlayerState, setPlayQueue, startLoadingToPlay } from '../../../../stores/usePlaybackStore';
 import { askedSongKeyRef, askForSong, keepSongsOfProvidersStanding, playsDroppedSoFar, providerDropsSoFar, replaceShownSong, showSong, startPlay } from '../currentSong';
 import { loadLocalSongAudio, loadLocalSongHifiSource, loadNavidromeSongAudio } from '../source/songAudioSource';
-import { beginHifiTrack, hifiRouteFor } from '../../../../services/hifi/hifiPlayback';
+import { beginHifiTrack, hifiRouteFor, leaveHifiRoute } from '../../../../services/hifi/hifiPlayback';
 import { supplyLyricsAfterEmptyLoad } from '../createLyricsSetter';
 import { useStableActionSurface } from '../../../../hooks/useStableCallbacks';
 import { useTranslation } from 'react-i18next';
@@ -444,14 +444,20 @@ export function useLibraryPlaybackController({
         const playingBefore = usePlaybackStore.getState().currentSong;
         const rebuiltPlaying = playingBefore ? rebuild(playingBefore) : null;
         if (playingBefore && !rebuiltPlaying) {
-            // The playing local file is no longer in the library: no song is shown. Its load, if one
-            // is still running, stops at its next check and never clears these two itself. Where
-            // another song was asked for meanwhile, the two are that play's and stay.
             const stillAskedFor = askedSongKeyRef.current === getPlaybackSongKey(playingBefore);
             replaceShownSong(playingBefore, null);
             if (stillAskedFor) {
+                leaveHifiRoute('local song removed');
+                retireBlobUrl(blobUrlRef.current);
+                blobUrlRef.current = null;
+                setAudioSrc(null);
+                setLyrics(null);
+                setActiveLocalLyricsSource(null);
+                setManagedCachedCoverUrl(null);
+                setPlayerState(PlayerState.IDLE);
                 setIsLyricsLoading(false);
                 shouldAutoPlayRef.current = false;
+                void persistLastPlaybackCache(null, usePlaybackStore.getState().playQueue.filter(song => song !== playingBefore));
             }
         } else {
             setCurrentSong(previous => previous ? rebuild(previous) : null);

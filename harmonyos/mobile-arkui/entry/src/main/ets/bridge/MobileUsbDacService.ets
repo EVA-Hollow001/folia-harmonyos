@@ -637,6 +637,11 @@ export class MobileUsbDacService {
       this.handleNativeHidJson(eventJson);
     };
     const wantAc = this.directModeEnabled && !this.acYieldedForWeb;
+    if (this.arkPipe !== null && (this.openDeviceName !== deviceName || this.cachedAcClaimed === false)) {
+      try { foliaNative.usbCloseExclusive(); } catch { /* ignore */ }
+      this.closeArkPipe();
+      this.openDeviceName = '';
+    }
     // Attempt 1: direct native C OH_UsbManager connect
     try {
       const resRaw = foliaNative.usbOpenExclusive(deviceName, hidCb, wantAc);
@@ -787,6 +792,11 @@ export class MobileUsbDacService {
       if (this.onDirectModeChanged) {
         try { this.onDirectModeChanged(false); } catch { /* ignore */ }
       }
+      for (let waited = 0; waited < 250; waited += 25) {
+        const ds = this.getDirectStatus();
+        if (!ds || (!ds.asClaimed && ds.state !== 'playing' && ds.state !== 'starting')) break;
+        await new Promise<void>((r: () => void) => { setTimeout(r, 25); });
+      }
       try { foliaNative.usbClaimAudioControl(false); } catch { /* ignore */ }
       this.emit('usb:acChanged', JSON.stringify({ acClaimed: false, directModeEnabled: false }));
       return {
@@ -804,8 +814,9 @@ export class MobileUsbDacService {
         'error': perm.error ?? '未获得 USB 独占授权',
       };
     }
-    if (!this.isOpen() && perm.deviceName) {
-      const opened = this.openExclusive(perm.deviceName);
+    const targetName = deviceName ?? perm.deviceName ?? '';
+    if ((!this.isOpen() || (targetName && this.openDeviceName !== targetName)) && targetName) {
+      const opened = this.openExclusive(targetName);
       if (opened.ok !== true) {
         this.directModeEnabled = false;
         this.savePrefs();
@@ -855,6 +866,7 @@ export class MobileUsbDacService {
     try { foliaNative.usbCloseExclusive(); } catch { /* ignore */ }
     this.closeArkPipe();
     this.openDeviceName = '';
+    this.emit('usb:acChanged', JSON.stringify({ acClaimed: false, directModeEnabled: this.directModeEnabled }));
   }
 
   setHardwareVolume(percent: number, muted?: boolean): RawHwVolResult {
@@ -893,6 +905,18 @@ export class MobileUsbDacService {
 
   directStop(): void {
     try { foliaNative.usbDirectStop(); } catch { /* ignore */ }
+  }
+
+  claimAudioControl(claim: boolean): boolean {
+    try {
+      const raw = foliaNative.usbClaimAudioControl(claim);
+      const parsed = JSON.parse(raw) as Record<string, Object>;
+      const claimed = parsed['acClaimed'] === true;
+      this.cachedAcClaimed = claimed;
+      return claimed;
+    } catch {
+      return false;
+    }
   }
 
   getDirectStatus(): UsbDirectStatus | null {

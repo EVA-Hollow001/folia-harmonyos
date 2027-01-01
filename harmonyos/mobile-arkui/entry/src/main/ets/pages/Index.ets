@@ -343,8 +343,8 @@ struct Index {
   }
 
   private handleLocalAudioRequest(url: string, headers: Array<Header>): WebResourceResponse | null {
-    if (!this.bridge) return null;
-    const rawId = url.substring(LOCAL_AUDIO_PREFIX.length).split('?')[0];
+    if (!this.bridge) return this.buildErrorResponse(503, 'Service Unavailable');
+    const rawId = url.substring(LOCAL_AUDIO_PREFIX.length).split('?')[0].split('#')[0];
     const entry = this.bridge.localAudio.getEntry(rawId);
     if (!entry) return this.buildErrorResponse(404, 'Not Found');
     if (entry.size <= 0) {
@@ -416,7 +416,13 @@ struct Index {
     }
 
     const buf = this.bridge.localAudio.readRange(rawId, start, end);
-    if (!buf) return null;
+    if (!buf) return this.buildErrorResponse(404, 'Not Found');
+    if (buf.byteLength === 0 && hasRange) {
+      return this.buildErrorResponse(416, 'Range Not Satisfiable', [
+        { headerKey: 'Accept-Ranges', headerValue: 'bytes' },
+        { headerKey: 'Content-Range', headerValue: `bytes */${entry.size}` },
+      ]);
+    }
     const resp = new WebResourceResponse();
     resp.setResponseData(buf);
     resp.setResponseMimeType(entry.mimeType);
@@ -427,7 +433,7 @@ struct Index {
       { headerKey: 'Content-Length', headerValue: String(buf.byteLength) },
       { headerKey: 'Access-Control-Allow-Origin', headerValue: '*' },
     ];
-    if (hasRange) {
+    if (hasRange && buf.byteLength > 0) {
       const actualEnd = start + buf.byteLength - 1;
       respHeaders.push({ headerKey: 'Content-Range', headerValue: `bytes ${start}-${actualEnd}/${entry.size}` });
     }
@@ -514,6 +520,12 @@ struct Index {
 
     const buf = this.bridge.media.readRange(rawId, start, end);
     if (!buf) return this.buildErrorResponse(404, 'Not Found');
+    if (buf.byteLength === 0 && hasRange) {
+      return this.buildErrorResponse(416, 'Range Not Satisfiable', [
+        { headerKey: 'Accept-Ranges', headerValue: 'bytes' },
+        { headerKey: 'Content-Range', headerValue: `bytes */${entry.size}` },
+      ]);
+    }
     const resp = new WebResourceResponse();
     resp.setResponseData(buf);
     resp.setResponseMimeType(entry.mimeType);
@@ -524,7 +536,7 @@ struct Index {
       { headerKey: 'Content-Length', headerValue: String(buf.byteLength) },
       { headerKey: 'Access-Control-Allow-Origin', headerValue: '*' },
     ];
-    if (hasRange) {
+    if (hasRange && buf.byteLength > 0) {
       respHeaders.push({ headerKey: 'Content-Range', headerValue: `bytes ${start}-${start + buf.byteLength - 1}/${entry.size}` });
     }
     resp.setResponseHeader(respHeaders);
@@ -563,7 +575,7 @@ struct Index {
         const modId = rest.substring(0, slash);
         let relPath = rest.substring(slash + 1);
         try { relPath = decodeURIComponent(relPath); } catch { /* keep raw */ }
-        if (relPath.indexOf('..') >= 0 || relPath.indexOf('\\') >= 0) return null;
+        if (relPath.indexOf('..') >= 0 || relPath.indexOf('\\') >= 0) return this.buildErrorResponse(403, 'Forbidden');
         const buf = this.bridge.mods.readModFile(modId, relPath);
         if (buf) {
           const mime = guessMime(relPath);
@@ -580,7 +592,7 @@ struct Index {
           return resp;
         }
       }
-      return null;
+      return this.buildErrorResponse(404, 'Not Found');
     }
     if (!url.startsWith(APP_ORIGIN)) {
       return null;
@@ -589,7 +601,7 @@ struct Index {
     let relPath = url.substring(APP_ORIGIN.length).split('?')[0].split('#')[0];
     try { relPath = decodeURIComponent(relPath); } catch { /* keep raw */ }
     if (relPath.indexOf('..') >= 0 || relPath.indexOf('\\') >= 0) {
-      return null;
+      return this.buildErrorResponse(403, 'Forbidden');
     }
     if (relPath === '' || relPath === '/') {
       relPath = '/index.html';
@@ -827,7 +839,10 @@ struct Index {
                   }).then(function(res) {
                     if (res && res.blobUrl && !payload.preferBlobUrl) {
                       var f = __foliaOrigFetch || window.fetch;
-                      return f(res.blobUrl).then(function(r) { return r.arrayBuffer(); }).then(function(ab) {
+                      return f(res.blobUrl).then(function(r) {
+                        if (!r.ok) throw new Error('blob fetch HTTP ' + r.status);
+                        return r.arrayBuffer();
+                      }).then(function(ab) {
                         var bytes = new Uint8Array(ab);
                         res.body = res.isBase64 ? __foliaBytesToBase64(bytes) : new TextDecoder('utf-8').decode(bytes);
                         return res;
@@ -1002,7 +1017,7 @@ struct Index {
                     if (ev.target && ev.target.tagName === 'AUDIO') {
                       if (ev.target.dataset && ev.target.dataset.ohosSpectrumTap === '1') return;
                       lastPlaying = true;
-                      try { window.foliaMobile.setBackgroundPlaying(true); } catch (e) {}
+                      try { var bpPlay = window.foliaMobile.setBackgroundPlaying(true); if (bpPlay && bpPlay.catch) bpPlay.catch(function(){}); } catch (e) {}
                     }
                   }, true);
                   document.addEventListener('pause', function(ev) {
@@ -1013,7 +1028,7 @@ struct Index {
                       });
                       if (!anyPlaying) {
                         lastPlaying = false;
-                        try { window.foliaMobile.setBackgroundPlaying(false); } catch (e) {}
+                        try { var bpPause = window.foliaMobile.setBackgroundPlaying(false); if (bpPause && bpPause.catch) bpPause.catch(function(){}); } catch (e) {}
                       }
                     }
                   }, true);
@@ -1473,7 +1488,14 @@ struct Index {
             console.info(line);
             this.appendDebugLog(line);
             this.onPendingContinuationChanged();
-            void this.flushPendingExternalAudio();
+            void this.flushPendingExternalAudio().then(() => {
+              if (this.bridge && this.webReady) {
+                const pending = this.bridge.peekPendingExternalAudio();
+                if (pending) {
+                  this.bridge.emitEvent('externalAudio:open', JSON.stringify(pending));
+                }
+              }
+            });
           }
           console.info('[FoliaWeb] onPageEnd');
           this.appendDebugLog('[FoliaWeb] onPageEnd');

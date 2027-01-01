@@ -236,6 +236,7 @@ struct ExclusiveState {
     std::atomic<bool> asClaimed{false};
     std::atomic<bool> acKernelBusy{false};
     std::atomic<bool> directAudioBusy{false};
+    std::atomic<bool> legacyIsoActive{false};
     std::atomic<int> acClaimErrno{0};
     int cfgDescRc = -999;
     int cfgDescErrno = 0;
@@ -734,6 +735,16 @@ void ParseConfigDescriptor(const std::vector<uint8_t>& buf, ExclusiveState& st) 
     st.altSettings.clear();
     uint16_t hidDescLenByIface[256] = {0};
     std::vector<HidCandidate> parsedHid;
+    uint8_t firstClockId = 0;
+    uint8_t firstFeatureUnitId = 0;
+    struct AcOutTerm { uint8_t id; uint16_t termType; uint8_t sourceId; uint8_t clockId; };
+    struct AcInTerm { uint8_t id; uint16_t termType; uint8_t clockId; };
+    struct AcUnit { uint8_t id; uint8_t sourceId; };
+    std::vector<AcOutTerm> outTerms;
+    std::vector<AcInTerm> inTerms;
+    std::vector<AcUnit> featureUnits;
+    std::vector<uint8_t> clockSources;
+    std::unordered_map<uint8_t, uint8_t> clockSelectorPrimary;
 
     uint8_t curClass = 0;
     uint8_t curSubClass = 0;
@@ -773,14 +784,42 @@ void ParseConfigDescriptor(const std::vector<uint8_t>& buf, ExclusiveState& st) 
         } else if (type == 0x24 && curClass == 0x01 && curSubClass == 0x01 && len >= 4) {
             uint8_t subType = buf[pos + 2];
             if (curProtocol == 0x20) {
-                if (subType == 0x0A && len >= 8 && st.clockId == 0) { // CLOCK_SOURCE
-                    st.clockId = buf[pos + 3];
-                } else if (subType == 0x06 && len >= 6 && st.featureUnitId == 0) { // FEATURE_UNIT
-                    st.featureUnitId = buf[pos + 3];
+                if (subType == 0x0A && len >= 8) { // CLOCK_SOURCE
+                    uint8_t cid = buf[pos + 3];
+                    if (firstClockId == 0) firstClockId = cid;
+                    clockSources.push_back(cid);
+                } else if (subType == 0x0B && len >= 7) { // CLOCK_SELECTOR
+                    uint8_t selId = buf[pos + 3];
+                    uint8_t nrIn = buf[pos + 4];
+                    if (nrIn >= 1 && len >= 6) clockSelectorPrimary[selId] = buf[pos + 5];
+                } else if (subType == 0x02 && len >= 12) { // UAC2 INPUT_TERMINAL
+                    uint8_t tid = buf[pos + 3];
+                    uint16_t ttype = static_cast<uint16_t>(buf[pos + 4] | (buf[pos + 5] << 8));
+                    uint8_t cid = buf[pos + 7];
+                    inTerms.push_back(AcInTerm{tid, ttype, cid});
+                } else if (subType == 0x03 && len >= 12) { // UAC2 OUTPUT_TERMINAL
+                    uint8_t tid = buf[pos + 3];
+                    uint16_t ttype = static_cast<uint16_t>(buf[pos + 4] | (buf[pos + 5] << 8));
+                    uint8_t srcId = buf[pos + 7];
+                    uint8_t cid = buf[pos + 8];
+                    outTerms.push_back(AcOutTerm{tid, ttype, srcId, cid});
+                } else if (subType == 0x06 && len >= 6) { // FEATURE_UNIT
+                    uint8_t fid = buf[pos + 3];
+                    uint8_t srcId = buf[pos + 4];
+                    if (firstFeatureUnitId == 0) firstFeatureUnitId = fid;
+                    featureUnits.push_back(AcUnit{fid, srcId});
                 }
             } else {
-                if (subType == 0x06 && len >= 6 && st.featureUnitId == 0) {
-                    st.featureUnitId = buf[pos + 3];
+                if (subType == 0x03 && len >= 9) { // UAC1 OUTPUT_TERMINAL
+                    uint8_t tid = buf[pos + 3];
+                    uint16_t ttype = static_cast<uint16_t>(buf[pos + 4] | (buf[pos + 5] << 8));
+                    uint8_t srcId = buf[pos + 7];
+                    outTerms.push_back(AcOutTerm{tid, ttype, srcId, 0});
+                } else if (subType == 0x06 && len >= 6) {
+                    uint8_t fid = buf[pos + 3];
+                    uint8_t srcId = buf[pos + 4];
+                    if (firstFeatureUnitId == 0) firstFeatureUnitId = fid;
+                    featureUnits.push_back(AcUnit{fid, srcId});
                 }
             }
         } else if (type == 0x24 && curClass == 0x01 && curSubClass == 0x02 && curAltIdx >= 0 && len >= 4) {
@@ -858,6 +897,55 @@ void ParseConfigDescriptor(const std::vector<uint8_t>& buf, ExclusiveState& st) 
         }
         pos += len;
     }
+
+    auto resolveClockSource = [&](uint8_t cid) -> uint8_t {
+        if (cid == 0) return 0;
+        for (uint8_t cs : clockSources) {
+            if (cs == cid) return cid;
+        }
+        auto it = clockSelectorPrimary.find(cid);
+        if (it != clockSelectorPrimary.end()) return it->second;
+        return cid;
+    };
+    auto isPlaybackOutTerminal = [](uint16_t tt) -> bool {
+        return tt >= 0x0300 && tt <= 0x03FF;
+    };
+    for (const auto& ot : outTerms) {
+        if (!isPlaybackOutTerminal(ot.termType)) continue;
+        if (st.clockId == 0 && ot.clockId != 0) {
+            st.clockId = resolveClockSource(ot.clockId);
+        }
+        uint8_t cur = ot.sourceId;
+        for (int hops = 0; hops < 6 && cur != 0; hops++) {
+            bool matchedFu = false;
+            for (const auto& fu : featureUnits) {
+                if (fu.id == cur) {
+                    if (st.featureUnitId == 0) st.featureUnitId = fu.id;
+                    cur = fu.sourceId;
+                    matchedFu = true;
+                    break;
+                }
+            }
+            if (matchedFu) continue;
+            for (const auto& it : inTerms) {
+                if (it.id == cur && st.clockId == 0 && it.clockId != 0) {
+                    st.clockId = resolveClockSource(it.clockId);
+                }
+            }
+            break;
+        }
+        if (st.featureUnitId != 0 && (st.uacVersion != 2 || st.clockId != 0)) break;
+    }
+    if (st.clockId == 0 && st.uacVersion == 2) {
+        for (const auto& it : inTerms) {
+            if (it.termType == 0x0101 && it.clockId != 0) {
+                st.clockId = resolveClockSource(it.clockId);
+                break;
+            }
+        }
+    }
+    if (st.featureUnitId == 0) st.featureUnitId = firstFeatureUnitId;
+    if (st.clockId == 0) st.clockId = firstClockId;
 
     for (auto& hc : parsedHid) {
         if (hc.descLen == 0 && hc.ifaceId >= 0 && hc.ifaceId < 256) {
@@ -1393,6 +1481,8 @@ void MaybeRepeatHeldVolume(
     }
 }
 
+void EmitUsbDisconnected(int err, const std::string& devName);
+
 void HidThreadLoop(int fd, int hidIface, uint8_t ep, uint16_t maxPkt, std::string devName, std::vector<HidConsumerMapping> mappings) {
     if (maxPkt == 0 || maxPkt > 256) maxPkt = 64;
     std::vector<uint8_t> buf(maxPkt, 0);
@@ -1436,8 +1526,9 @@ void HidThreadLoop(int fd, int hidIface, uint8_t ep, uint16_t maxPkt, std::strin
             g_st.hidLastErrno.store(e);
             if (e == EINTR) continue;
             if (e == ENODEV || e == ESHUTDOWN || e == EBADF || e == ENXIO) {
-                g_st.hidDisconnected.store(true);
+                bool firstDisc = !g_st.hidDisconnected.exchange(true);
                 SetHidMode("disconnected");
+                if (firstDisc) EmitUsbDisconnected(e, devName);
                 return;
             }
             if (e == EINVAL || e == ENOTTY || e == ENOSYS || e == EOPNOTSUPP) {
@@ -1582,8 +1673,9 @@ void HidThreadLoop(int fd, int hidIface, uint8_t ep, uint16_t maxPkt, std::strin
             // If kernel still hasn't returned the discarded URB after 250ms, leak ~128B instead of DMA UAF.
             if (safeToFree) delete holder;
             if (hupFatal) {
-                g_st.hidDisconnected.store(true);
+                bool firstDisc = !g_st.hidDisconnected.exchange(true);
                 SetHidMode("disconnected");
+                if (firstDisc) EmitUsbDisconnected(ENODEV, devName);
             }
             return;
         }
@@ -1600,8 +1692,9 @@ void HidThreadLoop(int fd, int hidIface, uint8_t ep, uint16_t maxPkt, std::strin
         g_st.hidLastUrbStatus.store(urbStatus);
         if (urbStatus == -ENODEV || urbStatus == -ESHUTDOWN || urbStatus == -ENXIO) {
             g_st.hidLastErrno.store(-urbStatus);
-            g_st.hidDisconnected.store(true);
+            bool firstDisc = !g_st.hidDisconnected.exchange(true);
             SetHidMode("disconnected");
+            if (firstDisc) EmitUsbDisconnected(-urbStatus, devName);
             return;
         }
         if (urbStatus == 0 && urbActLen > 0) {
@@ -1676,8 +1769,9 @@ void HidThreadLoop(int fd, int hidIface, uint8_t ep, uint16_t maxPkt, std::strin
                 continue;
             }
             if (e == ENODEV || e == ESHUTDOWN || e == EBADF || e == ENXIO) {
-                g_st.hidDisconnected.store(true);
+                bool firstDisc = !g_st.hidDisconnected.exchange(true);
                 SetHidMode("disconnected");
+                if (firstDisc) EmitUsbDisconnected(e, devName);
                 return;
             }
             g_st.hidErrorCount.fetch_add(1);
@@ -1703,22 +1797,30 @@ void HidThreadLoop(int fd, int hidIface, uint8_t ep, uint16_t maxPkt, std::strin
     }
 }
 
-void StopIsoLocked() {
+void StopIsoLocked(bool forceReleaseAc = false) {
+    bool hadLegacy = g_st.legacyIsoActive.exchange(false) || g_st.isoThread.joinable();
     g_st.isoStop.store(true);
     if (g_st.isoThread.joinable()) g_st.isoThread.join();
+    if (!forceReleaseAc && !hadLegacy) {
+        return;
+    }
+    if (!forceReleaseAc && g_st.directAudioBusy.load()) {
+        return;
+    }
     if (g_st.fd >= 0 && g_st.asClaimed.load() && g_st.activeAsInterface >= 0) {
         struct usbdevfs_setinterface si;
         si.interface = static_cast<unsigned int>(g_st.activeAsInterface);
         si.altsetting = 0;
         ioctl(g_st.fd, USBDEVFS_SETINTERFACE, &si);
-        ReleaseIface(g_st.fd, g_st.activeAsInterface);
+        ReleaseIface(g_st.fd, g_st.activeAsInterface, true);
     }
-    if (g_st.fd >= 0 && g_st.acClaimed.load() && g_st.acInterface >= 0) {
-        ReleaseIface(g_st.fd, g_st.acInterface);
+    bool releaseAc = forceReleaseAc || !g_st.keepAcClaimed.load();
+    if (releaseAc && g_st.fd >= 0 && g_st.acClaimed.load() && g_st.acInterface >= 0) {
+        ReleaseIface(g_st.fd, g_st.acInterface, true);
+        g_st.acClaimed.store(false);
+        g_st.acKernelBusy.store(false);
     }
     g_st.asClaimed.store(false);
-    g_st.acClaimed.store(false);
-    g_st.acKernelBusy.store(false);
     g_st.activeAsInterface = -1;
     g_st.activeAltSetting = 0;
     g_st.activeSampleRate = 0;
@@ -1837,11 +1939,28 @@ void PackFrameToPcm(void* frame, uint8_t targetSubslot, uint8_t outChannels, std
     }
 }
 
-const AltSettingInfo* SelectBestPcmAlt(const std::vector<AltSettingInfo>& alts, int uacVersion, uint8_t channels, uint8_t desiredBits) {
+#ifndef USBDEVFS_GET_SPEED
+#define USBDEVFS_GET_SPEED _IO('U', 31)
+#endif
+
+bool DetectUsbHighSpeed(int fd, int uacVersion, const AltSettingInfo& a, uint32_t sampleRate) {
+    if (fd >= 0) {
+        int spd = ioctl(fd, USBDEVFS_GET_SPEED, nullptr);
+        if (spd >= 1 && spd <= 6) {
+            return spd >= 3;
+        }
+    }
+    if (sampleRate > 0 && a.outMaxPacket > 0) {
+        uint64_t bytesPerSec = static_cast<uint64_t>(sampleRate) * std::max<uint8_t>(1, a.channels) * std::max<uint8_t>(2, a.subslotSize);
+        if (bytesPerSec > static_cast<uint64_t>(a.outMaxPacket) * 1000ULL) return true;
+    }
+    return uacVersion == 2 && a.outInterval >= 1 && a.outInterval <= 4;
+}
+
+const AltSettingInfo* SelectBestPcmAlt(const std::vector<AltSettingInfo>& alts, int uacVersion, uint8_t channels, uint8_t desiredBits, uint32_t sampleRate = 0, int fd = -1) {
     auto isPcmAlt = [&](const AltSettingInfo& a) -> bool {
         if (a.outEp == 0 || a.formatType != 1) return false;
         if (uacVersion == 2) {
-            // Strictly filter out DSD RAW (0x80000000) or non-PCM formats
             return (a.bmFormats & 0x01u) != 0;
         }
         return a.bmFormats == 0 || a.bmFormats == 1;
@@ -1851,14 +1970,31 @@ const AltSettingInfo* SelectBestPcmAlt(const std::vector<AltSettingInfo>& alts, 
     for (const auto& a : alts) {
         if (!isPcmAlt(a)) continue;
         if (a.subslotSize < 2 || a.subslotSize > 4) continue;
+        if (uacVersion != 2 && sampleRate > 0 && !a.uac1Rates.empty()) {
+            bool supportsRate = false;
+            for (uint32_t r : a.uac1Rates) {
+                if (r == sampleRate) { supportsRate = true; break; }
+            }
+            if (!supportsRate) continue;
+        }
         int score = 0;
+        if (sampleRate > 0 && a.outMaxPacket > 0) {
+            bool hs = DetectUsbHighSpeed(fd, uacVersion, a, sampleRate);
+            uint8_t safeIv = static_cast<uint8_t>(std::max<int>(1, std::min<int>(4, a.outInterval)));
+            uint32_t pktsPerSec = hs ? (8000u >> (safeIv - 1)) : 1000u;
+            uint32_t ch = a.channels > 0 ? a.channels : channels;
+            uint32_t neededFrames = (sampleRate + pktsPerSec - 1) / pktsPerSec + 1;
+            uint32_t neededBytes = neededFrames * ch * a.subslotSize;
+            if (a.outMaxPacket < neededBytes) {
+                score -= 50000;
+            }
+        }
         if (a.channels == channels) score += 1000;
         else if (a.channels >= channels) score += 500;
         uint8_t effBits = a.bitResolution > 0 ? a.bitResolution : static_cast<uint8_t>(a.subslotSize * 8);
         if (effBits == desiredBits) score += 300;
         else if (effBits > desiredBits) score += 200 - static_cast<int>(effBits - desiredBits);
         else score -= static_cast<int>(desiredBits - effBits) * 5;
-        // Prefer exact container fit (e.g. 24-bit subslot=3 over 4 when tied, or 4 when source is 32-bit/float)
         if (a.subslotSize * 8 == desiredBits) score += 20;
         if (score > bestScore) {
             bestScore = score;
@@ -2096,6 +2232,63 @@ void EmitSysVolumeEvent(int pct, bool muted, int level, int minV, int maxV, int1
     }
 }
 
+struct HwVolSnapshot {
+    bool valid = false;
+    int fd = -1;
+    uint8_t featureUnitId = 0;
+    int acInterface = -1;
+    uint16_t vendorId = 0;
+    int16_t volMinDb = static_cast<int16_t>(-60 * 256);
+    int16_t volMaxDb = 0;
+    int16_t volResDb = 256;
+    bool cachedVolMuted = false;
+    std::string devName;
+};
+
+bool ApplyHwVolumeUnlocked(const HwVolSnapshot& snap, int percent, bool hasMutedArg, bool muted, int& rcMasterOut, int& errnoMasterOut, int& rcMuteOut, int& errnoMuteOut, int16_t& dbOut) {
+    rcMasterOut = -1; errnoMasterOut = 0; rcMuteOut = 0; errnoMuteOut = 0; dbOut = 0;
+    if (!snap.valid || snap.fd < 0 || snap.featureUnitId == 0 || snap.acInterface < 0) return false;
+    percent = std::max(0, std::min(100, percent));
+    uint16_t wIndex = static_cast<uint16_t>((snap.featureUnitId << 8) | (snap.acInterface & 0xFF));
+    const bool wantMuteCmd = (hasMutedArg || percent == 0 || (percent > 0 && !muted && snap.cachedVolMuted));
+    const bool shouldMute = muted || (percent == 0);
+    auto sendMute = [&](bool m) -> bool {
+        uint8_t muteByte = m ? 1 : 0;
+        rcMuteOut = UsbControl(snap.fd, 0x21, 0x01, 0x0100, wIndex, &muteByte, 1, 80);
+        if (rcMuteOut < 0) {
+            errnoMuteOut = errno;
+            return false;
+        }
+        return true;
+    };
+    if (wantMuteCmd && shouldMute) sendMute(true);
+    int16_t dbVal = (snap.vendorId == 0x2fc6 || snap.volMinDb < 0) ? snap.volMinDb : static_cast<int16_t>(0x8000);
+    if (percent > 0 && snap.volMaxDb > snap.volMinDb) {
+        int32_t span = static_cast<int32_t>(snap.volMaxDb) - static_cast<int32_t>(snap.volMinDb);
+        int32_t raw = static_cast<int32_t>(snap.volMinDb) + (span * percent) / 100;
+        if (snap.volResDb > 0) {
+            int32_t steps = (raw - static_cast<int32_t>(snap.volMinDb) + snap.volResDb / 2) / snap.volResDb;
+            raw = static_cast<int32_t>(snap.volMinDb) + steps * snap.volResDb;
+        }
+        raw = std::max<int32_t>(snap.volMinDb, std::min<int32_t>(snap.volMaxDb, raw));
+        dbVal = static_cast<int16_t>(raw);
+    }
+    dbOut = dbVal;
+    uint8_t vbuf[2] = { static_cast<uint8_t>(dbVal & 0xFF), static_cast<uint8_t>((dbVal >> 8) & 0xFF) };
+    rcMasterOut = UsbControl(snap.fd, 0x21, 0x01, 0x0200, wIndex, vbuf, 2, 80);
+    if (rcMasterOut < 0) errnoMasterOut = errno;
+    int rcL = -1, rcR = -1;
+    if (rcMasterOut >= 0 || errnoMasterOut == EPIPE) {
+        rcL = UsbControl(snap.fd, 0x21, 0x01, 0x0201, wIndex, vbuf, 2, 80);
+        int errL = (rcL < 0) ? errno : 0;
+        if (rcL >= 0 || errL == EPIPE) {
+            rcR = UsbControl(snap.fd, 0x21, 0x01, 0x0202, wIndex, vbuf, 2, 80);
+        }
+    }
+    if (wantMuteCmd && !shouldMute) sendMute(false);
+    return (rcMasterOut >= 0 || rcL >= 0 || rcR >= 0);
+}
+
 void SysVolWorkerLoop() {
     int prevLevel = -1;
     bool prevMuted = false;
@@ -2145,81 +2338,84 @@ void SysVolWorkerLoop() {
         auto isFatalUsbErr = [](int e) {
             return e == ENODEV || e == EBADF || e == ESHUTDOWN || e == ENXIO;
         };
-        if (!wasAcClaimed) {
+        const bool initialSync = !wasAcClaimed;
+        if (initialSync) {
             wasAcClaimed = true;
             prevLevel = curLevel;
             prevMuted = curMuted;
             hasBaseline = true;
-            bool shouldEmit = false;
-            bool applyOk = false;
-            int fatalErr = 0;
-            int16_t dbVal = 0;
-            std::string devName;
-            {
-                std::lock_guard<std::mutex> lk(g_st.mu);
-                if (g_st.open && g_st.fd >= 0 && g_st.acClaimed.load() && g_st.featureUnitId != 0 && !g_st.hasCachedVol) {
-                    int rcM = -1, errM = 0, rcMu = 0, errMu = 0;
-                    applyOk = ApplyHwVolumeLocked(curPct, true, curMuted, rcM, errM, rcMu, errMu, dbVal);
-                    g_st.lastSetVolRc.store(rcM);
-                    g_st.lastSetVolErrno.store(errM ? errM : errMu);
-                    if (isFatalUsbErr(errM) || isFatalUsbErr(errMu)) {
-                        fatalErr = isFatalUsbErr(errM) ? errM : errMu;
-                        g_st.hidDisconnected.store(true);
-                        SetHidMode("disconnected");
-                    } else {
-                        g_st.cachedVolPercent = curPct;
-                        g_st.cachedVolMuted = curMuted;
-                        g_st.hasCachedVol = true;
-                        g_sysVol.applyCount.fetch_add(1);
-                        shouldEmit = true;
-                    }
-                    devName = g_st.deviceName;
-                }
+        } else {
+            if (!cbTriggered && hasBaseline && curLevel == prevLevel && curMuted == prevMuted) {
+                continue;
             }
-            if (fatalErr) {
-                EmitUsbDisconnected(fatalErr, devName);
-            } else if (shouldEmit) {
-                EmitSysVolumeEvent(curPct, curMuted, curLevel, curMin, curMax, dbVal, applyOk, devName);
-            }
-            continue;
+            prevLevel = curLevel;
+            prevMuted = curMuted;
+            hasBaseline = true;
         }
-        if (!cbTriggered && hasBaseline && curLevel == prevLevel && curMuted == prevMuted) {
-            continue;
-        }
-        prevLevel = curLevel;
-        prevMuted = curMuted;
-        hasBaseline = true;
-        bool shouldEmit = false;
-        bool applyOk = false;
-        int fatalErr = 0;
-        int16_t dbVal = 0;
-        std::string devName;
+
+        HwVolSnapshot snap;
         {
             std::lock_guard<std::mutex> lk(g_st.mu);
-            if (g_st.open && g_st.fd >= 0 && g_st.acClaimed.load() && g_st.featureUnitId != 0) {
-                int rcM = -1, errM = 0, rcMu = 0, errMu = 0;
-                applyOk = ApplyHwVolumeLocked(curPct, true, curMuted, rcM, errM, rcMu, errMu, dbVal);
+            if (g_st.open && g_st.fd >= 0 && g_st.acClaimed.load() && g_st.featureUnitId != 0
+                && (!initialSync || !g_st.hasCachedVol)) {
+                snap.valid = true;
+                snap.fd = g_st.fd;
+                snap.featureUnitId = g_st.featureUnitId;
+                snap.acInterface = g_st.acInterface;
+                snap.vendorId = g_st.vendorId;
+                snap.volMinDb = g_st.volMinDb;
+                snap.volMaxDb = g_st.volMaxDb;
+                snap.volResDb = g_st.volResDb;
+                snap.cachedVolMuted = g_st.cachedVolMuted;
+                snap.devName = g_st.deviceName;
+            }
+        }
+        if (!snap.valid) continue;
+
+        int rcM = -1, errM = 0, rcMu = 0, errMu = 0;
+        int16_t dbVal = 0;
+        bool applyOk = ApplyHwVolumeUnlocked(snap, curPct, true, curMuted, rcM, errM, rcMu, errMu, dbVal);
+        int fatalErr = 0;
+        bool firstDisc = false;
+        bool shouldEmit = false;
+        {
+            std::lock_guard<std::mutex> lk(g_st.mu);
+            if (g_st.open && g_st.fd == snap.fd) {
                 g_st.lastSetVolRc.store(rcM);
                 g_st.lastSetVolErrno.store(errM ? errM : errMu);
                 if (isFatalUsbErr(errM) || isFatalUsbErr(errMu)) {
                     fatalErr = isFatalUsbErr(errM) ? errM : errMu;
-                    g_st.hidDisconnected.store(true);
+                    firstDisc = !g_st.hidDisconnected.exchange(true);
                     SetHidMode("disconnected");
                 } else {
+                    if (applyOk) {
+                        g_st.volCurDb.store(dbVal);
+                        g_st.volCurRc.store(2);
+                    }
                     g_st.cachedVolPercent = curPct;
                     g_st.cachedVolMuted = curMuted;
                     g_st.hasCachedVol = true;
                     g_sysVol.applyCount.fetch_add(1);
                     shouldEmit = true;
                 }
-                devName = g_st.deviceName;
             }
         }
-        if (fatalErr) {
-            EmitUsbDisconnected(fatalErr, devName);
+        if (fatalErr && firstDisc) {
+            EmitUsbDisconnected(fatalErr, snap.devName);
         } else if (shouldEmit) {
-            EmitSysVolumeEvent(curPct, curMuted, curLevel, curMin, curMax, dbVal, applyOk, devName);
+            EmitSysVolumeEvent(curPct, curMuted, curLevel, curMin, curMax, dbVal, applyOk, snap.devName);
         }
+    }
+}
+
+void ShutdownSysVolMonitor(void*) {
+    if (g_sysVol.registered.exchange(false) && g_sysVol.unregCb && g_sysVol.mgr) {
+        g_sysVol.unregCb(g_sysVol.mgr, OnSysStreamVolumeChange);
+    }
+    g_sysVol.stop.store(true);
+    g_sysVol.cv.notify_all();
+    if (g_sysVol.worker.joinable()) {
+        g_sysVol.worker.join();
     }
 }
 
@@ -2261,7 +2457,6 @@ void EnsureSysVolMonitorStarted() {
     }
     if (!g_sysVol.started.exchange(true)) {
         g_sysVol.worker = std::thread(SysVolWorkerLoop);
-        g_sysVol.worker.detach();
     }
 }
 
@@ -2334,17 +2529,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
         return;
     }
 
-    {
-        bool keepPaused = g_direct.paused.load();
-        bool keepLoop = g_direct.loopFile.load();
-        std::lock_guard<std::mutex> lk(g_direct.mu);
-        if (g_direct.generation.load() == myGen) {
-            ResetDirectMetaLocked();
-            g_direct.paused.store(keepPaused);
-            g_direct.loopFile.store(keepLoop);
-            g_direct.state = "starting";
-        }
-    }
+    setDiagForMe("starting", "");
 
     if (!EnsureFfLoaded()) {
         setDiagForMe("failed", g_ff.error);
@@ -2488,20 +2673,24 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
             ioctl(fd, USBDEVFS_SETINTERFACE, &si);
             ReleaseIface(fd, chosen.ifaceId, true);
         }
-        bool keepAc = !forceReleaseAc && g_st.keepAcClaimed.load();
-        if (!keepAc && fd >= 0 && claimedAcHere && acIface >= 0) {
+        bool needReleaseAc = false;
+        {
+            std::lock_guard<std::mutex> lk(g_st.mu);
+            g_st.asClaimed.store(false);
+            g_st.directAudioBusy.store(false);
+            bool keepAc = !forceReleaseAc && g_st.keepAcClaimed.load();
+            if (!keepAc && fd >= 0 && claimedAcHere && acIface >= 0 && g_st.acClaimed.load()) {
+                needReleaseAc = true;
+                g_st.acClaimed.store(false);
+                g_st.acKernelBusy.store(false);
+            }
+            g_st.activeAsInterface = -1;
+            g_st.activeAltSetting = 0;
+            g_st.activeSampleRate = 0;
+        }
+        if (needReleaseAc) {
             ReleaseIface(fd, acIface, true);
         }
-        std::lock_guard<std::mutex> lk(g_st.mu);
-        g_st.asClaimed.store(false);
-        g_st.directAudioBusy.store(false);
-        if (!keepAc) {
-            g_st.acClaimed.store(false);
-            g_st.acKernelBusy.store(false);
-        }
-        g_st.activeAsInterface = -1;
-        g_st.activeAltSetting = 0;
-        g_st.activeSampleRate = 0;
     };
 
     // Ensure no lingering standalone HID thread shares the fd before claiming AC/AS.
@@ -2547,7 +2736,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
     uint8_t desiredBits = static_cast<uint8_t>(std::min(32, std::max(16, (bitsRaw <= 16 ? 16 : (bitsRaw <= 24 ? 24 : 32)))));
     if (inFmt == 3 || inFmt == 8 || inFmt == 4 || inFmt == 9) desiredBits = 32;
 
-    const AltSettingInfo* best = SelectBestPcmAlt(altSettingsSnap, uacVer, static_cast<uint8_t>(inCh), desiredBits);
+    const AltSettingInfo* best = SelectBestPcmAlt(altSettingsSnap, uacVer, static_cast<uint8_t>(inCh), desiredBits, static_cast<uint32_t>(inSr), fd);
     if (!best) {
         setDiagForMe("failed", "no valid PCM AudioStreaming altSetting found (DSD filtered)");
         cleanupFf();
@@ -2567,8 +2756,9 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
         } else {
             int e = errno;
             if (e == ENODEV || e == ESHUTDOWN || e == EBADF || e == ENXIO) {
-                g_st.hidDisconnected.store(true);
+                bool firstDisc = !g_st.hidDisconnected.exchange(true);
                 SetHidMode("disconnected");
+                if (firstDisc) EmitUsbDisconnected(e, devName);
             }
             g_st.acClaimErrno.store(e);
             g_st.directAudioBusy.store(false);
@@ -2612,8 +2802,9 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
         if (ioctl(fd, USBDEVFS_SETINTERFACE, &si) != 0) {
             int e = errno;
             if (e == ENODEV || e == ESHUTDOWN || e == EBADF || e == ENXIO) {
-                g_st.hidDisconnected.store(true);
+                bool firstDisc = !g_st.hidDisconnected.exchange(true);
                 SetHidMode("disconnected");
+                if (firstDisc) EmitUsbDisconnected(e, devName);
             }
             setDiagForMe("failed", "SETINTERFACE alt=" + std::to_string(chosen.altSetting) + " errno=" + std::to_string(e));
             cleanupFf();
@@ -2674,8 +2865,10 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
             static_cast<uint8_t>((inSr >> 16) & 0xFF),
         };
         int sRc = UsbControl(fd, 0x22, 0x01, 0x0100, chosen.outEp, rateBytes, 3, 200);
-        if (sRc < 0) {
-            setDiagForMe("failed", "UAC1 endpoint clock set failed rc=" + std::to_string(sRc));
+        int sErr = (sRc < 0) ? errno : 0;
+        bool fixedRateOk = (sRc < 0 && sErr == EPIPE && chosen.uac1Rates.size() == 1 && chosen.uac1Rates[0] == static_cast<uint32_t>(inSr));
+        if (sRc < 0 && !fixedRateOk) {
+            setDiagForMe("failed", "UAC1 endpoint clock set failed rc=" + std::to_string(sRc) + " errno=" + std::to_string(sErr));
             cleanupFf();
             releaseAudioIfaces(true);
             maybeRestartHid();
@@ -2791,14 +2984,9 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
         g_st.activeOutEp = chosen.outEp;
     }
 
-    // Determine exact packet rate: UAC2 High-Speed uses 125us microframes (8000 / 2^(interval-1))
+    // Determine exact packet rate via USBDEVFS_GET_SPEED (avoid FS UAC2 8x slow-motion)
     {
-        bool isHighSpeed = false;
-        if (uacVer == 2 && chosen.outInterval >= 1 && chosen.outInterval <= 4) {
-            isHighSpeed = true;
-        } else if (static_cast<uint32_t>(inSr) * chosen.channels * chosen.subslotSize > static_cast<uint32_t>(chosen.outMaxPacket) * 1000u) {
-            isHighSpeed = true;
-        }
+        bool isHighSpeed = DetectUsbHighSpeed(fd, uacVer, chosen, static_cast<uint32_t>(inSr));
         const uint8_t safeInterval = static_cast<uint8_t>(std::max<int>(1, std::min<int>(4, chosen.outInterval)));
         const uint32_t pktsPerSec = isHighSpeed ? (8000u >> (safeInterval - 1)) : 1000u;
         const uint8_t outCh = chosen.channels > 0 ? chosen.channels : static_cast<uint8_t>(inCh);
@@ -2859,9 +3047,16 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
                 }
                 if (readEof) {
                     if (g_direct.loopFile.load()) {
+                        while (!decStop.load() && !aborted() && !g_direct.seekPending.load() && g_direct.loopFile.load() && g_direct.ring.Available() > 0) {
+                            usleep(5000);
+                        }
+                        if (decStop.load() || aborted() || g_direct.seekPending.load()) continue;
+                        if (!g_direct.loopFile.load()) {
+                            g_direct.ring.SetEof();
+                            continue;
+                        }
                         g_ff.avformat_seek_file(fmt, -1, INT64_MIN, 0, 0, 0);
                         g_ff.avcodec_flush_buffers(decCtx);
-                        g_direct.ring.ClearData();
                         if (g_direct.generation.load() == myGen) {
                             g_direct.eofReached.store(false);
                             g_direct.framesSent.store(0);
@@ -3042,8 +3237,8 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
                             g_direct.underruns.fetch_add(1);
                         }
                     }
-                    if ((got > 0 || !ringDrainedAtEof) && g_direct.generation.load() == myGen) {
-                        g_direct.framesSent.fetch_add(frames);
+                    if (got > 0 && g_direct.generation.load() == myGen) {
+                        g_direct.framesSent.fetch_add(static_cast<uint64_t>(got / frameBytes));
                     }
                 }
                 urb->iso_frame_desc[p].length = static_cast<unsigned int>(pktBytes);
@@ -3120,7 +3315,17 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
         }
 
         bool fdGone = false;
+        int hidRetryCount = 0;
+        auto lastHidRetryAt = std::chrono::steady_clock::now();
         while (submittedAny && !aborted()) {
+            if (hidClaimedNow && !hidSlot && !fdGone && hidRetryCount < 10) {
+                auto nowRetry = std::chrono::steady_clock::now();
+                if (std::chrono::duration_cast<std::chrono::milliseconds>(nowRetry - lastHidRetryAt).count() >= 200) {
+                    lastHidRetryAt = nowRetry;
+                    hidRetryCount++;
+                    if (submitHid()) hidRetryCount = 0;
+                }
+            }
             struct pollfd pfd;
             pfd.fd = fd;
             pfd.events = POLLOUT | POLLIN | POLLERR;
@@ -3134,8 +3339,9 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
                     int re = errno;
                     if (re == ENODEV || re == EBADF || re == ESHUTDOWN || re == ENXIO) {
                         fdGone = true;
-                        g_st.hidDisconnected.store(true);
+                        bool firstDisc = !g_st.hidDisconnected.exchange(true);
                         setDiagForMe("failed", "usb device disconnected during ISO");
+                        if (firstDisc) EmitUsbDisconnected(re, devName);
                     }
                     break;
                 }
@@ -3208,7 +3414,8 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
                     if (rUrb->status == -ENODEV || rUrb->status == -ESHUTDOWN) {
                         fdGone = true;
                         setDiagForMe("failed", "usb device disconnected during ISO");
-                        g_st.hidDisconnected.store(true);
+                        bool firstDisc = !g_st.hidDisconnected.exchange(true);
+                        if (firstDisc) EmitUsbDisconnected(-rUrb->status, devName);
                         goto stream_done;
                     }
                     if (!aborted() && !submitIso(hitIso)) {
@@ -3219,8 +3426,9 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
             }
             if (fdGone || (reapedAny == 0 && (pfd.revents & (POLLHUP | POLLNVAL)))) {
                 fdGone = true;
-                g_st.hidDisconnected.store(true);
+                bool firstDisc = !g_st.hidDisconnected.exchange(true);
                 setDiagForMe("failed", "usb device disconnected during ISO");
+                if (firstDisc) EmitUsbDisconnected(ENODEV, devName);
                 break;
             }
             if (decFailed.load() && ringDrainedAtEof && tailAudioInFlight == 0) {
@@ -3294,7 +3502,7 @@ stream_done:
 }
 
 void CloseExclusiveLocked() {
-    StopIsoLocked();
+    StopIsoLocked(true);
     g_st.hidStop.store(true);
     if (g_st.hidThread.joinable()) g_st.hidThread.join();
     {
@@ -3351,6 +3559,9 @@ void CloseExclusiveLocked() {
     g_st.hidEp = 0;
     g_st.deviceName.clear();
     g_st.productName.clear();
+    g_st.hasCachedVol = false;
+    g_st.cachedVolPercent = 100;
+    g_st.cachedVolMuted = false;
 }
 
 // ---- ISO PCM Streaming Thread ----
@@ -4021,7 +4232,7 @@ napi_value OpenExclusiveDeviceWithFd(napi_env env, napi_callback_info info) {
             o << "{\"ok\":true,\"alreadyOpen\":true,\"directBusy\":true,\"deviceName\":\"" << EscapeJson(g_st.deviceName) << "\"}";
             return MakeString(env, o.str());
         }
-        if (g_st.open && g_st.deviceName == devName && g_st.fd == static_cast<int32_t>(fd64) && !g_st.hidDisconnected.load()) {
+        if (g_st.open && g_st.deviceName == devName && g_st.fd == static_cast<int32_t>(fd64) && !g_st.hidDisconnected.load() && !g_st.directAudioBusy.load()) {
             break;
         }
         lk.unlock();
@@ -4116,7 +4327,7 @@ napi_value OpenExclusiveDevice(napi_env env, napi_callback_info info) {
             o << "{\"ok\":true,\"alreadyOpen\":true,\"directBusy\":true,\"deviceName\":\"" << EscapeJson(g_st.deviceName) << "\",\"acClaimed\":" << (g_st.acClaimed.load() ? "true" : "false") << ",\"hidClaimed\":" << (g_st.hidClaimed.load() ? "true" : "false") << "}";
             return MakeString(env, o.str());
         }
-        if (g_st.open && g_st.deviceName == devName && !g_st.hidDisconnected.load()) {
+        if (g_st.open && g_st.deviceName == devName && !g_st.hidDisconnected.load() && !g_st.directAudioBusy.load()) {
             break;
         }
         lk.unlock();
@@ -4343,6 +4554,7 @@ napi_value StartPcmIsoStream(napi_env env, napi_callback_info info) {
     g_st.isoFramesSent.store(0);
     g_st.isoUnderruns.store(0);
     g_st.isoStop.store(false);
+    g_st.legacyIsoActive.store(true);
 
     g_st.isoThread = std::thread(
         IsoThreadLoop,
@@ -4735,6 +4947,7 @@ struct OhosRouteApi {
     int32_t (*getAddress)(void*, char**) = nullptr;
     int32_t (*getSampleRates)(void*, uint32_t**, uint32_t*) = nullptr;
     int32_t (*getSessionMgr)(void**) = nullptr;
+    int32_t (*activateSession)(void*, const void*) = nullptr;
     int32_t (*setDefaultOut)(void*, int32_t) = nullptr;
     bool ok = false;
 };
@@ -4762,6 +4975,7 @@ bool EnsureRouteLoaded() {
     g_route.getAddress = reinterpret_cast<decltype(g_route.getAddress)>(dlsym(g_route.lib, "OH_AudioDeviceDescriptor_GetDeviceAddress"));
     g_route.getSampleRates = reinterpret_cast<decltype(g_route.getSampleRates)>(dlsym(g_route.lib, "OH_AudioDeviceDescriptor_GetDeviceSampleRates"));
     g_route.getSessionMgr = reinterpret_cast<decltype(g_route.getSessionMgr)>(dlsym(g_route.lib, "OH_AudioManager_GetAudioSessionManager"));
+    g_route.activateSession = reinterpret_cast<decltype(g_route.activateSession)>(dlsym(g_route.lib, "OH_AudioSessionManager_ActivateAudioSession"));
     g_route.setDefaultOut = reinterpret_cast<decltype(g_route.setDefaultOut)>(dlsym(g_route.lib, "OH_AudioSessionManager_SetDefaultOutputDevice"));
     g_route.ok = (g_route.getRoutingMgr && g_route.getDevices && g_route.releaseDevices && g_route.getType);
     return g_route.ok;
@@ -4923,7 +5137,7 @@ napi_value ListOutputDevices(napi_env env, napi_callback_info) {
             g_route.releaseDevices(routingMgr, arr2);
         }
     }
-    if (collected.empty()) {
+    {
         OhosDeviceArray* arr1 = nullptr;
         if (g_route.getDevices(routingMgr, 1 /* AUDIO_DEVICE_FLAG_OUTPUT */, &arr1) == 0 && arr1) {
             ingestArray(arr1);
@@ -4969,6 +5183,10 @@ napi_value SelectOutputDevice(napi_env env, napi_callback_info info) {
         o << "{\"ok\":false,\"rc\":" << src << ",\"appliedType\":" << devType << "}";
         return MakeString(env, o.str());
     }
+    if (g_route.activateSession) {
+        int32_t strategy = 0; // CONCURRENCY_DEFAULT
+        g_route.activateSession(sessMgr, &strategy);
+    }
     int32_t rc = g_route.setDefaultOut(sessMgr, devType);
     std::ostringstream o;
     o << "{\"ok\":" << (rc == 0 ? "true" : "false") << ",\"rc\":" << rc << ",\"appliedType\":" << devType << "}";
@@ -4978,6 +5196,7 @@ napi_value SelectOutputDevice(napi_env env, napi_callback_info info) {
 } // namespace
 
 void RegisterUsbDacExports(napi_env env, napi_value exports) {
+    napi_add_env_cleanup_hook(env, ShutdownSysVolMonitor, nullptr);
     auto reg = [&](const char* name, napi_callback cb) {
         napi_value fn = nullptr;
         napi_create_function(env, name, NAPI_AUTO_LENGTH, cb, nullptr, &fn);

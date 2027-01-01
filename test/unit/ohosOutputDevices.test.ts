@@ -74,4 +74,14 @@ describe('HarmonyOS output device filtering', () => {
             type: 7, typeName: '音频输出', name: 'BT', displayName: 'BT', maxSampleRate: 16000, preferred: false,
         })).not.toContain('蓝牙通话');
     });
+
+    it('restricts USB direct hijack to auto or USB device selections', () => {
+        expect(ohosMpv.wantsUsbDirect('auto')).toBe(true);
+        expect(ohosMpv.wantsUsbDirect('usb-uac2/L&P-W2')).toBe(true);
+        expect(ohosMpv.wantsUsbDirect('ohaudio/type:22/dac')).toBe(true);
+        expect(ohosMpv.wantsUsbDirect('ohaudio/type:25/dac')).toBe(true);
+        expect(ohosMpv.wantsUsbDirect('ohaudio/type:2/default')).toBe(false);
+        expect(ohosMpv.wantsUsbDirect('ohaudio/type:8/xm5')).toBe(false);
+        expect(ohosMpv.wantsUsbDirect('ohaudio/type:31/freebuds')).toBe(false);
+    });
 });

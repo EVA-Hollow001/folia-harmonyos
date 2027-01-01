@@ -66,6 +66,28 @@ export const loadSourceSpec = (attempt: number, source: HifiTrackSource) => {
         useHifiTrackStore.setState({ sourceSpec: navidromeSourceSpec(source.carrier.navidromeData) });
         return;
     }
+    const id = String(source.localSong.id || '');
+    if (source.file.size <= 0 && id.startsWith('mobile-local:') && typeof window !== 'undefined') {
+        const bridge = (window as unknown as {
+            foliaMobile?: { readLocalAudioSlice?: (trackId: string, offset?: number, length?: number) => Promise<string | null> };
+        }).foliaMobile;
+        if (bridge?.readLocalAudioSlice) {
+            void bridge.readLocalAudioSlice(id.slice('mobile-local:'.length), 0, 262144)
+                .then((b64) => {
+                    if (!b64) return source.file;
+                    const bin = atob(b64.replace(/\s+/g, ''));
+                    const bytes = new Uint8Array(bin.length);
+                    for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+                    return new Blob([bytes], { type: source.localSong.mimeType || 'application/octet-stream' });
+                })
+                .catch(() => source.file)
+                .then((blob) => readLocalSourceSpec(blob, source.localSong.fileName))
+                .then((sourceSpec) => {
+                    if (isCurrentHifiAttempt(attempt)) useHifiTrackStore.setState({ sourceSpec });
+                });
+            return;
+        }
+    }
     void readLocalSourceSpec(source.file, source.localSong.fileName).then((sourceSpec) => {
         if (isCurrentHifiAttempt(attempt)) useHifiTrackStore.setState({ sourceSpec });
     });

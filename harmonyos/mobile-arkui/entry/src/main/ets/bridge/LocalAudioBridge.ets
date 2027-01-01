@@ -68,14 +68,34 @@ function guessAudioMime(name: string): string {
 }
 
 function fileNameFromUri(uri: string): string {
-  let decoded = uri;
+  const hashIdx = uri.indexOf('#');
+  let clean = hashIdx >= 0 ? uri.substring(0, hashIdx) : uri;
+  const qIdx = clean.indexOf('?');
+  if (qIdx >= 0) clean = clean.substring(0, qIdx);
+  let decoded = clean;
   try {
-    decoded = decodeURIComponent(uri);
+    decoded = decodeURIComponent(clean);
   } catch {
-    decoded = uri;
+    decoded = clean;
   }
   const slash = decoded.lastIndexOf('/');
   return slash >= 0 ? decoded.substring(slash + 1) : decoded;
+}
+
+function sanitizeAudioExt(fileName: string): string {
+  const dot = fileName.lastIndexOf('.');
+  if (dot < 0) return '.mp3';
+  const ext = fileName.substring(dot).toLowerCase();
+  return /^\.[a-z0-9]{1,8}$/.test(ext) ? ext : '.mp3';
+}
+
+function simpleHashUri(input: string): string {
+  let h = 2166136261;
+  for (let i = 0; i < input.length; i++) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(16).padStart(8, '0');
 }
 
 export class LocalAudioBridge {
@@ -165,8 +185,8 @@ export class LocalAudioBridge {
     }
   }
 
-  private async tryPersistUriPermission(uris: string[]): Promise<void> {
-    if (uris.length === 0) return;
+  private async tryPersistUriPermission(uris: string[]): Promise<boolean> {
+    if (uris.length === 0) return false;
     try {
       const policies: Array<fileShare.PolicyInfo> = [];
       for (let i = 0; i < uris.length; i++) {
@@ -176,8 +196,9 @@ export class LocalAudioBridge {
         });
       }
       await fileShare.persistPermission(policies);
+      return true;
     } catch {
-      // Optional ACL: gracefully degrade to session-scoped URI access
+      return false;
     }
   }
 
@@ -226,12 +247,92 @@ export class LocalAudioBridge {
     }
   }
 
+  private copyExternalToSandbox(srcUri: string, fileName: string, srcSize: number): string | null {
+    if (!this.context) return null;
+    const extDir = `${this.context.filesDir}/external_audio`;
+    try {
+      if (!fs.accessSync(extDir)) {
+        fs.mkdirSync(extDir);
+      }
+    } catch {
+      try { fs.mkdirSync(extDir); } catch { return null; }
+    }
+    const ext = sanitizeAudioExt(fileName);
+    const destName = `ext_${simpleHashUri(srcUri)}_${srcSize}${ext}`;
+    const destPath = `${extDir}/${destName}`;
+    try {
+      if (fs.accessSync(destPath)) {
+        const st = fs.statSync(destPath);
+        if (st.size > 0 && (srcSize <= 0 || st.size === srcSize)) {
+          return fileUri.getUriFromPath(destPath);
+        }
+      }
+    } catch {
+      // copy needed
+    }
+    const partPath = `${destPath}.part`;
+    let src: fs.File | null = null;
+    let dst: fs.File | null = null;
+    try {
+      src = fs.openSync(srcUri, fs.OpenMode.READ_ONLY);
+      dst = fs.openSync(partPath, fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.WRITE_ONLY);
+      const buf = new ArrayBuffer(256 * 1024);
+      let n = fs.readSync(src.fd, buf);
+      while (n > 0) {
+        fs.writeSync(dst.fd, buf, { length: n });
+        n = fs.readSync(src.fd, buf);
+      }
+      fs.closeSync(dst);
+      dst = null;
+      fs.renameSync(partPath, destPath);
+      this.pruneExternalAudioDir(extDir, destName);
+      return fileUri.getUriFromPath(destPath);
+    } catch (err) {
+      if (dst) { try { fs.closeSync(dst); } catch { /* ignore */ } dst = null; }
+      try { if (fs.accessSync(partPath)) fs.unlinkSync(partPath); } catch { /* ignore */ }
+      const e = err as BusinessError;
+      console.warn(`[FoliaLocalAudio] copyExternalToSandbox failed: ${e?.code} ${e?.message}`);
+      return null;
+    } finally {
+      if (src) { try { fs.closeSync(src); } catch { /* ignore */ } }
+      if (dst) { try { fs.closeSync(dst); } catch { /* ignore */ } }
+    }
+  }
+
+  private pruneExternalAudioDir(extDir: string, keepFileName: string): void {
+    try {
+      const names = fs.listFileSync(extDir);
+      const others: CacheFileEntry[] = [];
+      let totalBytes = 0;
+      for (let i = 0; i < names.length; i++) {
+        const name = names[i];
+        const full = `${extDir}/${name}`;
+        try {
+          const st = fs.statSync(full);
+          if (name === keepFileName) {
+            totalBytes += st.size;
+          } else {
+            others.push({ path: full, size: st.size, mtime: st.mtime });
+          }
+        } catch { /* ignore */ }
+      }
+      others.sort((a: CacheFileEntry, b: CacheFileEntry) => b.mtime - a.mtime);
+      for (let i = 0; i < others.length; i++) {
+        if (i < 10 && totalBytes + others[i].size <= 400 * 1024 * 1024) {
+          totalBytes += others[i].size;
+        } else {
+          try { fs.unlinkSync(others[i].path); } catch { /* ignore */ }
+        }
+      }
+    } catch { /* ignore */ }
+  }
+
   async importExternalAudioUri(rawUri: string): Promise<PickedAudioItem | null> {
     const uri = rawUri.trim();
     if (uri.length === 0 || !uri.toLowerCase().startsWith('file://')) {
       return null;
     }
-    await this.tryPersistUriPermission([uri]);
+    const persisted = await this.tryPersistUriPermission([uri]);
     let size = 0;
     let f: fs.File | null = null;
     try {
@@ -247,18 +348,32 @@ export class LocalAudioBridge {
         try { fs.closeSync(f); } catch { /* ignore */ }
       }
     }
+    const name = fileNameFromUri(uri);
+    let storedUri = uri;
+    if (!persisted || uri.toLowerCase().startsWith('file://media/')) {
+      const copiedUri = this.copyExternalToSandbox(uri, name, size);
+      if (copiedUri) {
+        storedUri = copiedUri;
+      }
+    }
     let existing: PickedAudioItem | null = null;
     this.entries.forEach((v: PickedAudioItem) => {
-      if (!existing && v.uri === uri) {
+      if (!existing && (v.uri === storedUri || v.uri === uri)) {
         existing = v;
       }
     });
     if (existing !== null) {
       const found = existing as PickedAudioItem;
+      let dirty = false;
       if (size > 0 && found.size !== size) {
         found.size = size;
-        await this.saveRegistry();
+        dirty = true;
       }
+      if (found.uri !== storedUri) {
+        found.uri = storedUri;
+        dirty = true;
+      }
+      if (dirty) await this.saveRegistry();
       console.info(`[FoliaLocalAudio] reused external uri -> ${found.id} (${found.name}, ${found.size}B)`);
       return found;
     }
@@ -266,11 +381,10 @@ export class LocalAudioBridge {
     this.entries.forEach((v: PickedAudioItem) => {
       existingUris.add(v.uri);
     });
-    const name = fileNameFromUri(uri);
-    const item = this.registerUriIfNew(uri, name, size, existingUris);
+    const item = this.registerUriIfNew(storedUri, name, size, existingUris);
     if (!item) return null;
     await this.saveRegistry();
-    console.info(`[FoliaLocalAudio] imported external uri -> ${item.id} (${item.name}, ${item.size}B)`);
+    console.info(`[FoliaLocalAudio] imported external uri -> ${item.id} (${item.name}, ${item.size}B persisted=${persisted})`);
     return item;
   }
 
@@ -483,14 +597,29 @@ export class LocalAudioBridge {
   copyToPlayablePath(id: string): string | null {
     const item = this.entries.get(id);
     if (!item || !this.context) return null;
-    const dot = item.name.lastIndexOf('.');
-    const ext = dot >= 0 ? item.name.substring(dot).toLowerCase() : '.mp3';
+    const ext = sanitizeAudioExt(item.name);
     const fileName = `hifi_local_${id}${ext}`;
     const dest = `${this.context.cacheDir}/${fileName}`;
+    let srcSize = item.size;
+    let srcMtime = 0;
+    let srcProbe: fs.File | null = null;
+    try {
+      srcProbe = fs.openSync(item.uri, fs.OpenMode.READ_ONLY);
+      const srcStat = fs.statSync(srcProbe.fd);
+      srcSize = srcStat.size;
+      srcMtime = srcStat.mtime;
+      if (srcSize > 0 && item.size !== srcSize) {
+        item.size = srcSize;
+      }
+    } catch {
+      srcProbe = null;
+    } finally {
+      if (srcProbe) { try { fs.closeSync(srcProbe); } catch { /* ignore */ } }
+    }
     try {
       if (fs.accessSync(dest)) {
         const st = fs.statSync(dest);
-        if (st.size > 0 && (item.size <= 0 || st.size === item.size)) {
+        if (st.size > 0 && srcSize > 0 && st.size === srcSize && (srcMtime <= 0 || st.mtime >= srcMtime)) {
           this.pruneHifiLocalCache(fileName);
           return dest;
         }
@@ -541,10 +670,13 @@ export class LocalAudioBridge {
     try {
       file = fs.openSync(item.uri, fs.OpenMode.READ_ONLY);
       const stat = fs.statSync(file.fd);
-      if (item.size <= 0 && stat.size > 0) {
+      if (stat.size > 0 && item.size !== stat.size) {
         item.size = stat.size;
       }
-      const safeStart = Math.max(0, Math.min(start, Math.max(0, stat.size - 1)));
+      if (stat.size <= 0 || start >= stat.size) {
+        return new ArrayBuffer(0);
+      }
+      const safeStart = Math.max(0, start);
       const safeEnd = endInclusive >= safeStart ? Math.min(endInclusive, stat.size - 1) : stat.size - 1;
       const length = Math.max(0, safeEnd - safeStart + 1);
       if (length <= 0) return new ArrayBuffer(0);

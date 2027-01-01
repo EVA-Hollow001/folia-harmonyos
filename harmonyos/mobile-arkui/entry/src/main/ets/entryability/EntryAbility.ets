@@ -1,4 +1,5 @@
 import { AbilityConstant, Configuration, ConfigurationConstant, UIAbility, Want } from '@kit.AbilityKit';
+import { fileUri } from '@kit.CoreFileKit';
 import { KeyboardAvoidMode, window } from '@kit.ArkUI';
 import { BusinessError } from '@kit.BasicServicesKit';
 
@@ -53,11 +54,11 @@ export default class EntryAbility extends UIAbility {
     for (let i = 0; i < pairs.length; i++) {
       const part = pairs[i];
       if (part.startsWith(prefix)) {
-        const rawVal = part.substring(prefix.length).replace(/\+/g, ' ');
+        const rawVal = part.substring(prefix.length);
         try {
           return decodeURIComponent(rawVal).trim();
         } catch {
-          return rawVal.trim();
+          return rawVal.replace(/\+/g, ' ').trim();
         }
       }
     }
@@ -76,7 +77,14 @@ export default class EntryAbility extends UIAbility {
         if (qUri.toLowerCase().startsWith('file://')) {
           return qUri;
         }
-        return '';
+        if (qUri.startsWith('/')) {
+          try {
+            return fileUri.getUriFromPath(qUri);
+          } catch {
+            return `file://${qUri}`;
+          }
+        }
+        // Do not return early: allow fallback to want.parameters (ability.params.stream / ohos.aafwk.param.uri)
       }
     }
     const params = want.parameters;

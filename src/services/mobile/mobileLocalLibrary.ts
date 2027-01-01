@@ -69,7 +69,7 @@ interface ParsedMobileMeta {
     replayGainAlbumPeak?: number;
     localCoverAssetId?: string;
     localCoverSource?: 'embedded';
-    importedMetadata?: LocalSong['importedMetadata'];
+    importedMetadata: LocalSong['importedMetadata'];
 }
 
 async function readMetadataForPickedItem(item: MobilePickedAudioItem): Promise<ParsedMobileMeta> {
@@ -80,6 +80,12 @@ async function readMetadataForPickedItem(item: MobilePickedAudioItem): Promise<P
         album: '手机本地音乐',
         duration: 0,
         bitrate: 0,
+        importedMetadata: buildImportedMetadataSnapshot({
+            fileName: item.name,
+            fallbackTitle: fallback.title,
+            fallbackArtist: fallback.artist,
+            embeddedAlbum: '手机本地音乐',
+        }),
     };
 
     const parseSliceBytes = async (sliceBytes: Uint8Array) => {
@@ -188,7 +194,12 @@ async function indexPickedAudioItems(items: MobilePickedAudioItem[]): Promise<Lo
             replayGainAlbumPeak: meta.replayGainAlbumPeak ?? prev?.replayGainAlbumPeak,
             localCoverAssetId: keepExistingCover ? prev!.localCoverAssetId : (meta.localCoverAssetId ?? prev?.localCoverAssetId),
             localCoverSource: keepExistingCover ? prev!.localCoverSource : (meta.localCoverSource ?? prev?.localCoverSource),
-            importedMetadata: meta.importedMetadata ?? prev?.importedMetadata,
+            importedMetadata: meta.importedMetadata ?? prev?.importedMetadata ?? buildImportedMetadataSnapshot({
+                fileName: item.name,
+                fallbackTitle: meta.title || item.name,
+                fallbackArtist: meta.artist || '未知艺术家',
+                embeddedAlbum: meta.album || '手机本地音乐',
+            }),
             addedAt: prev?.addedAt ?? now,
             source: 'local',
         } as unknown as LocalSong);

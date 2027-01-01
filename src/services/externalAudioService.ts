@@ -3,7 +3,7 @@
 // 约束：不依赖 src/stores。
 
 import type { LocalSong } from '../types';
-import { getLocalSongs, saveLocalSongs } from './db';
+import { deleteLocalSongs, getLocalSongs, saveLocalSongs } from './db';
 import { notifyLocalMusicUpdated } from './localMusicEvents';
 import { parseEmbeddedMetadataAsync } from '../utils/localMetadataWorkerClient';
 import { stageLocalCoverAsset } from './localCoverAssetService';
@@ -26,6 +26,7 @@ export interface ExternalAudioOpenPayload {
 
 const EMBEDDED_COVER_EXT_RE = /\.(mp3|flac|m4a|mp4|aac|ogg|opus)$/i;
 const electronExternalUrlBySongId = new Map<string, string>();
+let initialPendingPromise: Promise<{ platform: 'mobile' | 'electron'; payload: ExternalAudioOpenPayload } | null> | null = null;
 
 function parseTitleArtist(fileName: string): { title: string; artist: string } {
     const clean = fileName.replace(/\.[a-z0-9]{2,5}$/i, '').trim();
@@ -37,6 +38,15 @@ function parseTitleArtist(fileName: string): { title: string; artist: string } {
         };
     }
     return { title: clean || fileName, artist: '未知艺术家' };
+}
+
+export function buildFallbackImportedMetadata(fileName: string, title: string, artist: string, album: string): LocalSong['importedMetadata'] {
+    return buildImportedMetadataSnapshot({
+        fileName,
+        fallbackTitle: title,
+        fallbackArtist: artist,
+        embeddedAlbum: album,
+    });
 }
 
 export function parseExternalAudioPayload(raw: unknown): ExternalAudioOpenPayload | null {
@@ -71,17 +81,93 @@ export function parseExternalAudioPayload(raw: unknown): ExternalAudioOpenPayloa
 
 export function resolveElectronExternalAudioUrl(song: Pick<LocalSong, 'id' | 'filePath'>): string | null {
     const id = String(song.id || '');
+    return electronExternalUrlBySongId.get(id) ?? null;
+}
+
+export async function resolveLiveElectronExternalAudioUrl(song: Pick<LocalSong, 'id' | 'filePath'>): Promise<string | null> {
+    const id = String(song.id || '');
+    if (!id.startsWith('electron-ext:')) return null;
     const remembered = electronExternalUrlBySongId.get(id);
     if (remembered) return remembered;
-    const fp = String(song.filePath || '');
-    if (id.startsWith('electron-ext:') && fp.startsWith('http://127.0.0.1:')) {
-        return fp;
+    const getter = typeof window !== 'undefined' ? window.electron?.externalAudio?.getUrl : undefined;
+    if (!getter) return null;
+    const rawId = id.slice('electron-ext:'.length);
+    if (!rawId) return null;
+    try {
+        const liveUrl = await getter(rawId);
+        if (typeof liveUrl === 'string' && liveUrl.startsWith('http://127.0.0.1:')) {
+            electronExternalUrlBySongId.set(id, liveUrl);
+            return liveUrl;
+        }
+    } catch {
+        // ignore
     }
     return null;
 }
 
+export function forgetElectronExternalAudioUrl(songId: string): void {
+    electronExternalUrlBySongId.delete(songId);
+}
+
+export async function pruneStaleElectronExternalSongs(): Promise<void> {
+    const getter = typeof window !== 'undefined' ? window.electron?.externalAudio?.getUrl : undefined;
+    if (!getter) return;
+    try {
+        const songs = await getLocalSongs();
+        const extSongs = songs.filter((s) => String(s.id || '').startsWith('electron-ext:'));
+        if (extSongs.length === 0) return;
+        const staleIds: string[] = [];
+        for (const s of extSongs) {
+            const liveUrl = await resolveLiveElectronExternalAudioUrl(s);
+            if (!liveUrl) {
+                staleIds.push(s.id);
+                electronExternalUrlBySongId.delete(s.id);
+            }
+        }
+        if (staleIds.length > 0) {
+            await deleteLocalSongs(staleIds);
+            notifyLocalMusicUpdated();
+        }
+    } catch {
+        // ignore startup prune errors
+    }
+}
+
+/** StrictMode-safe idempotent cold-start pending intent fetch. */
+export function consumeInitialExternalAudio(
+    isMobile: boolean,
+): Promise<{ platform: 'mobile' | 'electron'; payload: ExternalAudioOpenPayload } | null> {
+    if (initialPendingPromise) return initialPendingPromise;
+    initialPendingPromise = (async () => {
+        if (isMobile) {
+            const mobileApi = typeof window !== 'undefined'
+                ? (window as unknown as { foliaMobile?: { consumePendingExternalAudio?: () => Promise<unknown> } }).foliaMobile
+                : undefined;
+            if (!mobileApi?.consumePendingExternalAudio) return null;
+            try {
+                const raw = await mobileApi.consumePendingExternalAudio();
+                const payload = parseExternalAudioPayload(raw);
+                return payload ? { platform: 'mobile', payload } : null;
+            } catch {
+                return null;
+            }
+        }
+        const electronApi = typeof window !== 'undefined' ? window.electron?.externalAudio : undefined;
+        if (!electronApi?.consumePending) return null;
+        try {
+            const raw = await electronApi.consumePending();
+            const payload = parseExternalAudioPayload(raw);
+            return payload ? { platform: 'electron', payload } : null;
+        } catch {
+            return null;
+        }
+    })();
+    return initialPendingPromise;
+}
+
 export function __resetElectronExternalAudioUrlCacheForTests(): void {
     electronExternalUrlBySongId.clear();
+    initialPendingPromise = null;
 }
 
 interface ParsedExternalMeta {
@@ -99,7 +185,7 @@ interface ParsedExternalMeta {
     replayGainAlbumPeak?: number;
     localCoverAssetId?: string;
     localCoverSource?: 'embedded';
-    importedMetadata?: LocalSong['importedMetadata'];
+    importedMetadata: LocalSong['importedMetadata'];
 }
 
 function toExactArrayBuffer(bytes: Uint8Array): ArrayBuffer {
@@ -114,6 +200,7 @@ async function readMetadataForElectronItem(item: ElectronExternalAudioItem): Pro
         album: '外部打开的音频',
         duration: 0,
         bitrate: 0,
+        importedMetadata: buildFallbackImportedMetadata(item.name, fallback.title, fallback.artist, '外部打开的音频'),
     };
 
     const reader = typeof window !== 'undefined' ? window.electron?.externalAudio?.readRange : undefined;
@@ -182,7 +269,11 @@ export async function indexElectronExternalAudioItem(item: ElectronExternalAudio
     electronExternalUrlBySongId.set(songId, item.url);
 
     const existingSongs = await getLocalSongs();
-    const prev = existingSongs.find((s) => s.id === songId);
+    const rawPrev = existingSongs.find((s) => s.id === songId);
+    // Only merge with previous record if it refers to the same file (guards against legacy colliding IDs)
+    const prev = rawPrev && rawPrev.fileName === item.name && (!rawPrev.fileSize || !item.size || rawPrev.fileSize === item.size)
+        ? rawPrev
+        : undefined;
     const meta = await readMetadataForElectronItem(item);
     const now = Date.now();
     const keepCustomTitle = Boolean(prev && prev.titleOrigin && prev.titleOrigin !== 'import');
@@ -212,7 +303,7 @@ export async function indexElectronExternalAudioItem(item: ElectronExternalAudio
         replayGainAlbumPeak: meta.replayGainAlbumPeak ?? prev?.replayGainAlbumPeak,
         localCoverAssetId: keepExistingCover ? prev!.localCoverAssetId : (meta.localCoverAssetId ?? prev?.localCoverAssetId),
         localCoverSource: keepExistingCover ? prev!.localCoverSource : (meta.localCoverSource ?? prev?.localCoverSource),
-        importedMetadata: meta.importedMetadata ?? prev?.importedMetadata,
+        importedMetadata: meta.importedMetadata ?? prev?.importedMetadata ?? buildFallbackImportedMetadata(item.name, meta.title, meta.artist, meta.album),
         addedAt: prev?.addedAt ?? now,
         source: 'local',
     } as unknown as LocalSong;

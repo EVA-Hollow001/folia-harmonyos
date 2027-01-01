@@ -105,39 +105,58 @@ export function useHifiPlaybackBridge({
     const usbDirectModeEnabled = useUsbHwVolumeStore(state => state.directModeEnabled);
     const loopFile = effectiveLoopMode === 'one';
 
+    const acYieldedForWebRef = useRef(false);
+    const acOpSeqRef = useRef(0);
+    const acOpInFlightRef = useRef(false);
+    const usbPollActiveRef = useRef(usbHwActive || usbDirectModeEnabled);
+    usbPollActiveRef.current = usbHwActive || usbDirectModeEnabled;
+
     // 鸿蒙 USB DAC 状态轮询：实时感知 AudioControl 独占接管状态（acClaimed），驱动比特完美硬件音量解锁。
     useEffect(() => {
         if (!isOhosUsbDacHost()) return;
         let cancelled = false;
+        let pollInFlight = false;
+        let timer = 0;
         const pollUsb = async () => {
-            const res = await invokeOhosUsbDac<{
-                ok?: boolean;
-                status?: {
-                    open?: boolean;
-                    acClaimed?: boolean;
-                    hasFeatureUnit?: boolean;
-                    directModeEnabled?: boolean;
-                    deviceName?: string;
-                    volCurDb?: number;
-                    volCurRc?: number;
-                };
-            }>('usbDacList');
-            if (cancelled || !res?.status) return;
-            const st = res.status;
-            const db = typeof st.volCurRc === 'number' && st.volCurRc >= 0 && typeof st.volCurDb === 'number'
-                ? st.volCurDb
-                : null;
-            useUsbHwVolumeStore.getState().setUsbHwStatus({
-                active: Boolean(st.open && st.acClaimed && st.hasFeatureUnit),
-                acClaimed: Boolean(st.acClaimed),
-                directModeEnabled: Boolean(st.directModeEnabled),
-                deviceName: String(st.deviceName || ''),
-                volCurDb: db,
-            });
+            if (cancelled || pollInFlight || acOpInFlightRef.current) return;
+            pollInFlight = true;
+            try {
+                const res = await invokeOhosUsbDac<{
+                    ok?: boolean;
+                    status?: {
+                        open?: boolean;
+                        acClaimed?: boolean;
+                        hasFeatureUnit?: boolean;
+                        directModeEnabled?: boolean;
+                        deviceName?: string;
+                        volCurDb?: number;
+                        volCurRc?: number;
+                    };
+                }>('usbDacList');
+                if (cancelled || acOpInFlightRef.current || !res?.status) return;
+                const st = res.status;
+                const db = typeof st.volCurRc === 'number' && st.volCurRc >= 0 && typeof st.volCurDb === 'number'
+                    ? st.volCurDb
+                    : null;
+                useUsbHwVolumeStore.getState().setUsbHwStatus({
+                    active: Boolean(st.open && st.acClaimed && st.hasFeatureUnit),
+                    acClaimed: Boolean(st.acClaimed),
+                    directModeEnabled: Boolean(st.directModeEnabled),
+                    deviceName: String(st.deviceName || ''),
+                    volCurDb: db,
+                });
+            } finally {
+                pollInFlight = false;
+            }
         };
-        void pollUsb();
-        const pollMs = (usbHwActive || usbDirectModeEnabled) ? 3000 : 8000;
-        const timer = window.setInterval(() => { void pollUsb(); }, pollMs);
+        const scheduleNext = () => {
+            if (cancelled) return;
+            const pollMs = usbPollActiveRef.current ? 3000 : 8000;
+            timer = window.setTimeout(() => {
+                void pollUsb().finally(scheduleNext);
+            }, pollMs);
+        };
+        void pollUsb().finally(scheduleNext);
         const mobileOn = (window as unknown as {
             foliaMobile?: { on?: (name: string, fn: (data?: unknown) => void) => () => void };
         }).foliaMobile?.on;
@@ -146,17 +165,12 @@ export function useHifiPlaybackBridge({
             : undefined;
         return () => {
             cancelled = true;
-            window.clearInterval(timer);
+            if (timer) window.clearTimeout(timer);
             if (typeof offAc === 'function') offAc();
         };
-    }, [usbDirectModeEnabled, usbHwActive]);
+    }, []);
 
-    // 鸿蒙 USB 独占与在线 Web Audio 路由共存：
-    // 在线音源（QQ/LX/B站/网易云等）走 playbackRoute === 'web' (ohaudio)。若此时仍占着 AC 接口，
-    // 内核驱动无法挂载 W2-ACG 会导致声音从扬声器外放；播放/暂停/载入 Web 曲目期间保持释放 AC（避免切歌瞬态抖动），
-    // 切回 HiFi 或停止后重新接管。
-    const acYieldedForWebRef = useRef(false);
-    const acOpSeqRef = useRef(0);
+    // 鸿蒙 USB 独占与在线 Web Audio 路由共存
     useEffect(() => {
         if (!isOhosUsbDacHost() || !usbDirectModeEnabled) {
             acYieldedForWebRef.current = false;
@@ -166,6 +180,7 @@ export function useHifiPlaybackBridge({
             && (playerState === PlayerState.PLAYING || playerState === PlayerState.PAUSED || isLoadingToPlay);
         if (isWebSessionActive && !acYieldedForWebRef.current) {
             acYieldedForWebRef.current = true;
+            acOpInFlightRef.current = true;
             const mySeq = ++acOpSeqRef.current;
             useUsbHwVolumeStore.getState().setUsbHwStatus({ active: false, acClaimed: false });
             void invokeOhosUsbDac<{ ok?: boolean; acClaimed?: boolean }>('usbDacClaimAudioControl', { claim: false, forWeb: true })
@@ -175,36 +190,61 @@ export function useHifiPlaybackBridge({
                         active: false,
                         acClaimed: Boolean(res.acClaimed),
                     });
+                })
+                .finally(() => {
+                    if (mySeq === acOpSeqRef.current) acOpInFlightRef.current = false;
                 });
         } else if (!isWebSessionActive && acYieldedForWebRef.current) {
-            acYieldedForWebRef.current = false;
             const mySeq = ++acOpSeqRef.current;
-            void invokeOhosUsbDac<{ ok?: boolean; acClaimed?: boolean }>('usbDacClaimAudioControl', { claim: true, forWeb: false })
-                .then((res) => {
-                    if (mySeq !== acOpSeqRef.current || !res?.acClaimed) return;
-                    void invokeOhosUsbDac<{
-                        status?: {
-                            open?: boolean;
-                            acClaimed?: boolean;
-                            hasFeatureUnit?: boolean;
-                            directModeEnabled?: boolean;
-                            deviceName?: string;
-                            volCurDb?: number;
-                            volCurRc?: number;
-                        };
-                    }>('usbDacList').then((listRes) => {
+            acOpInFlightRef.current = true;
+            let retryTimer = 0;
+            const attemptReclaim = (attempt: number) => {
+                if (mySeq !== acOpSeqRef.current) return;
+                void invokeOhosUsbDac<{ ok?: boolean; acClaimed?: boolean }>('usbDacClaimAudioControl', { claim: true, forWeb: false })
+                    .then((res) => {
                         if (mySeq !== acOpSeqRef.current) return;
-                        const st = listRes?.status;
-                        if (!st) return;
-                        useUsbHwVolumeStore.getState().setUsbHwStatus({
-                            active: Boolean(st.open && st.acClaimed && st.hasFeatureUnit),
-                            acClaimed: Boolean(st.acClaimed),
-                            directModeEnabled: Boolean(st.directModeEnabled),
-                            deviceName: String(st.deviceName || ''),
-                            volCurDb: typeof st.volCurRc === 'number' && st.volCurRc >= 0 && typeof st.volCurDb === 'number' ? st.volCurDb : null,
+                        if (!res?.acClaimed) {
+                            if (attempt < 2) {
+                                retryTimer = window.setTimeout(() => attemptReclaim(attempt + 1), attempt === 0 ? 350 : 800);
+                            } else {
+                                acOpInFlightRef.current = false;
+                            }
+                            return;
+                        }
+                        acYieldedForWebRef.current = false;
+                        void invokeOhosUsbDac<{
+                            status?: {
+                                open?: boolean;
+                                acClaimed?: boolean;
+                                hasFeatureUnit?: boolean;
+                                directModeEnabled?: boolean;
+                                deviceName?: string;
+                                volCurDb?: number;
+                                volCurRc?: number;
+                            };
+                        }>('usbDacList').then((listRes) => {
+                            if (mySeq !== acOpSeqRef.current) return;
+                            const st = listRes?.status;
+                            if (!st) return;
+                            useUsbHwVolumeStore.getState().setUsbHwStatus({
+                                active: Boolean(st.open && st.acClaimed && st.hasFeatureUnit),
+                                acClaimed: Boolean(st.acClaimed),
+                                directModeEnabled: Boolean(st.directModeEnabled),
+                                deviceName: String(st.deviceName || ''),
+                                volCurDb: typeof st.volCurRc === 'number' && st.volCurRc >= 0 && typeof st.volCurDb === 'number' ? st.volCurDb : null,
+                            });
+                        }).finally(() => {
+                            if (mySeq === acOpSeqRef.current) acOpInFlightRef.current = false;
                         });
+                    })
+                    .catch(() => {
+                        if (mySeq === acOpSeqRef.current) acOpInFlightRef.current = false;
                     });
-                });
+            };
+            attemptReclaim(0);
+            return () => {
+                if (retryTimer) window.clearTimeout(retryTimer);
+            };
         }
     }, [isLoadingToPlay, playbackRoute, playerState, usbDirectModeEnabled]);
 
@@ -427,7 +467,9 @@ export function useHifiPlaybackBridge({
         // 关掉 HiFi（或 Navidrome 不再走 HiFi）当场生效：这一首挪到 Web 引擎上接着放，路由守卫随之停掉 mpv、放开设备。
         // 不记 forcedWeb：再打开 HiFi，这首歌下次照样走 mpv。
         const unsubscribeSettings = useHifiSettingsStore.subscribe((state, previous) => {
-            if (state.bypassEqualizer !== previous.bypassEqualizer) {
+            if (state.bypassEqualizer !== previous.bypassEqualizer
+                || (!previous.enabled && state.enabled)
+                || (!previous.navidrome && state.navidrome)) {
                 reconcileEqualizerRoute();
                 return;
             }

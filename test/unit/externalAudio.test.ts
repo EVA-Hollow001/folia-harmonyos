@@ -6,6 +6,7 @@ import { createRequire } from 'node:module';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
     __resetElectronExternalAudioUrlCacheForTests,
+    buildFallbackImportedMetadata,
     parseExternalAudioPayload,
     resolveElectronExternalAudioUrl,
 } from '../../src/services/externalAudioService';
@@ -70,6 +71,17 @@ describe('ohos-external-audio helpers', () => {
         const shareCandidates = extAudio.resolveCandidatePaths('file://com.lonx.lyrico.oh/data/test.mp3');
         expect(shareCandidates).toContain('/data/storage/el2/share/r/com.lonx.lyrico.oh/data/test.mp3');
         expect(shareCandidates).toContain('/data/storage/el2/share/rw/com.lonx.lyrico.oh/data/test.mp3');
+
+        const docsCandidates = extAudio.resolveCandidatePaths('file://docs/storage/Users/currentUser/Music/a.flac');
+        expect(docsCandidates).toContain('/data/storage/el2/share/r/docs/storage/Users/currentUser/Music/a.flac');
+        expect(docsCandidates).toContain('/data/storage/el2/share/rw/docs/storage/Users/currentUser/Music/a.flac');
+
+        expect(extAudio.unwrapIncomingTarget('/storage/Users/currentUser/Music/Nocturne in C# Minor.flac')).toEqual({
+            kind: 'audio',
+            target: '/storage/Users/currentUser/Music/Nocturne in C# Minor.flac',
+        });
+        expect(extAudio.makeExternalId('/a/b.flac')).toBe(extAudio.makeExternalId('/a/b.flac'));
+        expect(extAudio.makeExternalId('/a/b.flac')).not.toBe(extAudio.makeExternalId('/a/c.flac'));
     });
 
     it('resolves a readable local audio file and rejects non-audio extensions', () => {
@@ -149,13 +161,17 @@ describe('externalAudioService helpers', () => {
         expect(valid?.seq).toBe('123_1');
         expect(valid?.item.id).toBe('ext_1');
 
+        // No blind fallback to dead persisted loopback URLs when session map is empty
         expect(resolveElectronExternalAudioUrl({
             id: 'electron-ext:ext_1',
             filePath: 'http://127.0.0.1:45678/ext-audio/ext_1?token=abc',
-        })).toBe('http://127.0.0.1:45678/ext-audio/ext_1?token=abc');
+        })).toBeNull();
         expect(resolveElectronExternalAudioUrl({
             id: 'local_123',
             filePath: 'http://127.0.0.1:45678/ext-audio/ext_1?token=abc',
         })).toBeNull();
+
+        const fallbackMeta = buildFallbackImportedMetadata('Artist - Song.flac', 'Song', 'Artist', '外部打开的音频');
+        expect(fallbackMeta.artistNames).toEqual(['Artist']);
     });
 });

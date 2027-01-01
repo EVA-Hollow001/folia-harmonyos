@@ -150,6 +150,10 @@ struct mpv_event_log_message {
     int log_level;
 };
 
+struct mpv_event_start_file {
+    int64_t playlist_entry_id;
+};
+
 struct mpv_event_end_file {
     int reason;
     int error;
@@ -177,6 +181,8 @@ enum mpv_event_id {
     MPV_EVENT_FILE_LOADED = 8,
     MPV_EVENT_IDLE = 11,
     MPV_EVENT_TICK = 14,
+    MPV_EVENT_SEEK = 20,
+    MPV_EVENT_PLAYBACK_RESTART = 21,
     MPV_EVENT_PROPERTY_CHANGE = 22,
 };
 
@@ -471,11 +477,19 @@ void EventLoop(MpvCtx* ctx) {
               << "\",\"text\":\"" << EscapeJson(l->text ? l->text : "") << "\"}";
         } else if (ev->event_id == MPV_EVENT_END_FILE && ev->data) {
             auto* ef = static_cast<mpv_event_end_file*>(ev->data);
-            o << "{\"event\":\"end-file\",\"reason\":" << ef->reason << ",\"error\":" << ef->error << "}";
+            o << "{\"event\":\"end-file\",\"reason\":" << ef->reason
+              << ",\"error\":" << ef->error
+              << ",\"playlist_entry_id\":" << ef->playlist_entry_id << "}";
         } else if (ev->event_id == MPV_EVENT_FILE_LOADED) {
             o << "{\"event\":\"file-loaded\"}";
         } else if (ev->event_id == MPV_EVENT_START_FILE) {
-            o << "{\"event\":\"start-file\"}";
+            int64_t peid = 0;
+            if (ev->data) {
+                peid = static_cast<mpv_event_start_file*>(ev->data)->playlist_entry_id;
+            }
+            o << "{\"event\":\"start-file\",\"playlist_entry_id\":" << peid << "}";
+        } else if (ev->event_id == MPV_EVENT_PLAYBACK_RESTART) {
+            o << "{\"event\":\"playback-restart\"}";
         } else if (ev->event_id == MPV_EVENT_SHUTDOWN) {
             o << "{\"event\":\"shutdown\"}";
             if (ctx->tsfn) {

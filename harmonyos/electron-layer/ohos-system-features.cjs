@@ -77,8 +77,8 @@ function isMainAppWindow(w) {
   if (!w || w.isDestroyed() || !w.webContents || w.webContents.isDestroyed()) return false;
   try {
     const u = w.webContents.getURL() || '';
-    if (u.includes('remote=1') || u.includes('perfCheck=1')) return false;
-    return !u || u.includes('index.html');
+    if (u.includes('remote=1')) return false;
+    return !u || u.includes('index.html') || u.includes('perfCheck=1');
   } catch (_) {
     return false;
   }
@@ -913,6 +913,9 @@ function install() {
     win.on('restore', () => { if (isMainAppWindow(win)) setPowerMode('normal'); });
     win.on('show', () => { if (isMainAppWindow(win)) setPowerMode('normal'); });
     win.on('focus', () => { if (isMainAppWindow(win)) setPowerMode('normal'); });
+    if (win.webContents && !win.webContents.isDestroyed()) {
+      win.webContents.on('did-finish-load', updateEcoForWindows);
+    }
   };
   app.on('browser-window-created', (_ev, win) => attachEcoListeners(win));
   app.whenReady().then(() => {

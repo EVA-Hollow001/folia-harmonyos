@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Cast } from 'lucide-react';
 
 type FoliaMobileApi = {
@@ -68,7 +68,15 @@ type OhosHarmonyCastButtonProps = {
  */
 export const OhosHarmonyCastButton: React.FC<OhosHarmonyCastButtonProps> = ({ isDaylight = false, compact = false }) => {
     const [busy, setBusy] = useState(false);
+    const busyTimerRef = useRef<number | undefined>(undefined);
     const isMobile = isHarmonyMobileRuntime();
+
+    useEffect(() => () => {
+        if (busyTimerRef.current !== undefined) {
+            window.clearTimeout(busyTimerRef.current);
+            busyTimerRef.current = undefined;
+        }
+    }, []);
 
     if (!isOpenHarmonyRuntime()) return null;
 
@@ -81,7 +89,11 @@ export const OhosHarmonyCastButton: React.FC<OhosHarmonyCastButtonProps> = ({ is
                 console.warn('[OhosCast] openCastPicker failed:', err);
             })
             .finally(() => {
-                window.setTimeout(() => setBusy(false), 320);
+                if (busyTimerRef.current !== undefined) window.clearTimeout(busyTimerRef.current);
+                busyTimerRef.current = window.setTimeout(() => {
+                    busyTimerRef.current = undefined;
+                    setBusy(false);
+                }, 320);
             });
     };
 

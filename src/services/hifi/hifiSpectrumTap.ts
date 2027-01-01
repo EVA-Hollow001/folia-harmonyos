@@ -50,8 +50,9 @@ const isExclusiveOutput = () => {
     }
 };
 
+let clearingTap = false;
 const installGestureUnlock = () => {
-    if (gestureHookInstalled || typeof window === 'undefined') return;
+    if (gestureHookInstalled || typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
     gestureHookInstalled = true;
     const onGesture = () => {
         blockedUntil = 0;
@@ -80,7 +81,7 @@ const ensureGraph = (): boolean => {
         el.muted = false;
         el.style.display = 'none';
         el.addEventListener('error', () => {
-            if (!isMobileHost()) return;
+            if (!isMobileHost() || clearingTap) return;
             mobileTapErrorUntil = performance.now() + 30000;
             try {
                 el.pause();
@@ -178,6 +179,20 @@ export const setHifiSpectrumSource = (source: HifiTrackSource) => {
     if (isMobileHost() && lastPaused) {
         pendingMobileSource = source;
         currentIdentity = null;
+        if (objectUrl) {
+            try { URL.revokeObjectURL(objectUrl); } catch { /* noop */ }
+            objectUrl = null;
+        }
+        if (audioEl && audioEl.getAttribute('src')) {
+            clearingTap = true;
+            try {
+                audioEl.pause();
+                audioEl.removeAttribute('src');
+                audioEl.load();
+            } catch { /* noop */ } finally {
+                clearingTap = false;
+            }
+        }
         return;
     }
     pendingMobileSource = null;
@@ -195,11 +210,14 @@ export const clearHifiSpectrumSource = () => {
         objectUrl = null;
     }
     if (!audioEl) return;
+    clearingTap = true;
     try {
         audioEl.pause();
         audioEl.removeAttribute('src');
         audioEl.load();
-    } catch { /* noop */ }
+    } catch { /* noop */ } finally {
+        clearingTap = false;
+    }
 };
 
 export const hasHifiSpectrumPcm = () => !isExclusiveOutput() && Boolean(analyser && audioEl);

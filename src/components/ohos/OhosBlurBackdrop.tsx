@@ -95,11 +95,9 @@ export const OhosBlurBackdrop: React.FC<OhosBlurBackdropProps> = ({ isDaylight }
         const sync = () => setEnabled(readBlurEnabled());
         window.addEventListener('storage', sync);
         window.addEventListener('ohos-blur-changed', sync);
-        const id = window.setInterval(sync, 1200);
         return () => {
             window.removeEventListener('storage', sync);
             window.removeEventListener('ohos-blur-changed', sync);
-            window.clearInterval(id);
         };
     }, []);
 
@@ -112,7 +110,8 @@ export const OhosBlurBackdrop: React.FC<OhosBlurBackdropProps> = ({ isDaylight }
             let url = pickCoverUrlFromDom();
             if (!url && hasDesktopElectron && localCoverFailCountRef.current < 2) {
                 try {
-                    const resp = await fetch('http://127.0.0.1:19761/cover-url');
+                    const srPort = (window as unknown as { __ohosSrPort?: number }).__ohosSrPort || 19761;
+                    const resp = await fetch(`http://127.0.0.1:${srPort}/cover-url`);
                     if (resp.ok) {
                         const data = await resp.json() as { url?: string };
                         if (data?.url) {

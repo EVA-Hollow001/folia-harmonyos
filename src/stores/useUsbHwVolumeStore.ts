@@ -98,6 +98,10 @@ const clearUsbHwVolDedup = () => {
     cancelPendingPreview();
 };
 
+export const resetUsbHwVolumeDedup = (): void => {
+    clearUsbHwVolDedup();
+};
+
 export const noteExternalUsbHwVolume = (volume01: number, muted: boolean): void => {
     cancelPendingPreview();
     const pct = Math.max(0, Math.min(100, Math.round((Number.isFinite(volume01) ? volume01 : 1) * 100)));

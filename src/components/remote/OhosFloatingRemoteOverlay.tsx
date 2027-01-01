@@ -121,7 +121,7 @@ export const OhosFloatingRemoteOverlay: React.FC = () => {
     let activeLyric = '';
     if (snapshot?.lyrics?.lines?.length) {
         const offset = (snapshot.lyricOffsetMs || 0) / 1000;
-        const t = curTime + offset;
+        const t = curTime - offset;
         for (const ln of snapshot.lyrics.lines) {
             if (ln.startTime <= t + 0.08) {
                 if (ln.fullText?.trim()) activeLyric = ln.fullText.trim();

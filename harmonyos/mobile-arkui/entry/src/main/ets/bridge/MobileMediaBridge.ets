@@ -91,14 +91,20 @@ export class MobileMediaBridge {
 
   private saveIndex(): void {
     if (!this.mediaDir) return;
+    const fp = this.indexPath();
+    const tmp = `${fp}.tmp`;
+    let f: fs.File | null = null;
     try {
       const list: MobileMediaEntry[] = [];
       this.entries.forEach((v: MobileMediaEntry) => list.push(v));
-      const f = fs.openSync(this.indexPath(), fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.WRITE_ONLY);
+      f = fs.openSync(tmp, fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.WRITE_ONLY);
       fs.writeSync(f.fd, JSON.stringify(list));
       fs.closeSync(f);
+      f = null;
+      fs.renameSync(tmp, fp);
     } catch {
-      // ignore
+      if (f) { try { fs.closeSync(f); } catch { /* ignore */ } }
+      try { if (fs.accessSync(tmp)) fs.unlinkSync(tmp); } catch { /* ignore */ }
     }
   }
 
@@ -154,6 +160,7 @@ export class MobileMediaBridge {
         } catch (copyErr) {
           const ce = copyErr as BusinessError;
           console.warn(`[FoliaMedia] copy failed: ${ce?.message ?? ''}`);
+          try { if (fs.accessSync(destPath)) fs.unlinkSync(destPath); } catch { /* ignore */ }
           continue;
         } finally {
           if (src) { try { fs.closeSync(src); } catch { /* ignore */ } }
@@ -219,9 +226,18 @@ export class MobileMediaBridge {
       if (safeEnd < safeStart) return new ArrayBuffer(0);
       const len = safeEnd - safeStart + 1;
       const buf = new ArrayBuffer(len);
+      const outBytes = new Uint8Array(buf);
+      const chunk = new ArrayBuffer(Math.min(len, 262144));
       f = fs.openSync(entry.sandboxPath, fs.OpenMode.READ_ONLY);
-      const readLen = fs.readSync(f.fd, buf, { offset: safeStart, length: len });
-      return readLen < len ? buf.slice(0, readLen) : buf;
+      let totalRead = 0;
+      while (totalRead < len) {
+        const toRead = Math.min(len - totalRead, 262144);
+        const n = fs.readSync(f.fd, chunk, { offset: safeStart + totalRead, length: toRead });
+        if (n <= 0) break;
+        outBytes.set(new Uint8Array(chunk, 0, n), totalRead);
+        totalRead += n;
+      }
+      return totalRead < len ? buf.slice(0, totalRead) : buf;
     } catch {
       return null;
     } finally {

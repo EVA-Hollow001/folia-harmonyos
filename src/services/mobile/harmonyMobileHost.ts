@@ -167,6 +167,7 @@ export const hydrateMobileSettingsFromVault = (): Promise<void> => {
     const bridge = getBridge();
     if (!bridge?.vaultGet) return Promise.resolve();
     hydratePromise = (async () => {
+        let hadError = false;
         for (const key of [MOBILE_AI_SETTINGS_KEY, MOBILE_QQ_API_BASE_KEY, MOBILE_KUGOU_API_BASE_KEY]) {
             try {
                 if (!localStorage.getItem(key)) {
@@ -174,9 +175,10 @@ export const hydrateMobileSettingsFromVault = (): Promise<void> => {
                     if (v) localStorage.setItem(key, v);
                 }
             } catch {
-                // ignore
+                hadError = true;
             }
         }
+        if (hadError) hydratePromise = null;
     })();
     return hydratePromise;
 };
@@ -207,6 +209,7 @@ export const mobileGetSettings = async () => {
 };
 
 export const mobileSaveSettings = async (key: string, value: unknown) => {
+    await hydrateMobileSettingsFromVault();
     const s = readStored();
     if (key === 'GEMINI_API_KEY') s.GEMINI_API_KEY = String(value ?? '').trim();
     else if (key === 'OPENAI_API_KEY') {

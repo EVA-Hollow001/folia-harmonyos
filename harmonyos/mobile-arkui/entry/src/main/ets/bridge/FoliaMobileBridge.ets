@@ -178,6 +178,7 @@ export class FoliaMobileBridge {
   private httpBlobs: Map<string, HttpBlobEntry> = new Map<string, HttpBlobEntry>();
   private uploadBlobs: Map<string, HttpBlobEntry> = new Map<string, HttpBlobEntry>();
   private pendingExternalAudio: ExternalAudioOpenEvent | null = null;
+  private inFlightExternalAudio: Promise<ExternalAudioOpenEvent | null> | null = null;
 
   constructor(
     context: common.UIAbilityContext,
@@ -221,12 +222,26 @@ export class FoliaMobileBridge {
   }
 
   async handleExternalAudioUri(uri: string, seq: string): Promise<ExternalAudioOpenEvent | null> {
-    await this.initPromise;
-    const item = await this.localAudio.importExternalAudioUri(uri);
-    if (!item) return null;
-    const ev: ExternalAudioOpenEvent = { seq: seq, item: item };
-    this.pendingExternalAudio = ev;
-    return ev;
+    const task = (async (): Promise<ExternalAudioOpenEvent | null> => {
+      await this.initPromise;
+      const item = await this.localAudio.importExternalAudioUri(uri);
+      if (!item) return null;
+      const ev: ExternalAudioOpenEvent = { seq: seq, item: item };
+      this.pendingExternalAudio = ev;
+      return ev;
+    })();
+    this.inFlightExternalAudio = task;
+    try {
+      return await task;
+    } finally {
+      if (this.inFlightExternalAudio === task) {
+        this.inFlightExternalAudio = null;
+      }
+    }
+  }
+
+  peekPendingExternalAudio(): ExternalAudioOpenEvent | null {
+    return this.pendingExternalAudio;
   }
 
   consumePendingExternalAudio(): ExternalAudioOpenEvent | null {
@@ -304,9 +319,16 @@ export class FoliaMobileBridge {
   private pruneExpiredHttpBlobs(): void {
     const now = Date.now();
     const expired: string[] = [];
+    const aliveHttp: Array<[string, HttpBlobEntry, number]> = [];
+    let totalHttpBytes = 0;
     this.httpBlobs.forEach((entry: HttpBlobEntry, key: string) => {
       if (now - entry.createdAt > HTTP_BLOB_TTL_MS) {
         expired.push(key);
+      } else {
+        let sz = 0;
+        try { sz = fs.statSync(entry.path).size; } catch { expired.push(key); return; }
+        totalHttpBytes += sz;
+        aliveHttp.push([key, entry, sz]);
       }
     });
     for (let i = 0; i < expired.length; i++) {
@@ -316,6 +338,16 @@ export class FoliaMobileBridge {
         try { fs.unlinkSync(entry.path); } catch { /* ignore */ }
       }
       this.httpBlobs.delete(k);
+    }
+    const maxHttpBlobBytes = 128 * 1024 * 1024;
+    if (totalHttpBytes > maxHttpBlobBytes) {
+      aliveHttp.sort((a: [string, HttpBlobEntry, number], b: [string, HttpBlobEntry, number]) => a[1].createdAt - b[1].createdAt);
+      for (let i = 0; i < aliveHttp.length && totalHttpBytes > maxHttpBlobBytes; i++) {
+        const rec = aliveHttp[i];
+        try { fs.unlinkSync(rec[1].path); } catch { /* ignore */ }
+        this.httpBlobs.delete(rec[0]);
+        totalHttpBytes -= rec[2];
+      }
     }
     const expiredUploads: string[] = [];
     this.uploadBlobs.forEach((entry: HttpBlobEntry, key: string) => {
@@ -481,6 +513,8 @@ export class FoliaMobileBridge {
         if (payload.playing === true) {
           this.cancelBgStopTimer();
           await this.bgTask.startAudioPlayback();
+        } else if (payload.playing === false && !this.hifi.isPlaying()) {
+          this.scheduleBgStopIfIdle();
         }
         this.resolveCall(callId, { ok, data: null });
         return;
@@ -539,6 +573,9 @@ export class FoliaMobileBridge {
       }
       if (action === 'consumePendingExternalAudio') {
         await this.initPromise;
+        if (this.inFlightExternalAudio) {
+          try { await this.inFlightExternalAudio; } catch { /* ignore */ }
+        }
         const ev = this.consumePendingExternalAudio();
         this.resolveCall(callId, { ok: true, data: ev ? (ev as Object) : null });
         return;

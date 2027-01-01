@@ -171,21 +171,32 @@ function nodeHttpFetch(urlStr, opts, redirectsLeft) {
       const headers = createSimpleHeaders(res.headers);
       const encoding = String((res.headers && res.headers['content-encoding']) || '').toLowerCase().trim();
       let bodyStream = res;
+      let streamErr = null;
+      let resEnded = false;
       if (status !== 204 && status !== 304 && method !== 'HEAD') {
         let decompressor = null;
         if (encoding === 'gzip' || encoding === 'x-gzip') decompressor = zlib.createGunzip();
         else if (encoding === 'deflate') decompressor = zlib.createInflate();
         else if (encoding === 'br' && typeof zlib.createBrotliDecompress === 'function') decompressor = zlib.createBrotliDecompress();
         if (decompressor) {
-          res.on('error', (err) => decompressor.destroy(err));
+          decompressor.on('error', (err) => {
+            if (!streamErr) streamErr = err;
+          });
+          res.on('error', (err) => {
+            if (!streamErr) streamErr = err;
+            decompressor.destroy(err);
+          });
           res.pipe(decompressor);
           bodyStream = decompressor;
         } else {
-          res.on('error', () => {});
+          res.on('error', (err) => {
+            if (!streamErr) streamErr = err;
+          });
         }
       } else {
         res.on('error', () => {});
       }
+      bodyStream.once('end', () => { resEnded = true; });
 
       let bodyUsed = false;
       let cachedWebBody = null;
@@ -194,11 +205,30 @@ function nodeHttpFetch(urlStr, opts, redirectsLeft) {
           rejBuf(new TypeError('Body has already been consumed.'));
           return;
         }
+        if (streamErr) {
+          bodyUsed = true;
+          rejBuf(streamErr);
+          return;
+        }
         bodyUsed = true;
         const chunks = [];
+        let settled = false;
+        const fail = (err) => {
+          if (settled) return;
+          settled = true;
+          rejBuf(err || new Error('Response stream aborted before end'));
+        };
         bodyStream.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
-        bodyStream.on('end', () => resBuf(Buffer.concat(chunks)));
-        bodyStream.on('error', rejBuf);
+        bodyStream.once('end', () => {
+          resEnded = true;
+          if (settled) return;
+          settled = true;
+          resBuf(Buffer.concat(chunks));
+        });
+        bodyStream.once('error', fail);
+        bodyStream.once('close', () => {
+          if (!resEnded && !settled) fail(streamErr || new Error('Response stream closed prematurely'));
+        });
       });
 
       settleResolve({
@@ -230,6 +260,7 @@ function nodeHttpFetch(urlStr, opts, redirectsLeft) {
     req.setTimeout(30000, () => {
       const err = new Error('nodeHttpFetch timeout (30s)');
       err.code = 'ETIMEDOUT';
+      try { if (resRef) resRef.destroy(err); } catch (_) {}
       req.destroy(err);
       settleReject(err);
     });

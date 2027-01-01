@@ -101,7 +101,10 @@
         probe.src = 'http://127.0.0.1:' + p + '/img-report?msg=init';
       });
     };
-    window.__ohosSrProbePromise = next();
+    window.__ohosSrProbePromise = next().then((p) => {
+      if (!p) window.__ohosSrProbePromise = null;
+      return p;
+    });
     return window.__ohosSrProbePromise;
   }
 
@@ -109,7 +112,7 @@
     const src = img.getAttribute('src') || '';
     if (!src || !/^https?:\/\//i.test(src) || !state.port) return;
     if (src.indexOf('http://127.0.0.1:' + state.port) === 0) return;
-    if (img.dataset.xegDone === src || img.dataset.xegBusy === '1') return;
+    if (img.dataset.xegDone === src || img.dataset.xegFailed === src || img.dataset.xegBusy === '1') return;
     const reqSrc = src;
     img.dataset.xegBusy = '1';
     img.dataset.xegReq = reqSrc;
@@ -124,7 +127,10 @@
       if (!settled) {
         settled = true;
         state.failed++;
-        if (img.dataset.xegReq === reqSrc) img.dataset.xegBusy = '';
+        if (img.dataset.xegReq === reqSrc) {
+          img.dataset.xegBusy = '';
+          img.dataset.xegFailed = reqSrc;
+        }
       }
     }, 15000);
     pre.onload = () => {
@@ -145,7 +151,10 @@
       settled = true;
       clearTimeout(timer);
       state.failed++;
-      if (img.dataset.xegReq === reqSrc) img.dataset.xegBusy = '';
+      if (img.dataset.xegReq === reqSrc) {
+        img.dataset.xegBusy = '';
+        img.dataset.xegFailed = reqSrc;
+      }
     };
     pre.src = srUrl;
   }
@@ -168,6 +177,7 @@
       }
       if (img.dataset.xegBusy === '1') continue;
       if (img.dataset.xegDone && img.dataset.xegDone === cur) continue;
+      if (img.dataset.xegFailed && img.dataset.xegFailed === cur) continue;
       if (!/^https?:\/\//i.test(cur)) continue;
       if ((img.className || '').toString().includes('login-code')) continue;
       const rect = img.getBoundingClientRect();
@@ -231,6 +241,7 @@
           return;
         }
         if (i >= ports.length || hapticPort) {
+          if (!hapticPort) window.__ohosSrProbePromise = null;
           resolve(hapticPort);
           return;
         }
@@ -515,7 +526,7 @@
         d: touchDist(a, b),
         cx: (a.clientX + b.clientX) / 2,
         cy: (a.clientY + b.clientY) / 2,
-        target: document.elementFromPoint((a.clientX + b.clientX) / 2, (a.clientY + b.clientY) / 2) || document.body,
+        target: deepElementFromPoint((a.clientX + b.clientX) / 2, (a.clientY + b.clientY) / 2) || document.body,
       };
       attachPinchMove();
       return;

@@ -65,7 +65,12 @@ function extractQueryParam(rawUrl, key) {
   const prefix = `${key}=`;
   for (const part of query.split('&')) {
     if (part.startsWith(prefix)) {
-      return safeDecode(part.slice(prefix.length).replace(/\+/g, ' ')).trim();
+      const rawVal = part.slice(prefix.length);
+      try {
+        return decodeURIComponent(rawVal).trim();
+      } catch (_) {
+        return safeDecode(rawVal.replace(/\+/g, ' ')).trim();
+      }
     }
   }
   return '';
@@ -99,52 +104,68 @@ function unwrapIncomingTarget(raw) {
   if (lower.startsWith('file://')) {
     return { kind: 'audio', target: trimmed };
   }
-  if (trimmed.startsWith('/') && AUDIO_EXT_RE.test(stripQueryAndHash(trimmed))) {
+  if (trimmed.startsWith('/') && AUDIO_EXT_RE.test(trimmed)) {
     return { kind: 'audio', target: trimmed };
   }
   return null;
 }
 
 function resolveCandidatePaths(rawUriOrPath) {
-  const cleaned = stripQueryAndHash(String(rawUriOrPath || '').trim());
-  if (!cleaned) return [];
+  const rawTrimmed = String(rawUriOrPath || '').trim();
+  if (!rawTrimmed) return [];
   const candidates = [];
   const push = (p) => {
     if (typeof p !== 'string' || !p) return;
     if (!candidates.includes(p)) candidates.push(p);
   };
 
-  const lower = cleaned.toLowerCase();
-  if (lower.startsWith('file://docs/')) {
-    const rel = cleaned.slice('file://docs'.length);
-    push(safeDecode(rel));
-    push(rel);
-  } else if (lower.startsWith('file:///')) {
-    const rel = cleaned.slice('file://'.length);
-    push(safeDecode(rel));
-    push(rel);
-  } else if (lower.startsWith('file://')) {
-    const rest = cleaned.slice('file://'.length);
-    const slashIdx = rest.indexOf('/');
-    if (slashIdx > 0) {
-      const authority = rest.slice(0, slashIdx);
-      const subPath = rest.slice(slashIdx);
-      const decSub = safeDecode(subPath);
-      push(decSub);
-      push(subPath);
-      push(`/data/storage/el2/share/r/${authority}${decSub}`);
-      push(`/data/storage/el2/share/rw/${authority}${decSub}`);
-      push(`/data/storage/el2/share/r/${authority}${subPath}`);
-      push(`/data/storage/el2/share/rw/${authority}${subPath}`);
-    } else {
-      push(safeDecode(rest));
-      push(rest);
+  const addFor = (input) => {
+    const lower = input.toLowerCase();
+    if (lower.startsWith('file://docs/')) {
+      const rel = input.slice('file://docs'.length);
+      const decRel = safeDecode(rel);
+      push(decRel);
+      push(rel);
+      push(`/data/storage/el2/share/r/docs${decRel}`);
+      push(`/data/storage/el2/share/rw/docs${decRel}`);
+      push(`/data/storage/el2/share/r/docs${rel}`);
+      push(`/data/storage/el2/share/rw/docs${rel}`);
+    } else if (lower.startsWith('file:///')) {
+      const rel = input.slice('file://'.length);
+      push(safeDecode(rel));
+      push(rel);
+    } else if (lower.startsWith('file://')) {
+      const rest = input.slice('file://'.length);
+      const slashIdx = rest.indexOf('/');
+      if (slashIdx > 0) {
+        const authority = rest.slice(0, slashIdx);
+        const subPath = rest.slice(slashIdx);
+        const decSub = safeDecode(subPath);
+        push(decSub);
+        push(subPath);
+        push(`/data/storage/el2/share/r/${authority}${decSub}`);
+        push(`/data/storage/el2/share/rw/${authority}${decSub}`);
+        push(`/data/storage/el2/share/r/${authority}${subPath}`);
+        push(`/data/storage/el2/share/rw/${authority}${subPath}`);
+      } else {
+        push(safeDecode(rest));
+        push(rest);
+      }
+    } else if (input.startsWith('/')) {
+      push(input);
+      push(safeDecode(input));
+    } else if (path.isAbsolute(input)) {
+      push(input);
     }
-  } else if (cleaned.startsWith('/')) {
-    push(cleaned);
-    push(safeDecode(cleaned));
-  } else if (path.isAbsolute(cleaned)) {
-    push(cleaned);
+  };
+
+  if (rawTrimmed.toLowerCase().startsWith('file://')) {
+    // Try both unstripped (preserves literal # in filenames) and query/hash-stripped forms
+    addFor(rawTrimmed);
+    const stripped = stripQueryAndHash(rawTrimmed);
+    if (stripped !== rawTrimmed) addFor(stripped);
+  } else {
+    addFor(rawTrimmed);
   }
 
   return candidates;
@@ -277,9 +298,16 @@ function createExternalAudioServer(entriesById, token) {
           return;
         }
         const stream = fs.createReadStream(entry.fsPath, { start: range.start, end: range.end });
+        res.once('close', () => {
+          if (!res.writableEnded) stream.destroy();
+        });
         stream.on('error', () => {
-          if (!res.headersSent) res.writeHead(500);
-          res.destroy();
+          if (!res.headersSent) {
+            res.writeHead(500);
+            res.end();
+          } else {
+            res.destroy();
+          }
         });
         stream.pipe(res);
         return;
@@ -293,9 +321,16 @@ function createExternalAudioServer(entriesById, token) {
         return;
       }
       const stream = fs.createReadStream(entry.fsPath);
+      res.once('close', () => {
+        if (!res.writableEnded) stream.destroy();
+      });
       stream.on('error', () => {
-        if (!res.headersSent) res.writeHead(500);
-        res.destroy();
+        if (!res.headersSent) {
+          res.writeHead(500);
+          res.end();
+        } else {
+          res.destroy();
+        }
       });
       stream.pipe(res);
     } catch (_) {
@@ -306,14 +341,80 @@ function createExternalAudioServer(entriesById, token) {
   return server;
 }
 
+const REGISTRY_MAX_ENTRIES = 128;
+
+function makeExternalId(fsPath) {
+  return 'ext_' + crypto.createHash('sha256').update(String(fsPath || '')).digest('hex').slice(0, 16);
+}
+
+function getRegistryPath() {
+  try {
+    const { app } = require('electron');
+    if (app && typeof app.getPath === 'function') {
+      return path.join(app.getPath('userData'), 'ohos-external-audio-v1.json');
+    }
+  } catch (_) {}
+  return '';
+}
+
+function loadRegistry() {
+  const rp = getRegistryPath();
+  if (!rp) return;
+  try {
+    if (!fs.existsSync(rp)) return;
+    const raw = fs.readFileSync(rp, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return;
+    for (const item of parsed) {
+      if (!item || !item.id || !item.fsPath) continue;
+      state.entriesById.set(item.id, {
+        id: item.id,
+        name: item.name || path.basename(item.fsPath),
+        uri: item.uri || '',
+        url: '',
+        fsPath: item.fsPath,
+        size: Number(item.size || 0),
+        mtimeMs: Number(item.mtimeMs || 0),
+        mimeType: item.mimeType || guessAudioMime(item.fsPath),
+      });
+      state.idByFsPath.set(item.fsPath, item.id);
+    }
+  } catch (e) {
+    log('loadRegistry failed: ' + String((e && e.message) || e));
+  }
+}
+
+function saveRegistry() {
+  const rp = getRegistryPath();
+  if (!rp) return;
+  const tmp = `${rp}.tmp`;
+  try {
+    const arr = Array.from(state.entriesById.values()).slice(-REGISTRY_MAX_ENTRIES).map((e) => ({
+      id: e.id,
+      name: e.name,
+      uri: e.uri,
+      fsPath: e.fsPath,
+      size: e.size,
+      mtimeMs: e.mtimeMs,
+      mimeType: e.mimeType,
+    }));
+    fs.mkdirSync(path.dirname(rp), { recursive: true });
+    fs.writeFileSync(tmp, JSON.stringify(arr), 'utf8');
+    fs.renameSync(tmp, rp);
+  } catch (e) {
+    try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch (_) {}
+    log('saveRegistry failed: ' + String((e && e.message) || e));
+  }
+}
+
 const state = {
   installed: false,
   ipcInstalled: false,
+  registryLoaded: false,
   server: null,
   serverPromise: null,
   port: 0,
   token: crypto.randomBytes(16).toString('hex'),
-  counter: 0,
   seqCounter: 0,
   entriesById: new Map(),
   idByFsPath: new Map(),
@@ -424,12 +525,6 @@ async function handleIncomingArg(raw, sourceLabel) {
     focusMainWindow();
     return true;
   }
-  state.recentByPath.set(resolved.fsPath, now);
-  if (state.recentByPath.size > 64) {
-    for (const [k, ts] of state.recentByPath.entries()) {
-      if (now - ts > 10000) state.recentByPath.delete(k);
-    }
-  }
 
   let port = 0;
   try {
@@ -439,12 +534,15 @@ async function handleIncomingArg(raw, sourceLabel) {
     return false;
   }
 
-  let id = state.idByFsPath.get(resolved.fsPath);
-  if (!id) {
-    state.counter += 1;
-    id = `ext_${state.counter}`;
-    state.idByFsPath.set(resolved.fsPath, id);
+  state.recentByPath.set(resolved.fsPath, now);
+  if (state.recentByPath.size > 64) {
+    for (const [k, ts] of state.recentByPath.entries()) {
+      if (now - ts > 10000) state.recentByPath.delete(k);
+    }
   }
+
+  const id = makeExternalId(resolved.fsPath);
+  state.idByFsPath.set(resolved.fsPath, id);
   const url = `http://127.0.0.1:${port}/ext-audio/${encodeURIComponent(id)}?token=${state.token}`;
   const entry = {
     id,
@@ -457,6 +555,7 @@ async function handleIncomingArg(raw, sourceLabel) {
     mimeType: resolved.mimeType,
   };
   state.entriesById.set(id, entry);
+  saveRegistry();
 
   state.seqCounter += 1;
   const ev = {
@@ -528,6 +627,13 @@ function install() {
   });
 
   app.whenReady().then(() => {
+    if (!state.registryLoaded) {
+      state.registryLoaded = true;
+      loadRegistry();
+    }
+    if (typeof app.hasSingleInstanceLock === 'function' && !app.hasSingleInstanceLock()) {
+      return;
+    }
     for (const arg of process.argv.slice(1)) {
       if (unwrapIncomingTarget(arg)) {
         void handleIncomingArg(arg, 'argv');
@@ -561,9 +667,26 @@ function installIpc(ipcMain) {
     return true;
   });
 
-  register('ohos-ext-audio:get-url', (_event, id) => {
+  register('ohos-ext-audio:get-url', async (_event, id) => {
+    if (!state.registryLoaded) {
+      state.registryLoaded = true;
+      loadRegistry();
+    }
     const entry = state.entriesById.get(String(id || ''));
-    return entry ? entry.url : null;
+    if (!entry || !entry.fsPath) return null;
+    try {
+      const st = fs.statSync(entry.fsPath);
+      if (!st.isFile() || st.size <= 0) return null;
+    } catch (_) {
+      return null;
+    }
+    try {
+      const port = await ensureHttpServer();
+      entry.url = `http://127.0.0.1:${port}/ext-audio/${encodeURIComponent(entry.id)}?token=${state.token}`;
+      return entry.url;
+    } catch (_) {
+      return null;
+    }
   });
 
   register('ohos-ext-audio:read-range', (_event, id, offset, length) => {
@@ -608,4 +731,5 @@ module.exports = {
   guessAudioMime,
   parseRangeHeader,
   createExternalAudioServer,
+  makeExternalId,
 };

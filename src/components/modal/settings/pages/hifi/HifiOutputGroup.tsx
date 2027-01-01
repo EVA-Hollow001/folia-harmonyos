@@ -5,7 +5,7 @@ import { useShallow } from 'zustand/react/shallow';
 import { hifiEngine, useHifiEngineStore } from '../../../../../services/hifi/hifiEngine';
 import { useAudioSettingsStore } from '../../../../../stores/useAudioSettingsStore';
 import { useHifiSettingsStore } from '../../../../../stores/useHifiSettingsStore';
-import { invokeOhosUsbDac, noteExternalUsbHwVolume, useUsbHwVolumeStore } from '../../../../../stores/useUsbHwVolumeStore';
+import { invokeOhosUsbDac, noteExternalUsbHwVolume, resetUsbHwVolumeDedup, useUsbHwVolumeStore } from '../../../../../stores/useUsbHwVolumeStore';
 import type { HifiDevice } from '../../../../../types/hifi';
 import { Button, Group, Row, Select, Toggle } from '../../kit';
 import HifiDsdRows from './HifiDsdRows';
@@ -260,33 +260,39 @@ export const HifiOutputGroup: React.FC = () => {
     const requestUsbAuth = async (deviceName?: string) => {
         setUsbDacState(prev => ({ ...prev, busy: true }));
         setTransientMsg('正在拉起系统 USB 授权弹窗…');
-        const res = await invokeHarmony<{ ok?: boolean; granted?: boolean; alreadyGranted?: boolean; error?: string; errorCode?: number }>('usbDacRequestPermission', deviceName ? { deviceName } : {});
-        if (!mountedRef.current) return;
-        const msg = res?.granted
-            ? (res.alreadyGranted ? '已获得 USB 声卡独占访问授权' : '授权成功！已启用 HID 按键联动监听')
-            : (res?.error || `未授权（错误码 ${res?.errorCode ?? '未知'}）`);
-        setUsbDacState(prev => ({ ...prev, busy: false }));
-        setTransientMsg(msg);
-        await refreshUsbDac();
+        try {
+            const res = await invokeHarmony<{ ok?: boolean; granted?: boolean; alreadyGranted?: boolean; error?: string; errorCode?: number }>('usbDacRequestPermission', deviceName ? { deviceName } : {});
+            if (!mountedRef.current) return;
+            const msg = res?.granted
+                ? (res.alreadyGranted ? '已获得 USB 声卡独占访问授权' : '授权成功！已启用 HID 按键联动监听')
+                : (res?.error || `未授权（错误码 ${res?.errorCode ?? '未知'}）`);
+            setTransientMsg(msg);
+            await refreshUsbDac();
+        } finally {
+            if (mountedRef.current) setUsbDacState(prev => ({ ...prev, busy: false }));
+        }
     };
 
     const toggleUsbDirect = async (next: boolean) => {
         const firstDev = usbDacState.devices[0]?.deviceName;
         setUsbDacState(prev => ({ ...prev, busy: true }));
         setTransientMsg(next ? '正在申请 USB 硬件独占授权…' : '正在释放 USB 独占…');
-        const res = await invokeHarmony<{ ok?: boolean; directModeEnabled?: boolean; error?: string }>('usbDacSetDirectMode', { enabled: next, deviceName: firstDev });
-        if (!mountedRef.current) return;
-        if (res?.ok && next && !settings.enabled) {
-            useHifiSettingsStore.getState().setEnabled(true);
-            useHifiSettingsStore.getState().setNavidrome(true);
+        try {
+            const res = await invokeHarmony<{ ok?: boolean; directModeEnabled?: boolean; error?: string }>('usbDacSetDirectMode', { enabled: next, deviceName: firstDev });
+            if (!mountedRef.current) return;
+            if (res?.ok && next && !settings.enabled) {
+                useHifiSettingsStore.getState().setEnabled(true);
+                useHifiSettingsStore.getState().setNavidrome(true);
+            }
+            setUsbDacState(prev => ({
+                ...prev,
+                directModeEnabled: Boolean(res?.directModeEnabled),
+            }));
+            setTransientMsg(res?.ok ? (next ? '已开启 USB 硬件直通与 HID 联动（已自动启用 HiFi 引擎）' : '已切回系统音频模式') : (res?.error || '切换失败'));
+            await refreshUsbDac();
+        } finally {
+            if (mountedRef.current) setUsbDacState(prev => ({ ...prev, busy: false }));
         }
-        setUsbDacState(prev => ({
-            ...prev,
-            busy: false,
-            directModeEnabled: Boolean(res?.directModeEnabled),
-        }));
-        setTransientMsg(res?.ok ? (next ? '已开启 USB 硬件直通与 HID 联动（已自动启用 HiFi 引擎）' : '已切回系统音频模式') : (res?.error || '切换失败'));
-        await refreshUsbDac();
     };
 
     const testHardwareVolume = async () => {
@@ -306,6 +312,7 @@ export const HifiOutputGroup: React.FC = () => {
             const viaText = res.via === 'mpv-live' ? '（经系统音频引擎）' : '';
             setTransientMsg(`硬件音量已设为 ${pct}%${dbText}${viaText}`);
         } else {
+            resetUsbHwVolumeDedup();
             setTransientMsg(`音量测试失败（目标 ${pct}%）：${res?.error || '设备无响应或未接管硬件控音'}`);
         }
         await refreshUsbDac();
@@ -321,7 +328,7 @@ export const HifiOutputGroup: React.FC = () => {
 
     const handleToggleExclusive = (checked: boolean) => {
         settings.setExclusive(checked);
-        if (IS_OHOS && checked && usbDacState.devices.length > 0 && !usbDacState.devices[0].hasPermission) {
+        if (IS_OHOS && checked && !usbDacState.busy && usbDacState.devices.length > 0 && !usbDacState.devices[0].hasPermission) {
             void requestUsbAuth(usbDacState.devices[0].deviceName);
         }
     };
@@ -385,7 +392,7 @@ export const HifiOutputGroup: React.FC = () => {
             const speakerTarget = listed.find(candidate => candidate.name.startsWith('ohaudio/type:2/') || (candidate.description || '').includes('扬声器'));
             const fallback = oldLabel.includes('扬声器')
                 ? speakerTarget
-                : (oldLabel.includes('USB') || directTarget ? directTarget : undefined);
+                : (oldLabel.includes('USB') ? directTarget : undefined);
             if (fallback) {
                 settings.setAudioDevice(fallback.name, fallback.description || fallback.name);
             } else {

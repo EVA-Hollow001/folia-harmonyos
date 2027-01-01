@@ -285,8 +285,20 @@ function installSingleWindowPerfCheck() {
         log('SingleWindowPerfCheck apply choice: ' + JSON.stringify(choice));
         // Switch back to main home UI, then deliver via native onPerfCheckApply so upstream stores apply & persist it
         if (currentUrl.includes('perfCheck=1') && homeUrl) {
-          await target.loadURL(homeUrl).catch(() => {});
-          await new Promise(r => setTimeout(r, 2500));
+          await new Promise((resolve) => {
+            let done = false;
+            const finish = () => {
+              if (done) return;
+              done = true;
+              clearTimeout(timer);
+              try { target.webContents.removeListener('did-finish-load', finish); } catch (_) {}
+              resolve();
+            };
+            const timer = setTimeout(finish, 4000);
+            try { target.webContents.once('did-finish-load', finish); } catch (_) {}
+            target.loadURL(homeUrl).catch(finish);
+          });
+          await new Promise(r => setTimeout(r, 400));
         }
         if (!target.isDestroyed() && target.webContents && !target.webContents.isDestroyed()) {
           target.webContents.send('perf-check-apply', choice);

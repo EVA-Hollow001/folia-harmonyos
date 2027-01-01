@@ -24,7 +24,10 @@ const KEYBOARD_WINDOW_SELECTOR = `[data-folia-keyboard-window="true"]:not(${MOD_
 /* The window drawn last: the one over the others. */
 const topKeyboardWindow = (): Element | null => {
     const windows = document.querySelectorAll(KEYBOARD_WINDOW_SELECTOR);
-    return windows.length > 0 ? windows[windows.length - 1] : null;
+    for (let i = windows.length - 1; i >= 0; i -= 1) {
+        if (isVisibleElement(windows[i])) return windows[i];
+    }
+    return null;
 };
 
 // The queue wall's own field (components/app/lattice/PosterWall.tsx): its Escape ladder (an open card, the
@@ -155,9 +158,12 @@ const pressEscape = (): boolean => {
         }
     }
     if (sendEscape(focused)) return true;
-    // 输入框持焦时先收起软键盘/失焦，再补发一次 Escape 到上层窗口或 document.body，防止焦点卡死侧滑返回
+    // 输入框持焦时先收起软键盘/失焦：触控/鸿蒙移动端仅收键盘不连带关闭页面
     if (isTextEntryEl(focused)) {
         focused.blur();
+        if (typeof window !== 'undefined' && (window as unknown as { foliaMobile?: { platform?: string } }).foliaMobile?.platform === 'openharmony-mobile') {
+            return true;
+        }
         if (sendEscape(top ?? document.body)) return true;
     }
     const surface = top ?? (useAppViewStore.getState().view === 'lattice' ? document.querySelector(WALL_FIELD_SELECTOR) : null);
@@ -188,12 +194,12 @@ const stepPageBack = (navigation: FoliumBackNavigation): boolean => {
         closeFoliumHomeTab();
         return true;
     }
-    if (useCollectionNavigationStore.getState().snapshot) {
-        navigation.backCollection();
-        return true;
-    }
     if (useSearchNavigationStore.getState().isSearchOpen) {
         navigation.closeSearch();
+        return true;
+    }
+    if (useCollectionNavigationStore.getState().snapshot) {
+        navigation.backCollection();
         return true;
     }
     return false;

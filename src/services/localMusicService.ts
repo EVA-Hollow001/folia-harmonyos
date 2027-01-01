@@ -23,7 +23,7 @@ import { readLyricFile } from '../utils/lyrics/lyricFileDecoding';
 import { isLocalFolderIgnored, normalizeLocalFolderPath, runLocalFolderMutation, setLocalFolderIgnored } from './localLibraryFolderIgnore';
 import { LOCAL_MUSIC_UPDATED_EVENT, notifyLocalMusicUpdated } from './localMusicEvents';
 import { resolveMobileLocalAudioUrl, importMobileLocalAudio } from './mobile/mobileLocalLibrary';
-import { resolveElectronExternalAudioUrl } from './externalAudioService';
+import { forgetElectronExternalAudioUrl, resolveLiveElectronExternalAudioUrl } from './externalAudioService';
 import { isHarmonyMobile } from './mobile/harmonyMobileHost';
 import { handleLocalSongFilesChanged } from './localMetadataFill';
 import { autoMatchedCoverLane } from './localMetadataCoverDownloads';
@@ -1562,18 +1562,27 @@ async function importFolderContents(
     }
 }
 
+function isVirtualLocalSong(song: Pick<LocalSong, 'id' | 'filePath'>): boolean {
+    const id = String(song.id || '');
+    if (id.startsWith('mobile-local:') || id.startsWith('electron-ext:')) return true;
+    const fp = String(song.filePath || '');
+    return /^https?:\/\//i.test(fp);
+}
+
 export async function deleteLocalSong(id: string): Promise<void> {
-    // Remove fileHandle from memory
     fileHandleMap.delete(id);
-    // A matched cover still downloading for the song must not write a picture for a song that is gone.
+    forgetElectronExternalAudioUrl(id);
     autoMatchedCoverLane.drop([id]);
     await Promise.all([
         dbDeleteLocalSong(id),
         removeCachedCover(`cover_local_${id}`),
     ]);
+    await dropDeletedSongsFromPlaylists([id]);
+    notifyLocalMusicUpdated();
 }
 
 function getRootFolderName(song: LocalSong): string | null {
+    if (isVirtualLocalSong(song)) return null;
     const pathLike = song.filePath || song.folderName;
     if (!pathLike) return null;
 
@@ -1672,7 +1681,7 @@ export async function getAudioFromLocalSong(song: LocalSong): Promise<string | n
     if (mobileUrl) {
         return mobileUrl;
     }
-    const extUrl = resolveElectronExternalAudioUrl(song);
+    const extUrl = await resolveLiveElectronExternalAudioUrl(song);
     if (extUrl) {
         return extUrl;
     }
@@ -1708,7 +1717,7 @@ export async function getAudioFromLocalSong(song: LocalSong): Promise<string | n
 
 /** Resolves the current File for playback recovery without changing the song or minting a URL. */
 export async function getFileFromLocalSong(song: LocalSong): Promise<File | null> {
-    const extUrl = resolveElectronExternalAudioUrl(song);
+    const extUrl = await resolveLiveElectronExternalAudioUrl(song);
     if (extUrl) {
         try {
             const resp = await fetch(extUrl);
@@ -1754,7 +1763,18 @@ export async function getFileFromLocalSong(song: LocalSong): Promise<File | null
  * but returns the ArrayBuffer. Null when no handle can be reached - permission not restored, or moved.
  */
 export async function getLocalSongArrayBuffer(song: LocalSong): Promise<ArrayBuffer | null> {
-    const extUrl = resolveElectronExternalAudioUrl(song);
+    const mobileUrl = resolveMobileLocalAudioUrl(song);
+    if (mobileUrl) {
+        try {
+            const resp = await fetch(mobileUrl);
+            if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+            return await resp.arrayBuffer();
+        } catch (error) {
+            console.warn(`[LocalMusic] Failed to read mobile local audio bytes for ${song.id}:`, error);
+            return null;
+        }
+    }
+    const extUrl = await resolveLiveElectronExternalAudioUrl(song);
     if (extUrl) {
         try {
             const resp = await fetch(extUrl);
@@ -1808,6 +1828,7 @@ async function extractAndPersistSongCover(
 }
 
 export async function ensureLocalSongCoverAsset(song: LocalSong): Promise<LocalSong> {
+    if (isVirtualLocalSong(song)) return song;
     if (song.localCoverAssetId && await hasLocalCoverBinary(song.localCoverAssetId)) return song;
     if (song.localCoverSource === 'folder') return song;
 
@@ -2100,6 +2121,7 @@ export async function resyncFolder(folderName: string, options: LocalFolderResca
 }
 
 function getLocalSongRootFolderName(song: LocalSong): string | null {
+    if (isVirtualLocalSong(song)) return null;
     const sourcePath = song.folderName || song.filePath;
     const rootFolderName = sourcePath.split('/')[0]?.trim();
     return rootFolderName || null;
