@@ -2,7 +2,6 @@ import { common } from '@kit.AbilityKit';
 import { webview } from '@kit.ArkWeb';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
-import { AVCastPicker, AVCastPickerColorMode, AVCastPickerState, AVCastPickerStyle } from '@kit.AVSessionKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { CastAnchorRect, FoliaMobileBridge } from '../bridge/FoliaMobileBridge';
 import { MobileModBundleItem } from '../bridge/MobileModStore';
@@ -90,11 +89,6 @@ struct Index {
   @StorageProp('foliaPendingLanSyncUrl') @Watch('onPendingLanSyncChanged') pendingLanSyncUrl: string = '';
   private lanSyncRunning: boolean = false;
   @State webReady: boolean = false;
-  @State castVisible: boolean = false;
-  @State castX: number = 0;
-  @State castY: number = 0;
-  @State castW: number = 32;
-  @State castH: number = 32;
 
   private appendDebugLog(line: string): void {
     if (!this.debugLogPath || this.debugLogBytes > 256 * 1024) return;
@@ -112,15 +106,6 @@ struct Index {
         try { fs.closeSync(f); } catch { /* ignore */ }
       }
     }
-  }
-
-  @Builder
-  emptyCastBuilder() {
-    // Transparent hit-target aligned directly over Web cast icon button
-    Blank()
-      .width('100%')
-      .height('100%')
-      .backgroundColor(Color.Transparent)
   }
 
   aboutToAppear(): void {
@@ -142,13 +127,7 @@ struct Index {
     this.bridge = new FoliaMobileBridge(
       this.abilityContext,
       this.webController,
-      (rect: CastAnchorRect) => {
-        this.castVisible = rect.visible;
-        this.castX = rect.x;
-        this.castY = rect.y;
-        this.castW = rect.width;
-        this.castH = rect.height;
-      },
+      (_rect: CastAnchorRect) => {},
       (line: string) => {
         this.appendDebugLog(line);
       }
@@ -1289,7 +1268,6 @@ struct Index {
         })
         .onPageBegin(() => {
           this.webReady = false;
-          this.castVisible = false;
         })
         .onPageEnd(() => {
           this.webReady = true;
@@ -1306,23 +1284,6 @@ struct Index {
           this.appendDebugLog('[FoliaWeb] onPageEnd');
           void this.triggerPendingLanSync();
         })
-
-      // Dynamically anchored official HarmonyOS 7 AVCastPicker: only mounted over visible unoccluded Web cast icon
-      if (this.castVisible && this.castW > 0 && this.castH > 0) {
-        AVCastPicker({
-          customPicker: () => { this.emptyCastBuilder(); },
-          pickerStyle: AVCastPickerStyle.STYLE_PANEL,
-          colorMode: AVCastPickerColorMode.AUTO,
-          sessionType: 'audio',
-          onStateChange: (state: AVCastPickerState) => {
-            console.info(`[FoliaCast] picker state=${state}`);
-            this.appendDebugLog(`[FoliaCast] picker state=${state}`);
-          }
-        })
-          .width(this.castW)
-          .height(this.castH)
-          .position({ x: this.castX, y: this.castY })
-      }
     }
     .width('100%')
     .height('100%')

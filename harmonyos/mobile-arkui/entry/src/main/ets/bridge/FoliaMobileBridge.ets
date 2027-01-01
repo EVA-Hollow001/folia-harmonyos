@@ -204,7 +204,7 @@ export class FoliaMobileBridge {
       .catch(() => this.localAudio.init(context, this.vault));
     this.avSession.init(context, (event: string, dataJson: string) => {
       this.emitEvent(`avsession:${event}`, dataJson);
-    });
+    }, this.onDebugLog ?? undefined);
   }
 
   private sanitizeInlineJson(raw: string): string {
@@ -561,7 +561,13 @@ export class FoliaMobileBridge {
         return;
       }
       if (action === 'openCastPicker') {
-        this.resolveCall(callId, { ok: true, data: null });
+        const res = await this.avSession.openCastPicker();
+        if (res.ok) {
+          const info: Record<string, boolean> = { 'opened': true };
+          this.resolveCall(callId, { ok: true, data: info as Object });
+        } else {
+          this.resolveCall(callId, { ok: false, error: res.error ?? 'openCastPicker failed' });
+        }
         return;
       }
       if (action === 'getSafeArea') {

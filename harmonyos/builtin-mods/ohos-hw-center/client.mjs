@@ -13,6 +13,16 @@ const GLASS_STYLES = [
 export default function activate(folium) {
   const tabId = 'ohos-hw-center';
   const getSrBase = () => 'http://127.0.0.1:' + ((window.__FOLIA_XEG_SR__ && window.__FOLIA_XEG_SR__.port) || (state && state.coverSr && state.coverSr.port) || 19761);
+  const openOfficialCastPicker = async () => {
+    if (typeof window !== 'undefined' && window.foliaMobile && typeof window.foliaMobile.openCastPicker === 'function') {
+      await window.foliaMobile.openCastPicker();
+      return { ok: true, message: '已拉起系统投播' };
+    }
+    if (typeof window !== 'undefined' && window.electron && window.electron.ohosHarmony && typeof window.electron.ohosHarmony.invoke === 'function') {
+      return await window.electron.ohosHarmony.invoke('openCastPicker', {});
+    }
+    return await fetch(getSrBase() + '/harmony-action?action=openCastPicker').then(r => r.json());
+  };
   let state = null;
   let hifiSnap = null;
   let busyLabel = '';
@@ -255,9 +265,16 @@ export default function activate(folium) {
     const openPickerBtnRow = el('div', 'ohw-actions');
     openPickerBtnRow.style.marginBottom = '10px';
     openPickerBtnRow.appendChild(actionBtn('📺 打开官方「投播至」设备面板（投到大屏 / 音箱 / 切回本机）', () => {
-      fetch(getSrBase() + '/set-route?type=-999').then(() => {
-        st.dom.infoLine.textContent = '已拉起系统官方「投播至」面板，请查看屏幕中央的投播设备选择卡片…';
-      });
+      st.dom.infoLine.textContent = '正在拉起系统官方「投播至」面板…';
+      openOfficialCastPicker()
+        .then((res) => {
+          st.dom.infoLine.textContent = res && res.ok !== false
+            ? '已拉起系统官方「投播至」面板，请查看屏幕中央的投播设备选择卡片…'
+            : ('拉起投播面板失败：' + ((res && res.error) || '未知错误'));
+        })
+        .catch((e) => {
+          st.dom.infoLine.textContent = '拉起投播面板失败：' + String((e && e.message) || e);
+        });
     }, true));
     const routeTitle = el('div', 'ohw-note', '本地设备直切（切本机扬声器 / 蓝牙耳机音箱，无需弹窗）：');
     const routeBtns = el('div', 'ohw-actions');
@@ -836,8 +853,10 @@ export default function activate(folium) {
       const runHarmonyQuick = (label, query) => {
         statusLine = label + '…';
         renderAll();
-        fetch(getSrBase() + '/harmony-action?action=' + query)
-          .then(r => r.json())
+        const reqPromise = query === 'openCastPicker'
+          ? openOfficialCastPicker()
+          : fetch(getSrBase() + '/harmony-action?action=' + query).then(r => r.json());
+        reqPromise
           .then(res => {
             statusLine = res && res.ok !== false ? (label + '：已完成') : (label + '：' + ((res && res.error) || '执行失败'));
             renderAll();

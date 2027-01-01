@@ -263,6 +263,7 @@ async function handleAction(action, payload) {
       }
       lastCastPickerAt = now;
       global.__pendingRouteType = -999;
+      console.info('[ohos-sys-features] openCastPicker -> pendingRouteType=-999');
       return { ok: true, message: '已拉起官方音频投放卡片（AVCastPicker）' };
     }
     case 'setAudioRoute': {

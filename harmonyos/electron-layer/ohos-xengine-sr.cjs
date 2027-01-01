@@ -580,10 +580,24 @@ function startServer() {
         }
 
         if (u.pathname === '/av-snapshot') {
+          const isArkuiPoller = u.searchParams.has('outTypes') || u.searchParams.has('curOut') || u.searchParams.has('hz');
           const sendJ = (obj) => {
             if (res.writableEnded) return;
             res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
             res.end(JSON.stringify(obj));
+          };
+          const attachPendingArkuiActions = (obj) => {
+            if (!isArkuiPoller || !obj) return obj;
+            if (global.__ohosOpenRateSettingsFlag) {
+              global.__ohosOpenRateSettingsFlag = false;
+              obj.reqOpenRateSettings = true;
+            }
+            if (global.__pendingRouteType) {
+              obj.routeSetType = global.__pendingRouteType;
+              global.__pendingRouteType = 0;
+              console.info('[ohos-av] delivered routeSetType=' + obj.routeSetType + ' to OhosAudioKeepAlive');
+            }
+            return obj;
           };
           try {
             const outTypesQ = String(u.searchParams.get('outTypes') || '');
@@ -606,7 +620,7 @@ function startServer() {
               };
             }
             const win = getPrimaryMainWindow();
-            if (!win) { sendJ({ title: 'Folia', artist: '', playing: false }); return; }
+            if (!win) { sendJ(attachPendingArkuiActions({ title: 'Folia', artist: '', playing: false })); return; }
             const rcRaw = global.__ohosRcSnapshot;
             const rcSafe = (rcRaw && rcRaw.__receivedAt && (Date.now() - rcRaw.__receivedAt) < 8000) ? rcRaw : null;
             const js = `(async function(){
@@ -863,14 +877,6 @@ function startServer() {
             })()`;
             win.webContents.executeJavaScript(js, true).then(async (snap) => {
               const sObj = snap || { title: 'Folia' };
-              if (global.__ohosOpenRateSettingsFlag) {
-                global.__ohosOpenRateSettingsFlag = false;
-                sObj.reqOpenRateSettings = true;
-              }
-              if (global.__pendingRouteType) {
-                sObj.routeSetType = global.__pendingRouteType;
-                global.__pendingRouteType = 0;
-              }
               try {
                 if (sObj.coverUrl) {
                   const dir = path.join(app.getPath('userData'), 'av_covers');
@@ -915,7 +921,7 @@ function startServer() {
                     } catch (e) {}
                   } else if (fs.existsSync(fPath) && fs.statSync(fPath).size > 1024) {
                     sObj.coverPath = fPath;
-                  } else {
+                  } else if (!(isArkuiPoller && (global.__pendingRouteType || global.__ohosOpenRateSettingsFlag))) {
                     const ok = await downloadCoverToFile(sObj.coverUrl, fPath);
                     if (ok) {
                       sObj.coverPath = fPath;
@@ -924,9 +930,9 @@ function startServer() {
                   }
                 }
               } catch (e) {}
-              sendJ(sObj);
-            }).catch(() => sendJ({ title: 'Folia', playing: false }));
-          } catch (e) { sendJ({ title: 'Folia', playing: false }); }
+              sendJ(attachPendingArkuiActions(sObj));
+            }).catch(() => sendJ(attachPendingArkuiActions({ title: 'Folia', playing: false })));
+          } catch (e) { sendJ(attachPendingArkuiActions({ title: 'Folia', playing: false })); }
           return;
         }
         if (u.pathname === '/av-cmd') {

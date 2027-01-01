@@ -12,6 +12,17 @@ const GLASS_STYLES = [
 
 export default function activate(folium) {
   const tabId = 'ohos-hw-center';
+  const getSrBase = () => 'http://127.0.0.1:' + ((window.__FOLIA_XEG_SR__ && window.__FOLIA_XEG_SR__.port) || (state && state.coverSr && state.coverSr.port) || 19761);
+  const openOfficialCastPicker = async () => {
+    if (typeof window !== 'undefined' && window.foliaMobile && typeof window.foliaMobile.openCastPicker === 'function') {
+      await window.foliaMobile.openCastPicker();
+      return { ok: true, message: '已拉起系统投播' };
+    }
+    if (typeof window !== 'undefined' && window.electron && window.electron.ohosHarmony && typeof window.electron.ohosHarmony.invoke === 'function') {
+      return await window.electron.ohosHarmony.invoke('openCastPicker', {});
+    }
+    return await fetch(getSrBase() + '/harmony-action?action=openCastPicker').then(r => r.json());
+  };
   let state = null;
   let hifiSnap = null;
   let busyLabel = '';
@@ -54,11 +65,11 @@ export default function activate(folium) {
     }
   };
 
-  const setBlurFromClient = (enabled, style) => runAction(enabled ? '开启手写毛玻璃' : '关闭手写毛玻璃', async () => {
+  const setBlurFromClient = (enabled, style) => runAction(enabled ? '开启透明毛玻璃' : '关闭透明毛玻璃', async () => {
     const curStyle = (state && state.blur && Number.isFinite(state.blur.style)) ? state.blur.style : 2;
     await call('setBlur', { enabled: !!enabled, style: style !== undefined ? style : curStyle });
     try { localStorage.setItem('enable_player_page_native_blur', enabled ? 'true' : 'false'); } catch (e) {}
-    statusLine = enabled ? '已在原主题上叠加手写毛玻璃（背景柔化光感增强，歌词封面清晰，可随时切回）' : '已还原原始主题背景';
+    statusLine = enabled ? '已在原主题上叠加透明毛玻璃（背景柔化光感增强，歌词封面清晰，可随时切回）' : '已还原原始主题背景';
   });
 
   const setSrFromClient = (enabled, mode) => runAction('设置封面超清', async () => {
@@ -145,11 +156,11 @@ export default function activate(folium) {
     const hero = el('div', 'ohw-hero');
     const hLeft = el('div');
     hLeft.append(el('h1', 'ohw-h1', zh ? '鸿蒙软硬件协作中心' : 'HarmonyOS HW/SW Center'));
-    hLeft.append(el('p', 'ohw-sub', zh ? '原生模块 · 手写毛玻璃 / 马良 X 引擎 / NPU / HiFi 直通 / 手势协作统一调控' : 'Native module for HarmonyOS hardware & system features'));
+    hLeft.append(el('p', 'ohw-sub', zh ? '原生模块 · 透明毛玻璃 / 马良 X 引擎 / NPU / HiFi 直通 / 手势协作统一调控' : 'Native module for HarmonyOS hardware & system features'));
     const hBtns = el('div', 'ohw-actions');
     hBtns.append(actionBtn(zh ? '刷新状态' : 'Refresh', () => runAction(zh ? '刷新状态' : 'Refresh', () => Promise.resolve()), false));
     hBtns.append(actionBtn(zh ? '♥ 支持 Folia HarmonyOS 定制' : '♥ Support', () => {
-      const u = 'https://37s5l35j0gcrt26nxtv.traesite.cn/';
+      const u = 'https://folia.luminadesk.cn/';
       try {
         if (window.electron && typeof window.electron.openExternalUrl === 'function') {
           window.electron.openExternalUrl(u);
@@ -181,7 +192,7 @@ export default function activate(folium) {
     const statusSpan = el('span');
     statusSpan.setAttribute('data-r', 'status');
     const right = el('span', 'ohw-note');
-    right.innerHTML = zh ? '鸿蒙定制构建：<strong>Jay Chan</strong> ｜ <a href="https://37s5l35j0gcrt26nxtv.traesite.cn/" target="_blank" rel="noopener" style="color:#7dd3fc;text-decoration:none;">支持 Folia HarmonyOS 定制 ↗</a>' : 'Custom build by Jay Chan';
+    right.innerHTML = zh ? '鸿蒙定制构建：<strong>Jay Chan</strong> ｜ <a href="https://folia.luminadesk.cn/" target="_blank" rel="noopener" style="color:#7dd3fc;text-decoration:none;">支持 Folia HarmonyOS 定制 ↗</a>' : 'Custom build by Jay Chan';
     bar.append(statusSpan, right);
 
     wrap.append(hero, summary, routeBox, grid, fxLabs, fgLab, bar);
@@ -248,15 +259,22 @@ export default function activate(folium) {
 
     const { card, body } = makeCard(
       '媒体控制与本地音频投放（Folia 内直接操作）',
-      '直接切本机扬声器/蓝牙、喜欢与循环。注：Folia 播放音乐时系统卡片自动显示 Folia；若 Folia 暂停而「月光薇薇」串流在播放，系统会把卡片切给月光卡片（左右滑动系统卡片可切到 Folia）',
+      '直接切本机扬声器/蓝牙、喜欢与循环。注：当系统内有其他媒体应用正在播放时，系统播控卡片可能会切换至该应用，左右滑动卡片即可切回 Folia',
       '同步中', 'ok'
     );
     const openPickerBtnRow = el('div', 'ohw-actions');
     openPickerBtnRow.style.marginBottom = '10px';
     openPickerBtnRow.appendChild(actionBtn('📺 打开官方「投播至」设备面板（投到大屏 / 音箱 / 切回本机）', () => {
-      fetch('http://127.0.0.1:19761/set-route?type=-999').then(() => {
-        st.dom.infoLine.textContent = '已拉起系统官方「投播至」面板，请查看屏幕中央的投播设备选择卡片…';
-      });
+      st.dom.infoLine.textContent = '正在拉起系统官方「投播至」面板…';
+      openOfficialCastPicker()
+        .then((res) => {
+          st.dom.infoLine.textContent = res && res.ok !== false
+            ? '已拉起系统官方「投播至」面板，请查看屏幕中央的投播设备选择卡片…'
+            : ('拉起投播面板失败：' + ((res && res.error) || '未知错误'));
+        })
+        .catch((e) => {
+          st.dom.infoLine.textContent = '拉起投播面板失败：' + String((e && e.message) || e);
+        });
     }, true));
     const routeTitle = el('div', 'ohw-note', '本地设备直切（切本机扬声器 / 蓝牙耳机音箱，无需弹窗）：');
     const routeBtns = el('div', 'ohw-actions');
@@ -267,20 +285,19 @@ export default function activate(folium) {
     const smartBtns = el('div', 'ohw-actions');
     const infoLine = el('div', 'ohw-result', '正在读取可用音频设备与播放状态…');
     body.append(openPickerBtnRow, routeTitle, routeBtns, mediaBtns, smartTitle, smartBtns, infoLine);
-    card.appendChild(body);
     box.appendChild(card);
 
     st.dom = { routeBtns, mediaBtns, infoLine, smartBtns, smartTitle, badge: card.querySelector('.ohw-badge') };
 
     const setSmartMode = (mode) => {
-      fetch('http://127.0.0.1:19761/smartbeat-mode?mode=' + mode).then(() => setTimeout(refreshState, 600));
+      fetch(getSrBase() + '/smartbeat-mode?mode=' + mode).then(() => setTimeout(refreshState, 600));
     };
     st.dom.btnSmartCached = actionBtn('已分析模式（省电不卡）', () => setSmartMode('cached'), false);
     st.dom.btnSmartOn = actionBtn('实时律动（原生加速）', () => setSmartMode('on'), false);
     st.dom.btnSmartOff = actionBtn('关闭智能动感', () => setSmartMode('off'), false);
     smartBtns.append(st.dom.btnSmartCached, st.dom.btnSmartOn, st.dom.btnSmartOff);
 
-    const avCmd = (cmd, extra) => fetch('http://127.0.0.1:19761/av-cmd?cmd=' + cmd + (extra || '')).then(r => r.json()).catch(() => ({}));
+    const avCmd = (cmd, extra) => fetch(getSrBase() + '/av-cmd?cmd=' + cmd + (extra || '')).then(r => r.json()).catch(() => ({}));
     mediaBtns.append(
       actionBtn('⏮ 上一首', () => { avCmd('playPrevious').then(() => setTimeout(refreshState, 500)); }, false),
       actionBtn('⏯ 播放 / 暂停', () => { avCmd(st.playing ? 'pause' : 'play').then(() => setTimeout(refreshState, 500)); }, true),
@@ -297,8 +314,8 @@ export default function activate(folium) {
       if (st.refreshing) return;
       st.refreshing = true;
       try {
-        const rInfo = await fetch('http://127.0.0.1:19761/route-info').then(r => r.json());
-        const snap = await fetch('http://127.0.0.1:19761/av-snapshot').then(r => r.json());
+        const rInfo = await fetch(getSrBase() + '/route-info').then(r => r.json());
+        const snap = await fetch(getSrBase() + '/av-snapshot').then(r => r.json());
         if (rInfo && rInfo.ok) {
           st.types = rInfo.availableTypes || [2];
           st.curType = rInfo.currentType || 2;
@@ -309,7 +326,7 @@ export default function activate(folium) {
         drawRouteBtns();
         drawMediaBtns();
         try {
-          const sm = await fetch('http://127.0.0.1:19761/smartbeat-mode').then(r => r.json());
+          const sm = await fetch(getSrBase() + '/smartbeat-mode').then(r => r.json());
           const curM = (sm && sm.mode) || 'on';
           st.dom.btnSmartCached.classList.toggle('primary', curM === 'cached');
           st.dom.btnSmartOn.classList.toggle('primary', curM === 'on');
@@ -334,7 +351,7 @@ export default function activate(folium) {
         const isCur = Number(dt) === Number(st.curType);
         const label = (isCur ? '● ' : '') + routeTypeLabel(dt) + (isCur ? '（当前）' : '');
         const b = actionBtn(label, () => {
-          fetch('http://127.0.0.1:19761/set-route?type=' + dt).then(() => {
+          fetch(getSrBase() + '/set-route?type=' + dt).then(() => {
             st.dom.infoLine.textContent = '正在切换输出到「' + routeTypeLabel(dt) + '」…';
             setTimeout(refreshState, 1800);
             setTimeout(refreshState, 3600);
@@ -494,7 +511,7 @@ export default function activate(folium) {
       inflightCount++;
       st.inflightCount = inflightCount;
       const t0 = performance.now();
-      const url = 'http://127.0.0.1:19761/fg-live?pairIndex=' + p + '&subIndex=1&w=' + SCENE_W + '&h=' + SCENE_H +
+      const url = getSrBase() + '/fg-live?pairIndex=' + p + '&subIndex=1&w=' + SCENE_W + '&h=' + SCENE_H +
         '&predMode=' + st.predMode + '&stepMs=' + encodeURIComponent(stepMs.toFixed(4));
       fetch(url)
         .then(async (resp) => {
@@ -660,10 +677,10 @@ export default function activate(folium) {
     const npuDev = s && s.npu && s.npu.nnrt && Array.isArray(s.npu.nnrt.devices) ? s.npu.nnrt.devices.find(d => d.type === 3) : null;
     sumEl.innerHTML = '';
     [
-      (zh ? 'GPU 渲染器：' : 'GPU: ') + 'Maleoon 935',
-      (zh ? '屏幕：' : 'Display: ') + (dispHz ? (zh ? '当前 ' + dispHz + ' Hz（最高 144 Hz）' : dispHz + ' Hz (max 144)') : '—'),
+      (zh ? 'GPU 渲染器：' : 'GPU: ') + (((s && s.xengine && s.xengine.probe && s.xengine.probe.renderer) || '').trim() || 'HarmonyOS GPU'),
+      (zh ? '屏幕：' : 'Display: ') + (dispHz ? (zh ? '当前 ' + dispHz + ' Hz（最高 ' + ((s && s.display && s.display.maxRefreshRate) || 144) + ' Hz）' : dispHz + ' Hz (max ' + ((s && s.display && s.display.maxRefreshRate) || 144) + ')') : '—'),
       (zh ? 'NPU：' : 'NPU: ') + (npuDev ? (npuDev.name || '').replace('NPU_ohos.boot.hardware.', '') : (zh ? '探测中' : '—')),
-      (zh ? '手写毛玻璃：' : 'Handmade glass: ') + (s && s.blur && s.blur.active ? (zh ? '已生效' : 'ON') : (zh ? '未开启' : 'OFF')),
+      (zh ? '透明毛玻璃：' : 'Handmade glass: ') + (s && s.blur && s.blur.active ? (zh ? '已生效' : 'ON') : (zh ? '未开启' : 'OFF')),
       (zh ? '封面超清：' : 'Cover SR: ') + (s && s.coverSr && s.coverSr.enabled ? (zh ? '开启' : 'ON') : (zh ? '关闭' : 'OFF')),
     ].forEach(t => sumEl.append(el('span', 'ohw-pill', t)));
 
@@ -833,14 +850,30 @@ export default function activate(folium) {
         (hf.nativeReadyCount !== undefined ? (hf.nativeReadyCount + '/' + hf.nativeTotalCount + ' NDK · ') : '') + hf.features.length + (zh ? ' 项已接入' : ' active'),
         'ok'
       );
+      const runHarmonyQuick = (label, query) => {
+        statusLine = label + '…';
+        renderAll();
+        const reqPromise = query === 'openCastPicker'
+          ? openOfficialCastPicker()
+          : fetch(getSrBase() + '/harmony-action?action=' + query).then(r => r.json());
+        reqPromise
+          .then(res => {
+            statusLine = res && res.ok !== false ? (label + '：已完成') : (label + '：' + ((res && res.error) || '执行失败'));
+            renderAll();
+          })
+          .catch(e => {
+            statusLine = label + ' 失败：' + String((e && e.message) || e);
+            renderAll();
+          });
+      };
       const ohosHarmonyQuickActions = el('div', 'ohw-actions');
       ohosHarmonyQuickActions.style.marginBottom = '8px';
       ohosHarmonyQuickActions.append(
-        actionBtn('打开官方音频投放', () => fetch('http://127.0.0.1:19761/harmony-action?action=openCastPicker'), true),
-        actionBtn('屏幕取色换肤', () => fetch('http://127.0.0.1:19761/harmony-action?action=startColorPicker'), false),
-        actionBtn('LTPO 30Hz', () => fetch('http://127.0.0.1:19761/harmony-action?action=setExpectedFps&min=15&max=30&expected=30'), false),
-        actionBtn('LTPO 60Hz', () => fetch('http://127.0.0.1:19761/harmony-action?action=setExpectedFps&min=30&max=60&expected=60'), false),
-        actionBtn('LTPO 120Hz', () => fetch('http://127.0.0.1:19761/harmony-action?action=setExpectedFps&min=60&max=120&expected=120'), false),
+        actionBtn('打开官方音频投放', () => runHarmonyQuick('打开官方音频投放', 'openCastPicker'), true),
+        actionBtn('屏幕取色换肤', () => runHarmonyQuick('屏幕取色换肤', 'startColorPicker'), false),
+        actionBtn('LTPO 30Hz', () => runHarmonyQuick('LTPO 30Hz', 'setExpectedFps&min=15&max=30&expected=30'), false),
+        actionBtn('LTPO 60Hz', () => runHarmonyQuick('LTPO 60Hz', 'setExpectedFps&min=30&max=60&expected=60'), false),
+        actionBtn('LTPO 120Hz', () => runHarmonyQuick('LTPO 120Hz', 'setExpectedFps&min=60&max=120&expected=120'), false),
       );
       body.append(ohosHarmonyQuickActions);
       const chipBox = el('div', 'ohw-chips');
@@ -875,6 +908,7 @@ export default function activate(folium) {
         }
       }, false));
       body.append(r);
+      grid.append(card);
     }
   }
 
@@ -898,8 +932,23 @@ export default function activate(folium) {
       fetchState();
       if (!timer) timer = setInterval(() => { if (mountedRoots.size > 0) fetchState(); }, 5000);
       return () => {
+        const fgSt = fgStateByRoot.get(root);
+        if (fgSt) {
+          fgSt.running = false;
+          stopFgDemoLoops(fgSt);
+          fgStateByRoot.delete(root);
+        }
+        const rtSt = routeBoxState.get(root);
+        if (rtSt && rtSt.timer) {
+          clearInterval(rtSt.timer);
+          rtSt.timer = null;
+        }
         mountedRoots.delete(root);
         root.remove();
+        if (mountedRoots.size === 0 && timer) {
+          clearInterval(timer);
+          timer = null;
+        }
       };
     },
   });
@@ -913,7 +962,7 @@ export default function activate(folium) {
 
   const cmdBlur = folium.registries.commands.register({
     id: 'toggle-handmade-glass',
-    label: { 'zh-CN': '开关手写鸿蒙毛玻璃', en: 'Toggle Handmade HarmonyOS Glass' },
+    label: { 'zh-CN': '开关透明毛玻璃', en: 'Toggle Handmade HarmonyOS Glass' },
     icon: 'sparkles',
     run: async () => {
       const st = state || await folium.rpc.call('hw.getState');

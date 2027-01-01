@@ -1,4 +1,4 @@
-import { avSession } from '@kit.AVSessionKit';
+import { AVCastPickerState, avSession } from '@kit.AVSessionKit';
 import { common, wantAgent, WantAgent } from '@kit.AbilityKit';
 import { audio } from '@kit.AudioKit';
 import { http } from '@kit.NetworkKit';
@@ -26,6 +26,11 @@ export interface AvSessionPayload {
 
 export type AvSessionEventHandler = (event: string, dataJson: string) => void;
 
+export interface OpenCastPickerResult {
+  ok: boolean;
+  error?: string;
+}
+
 const MAX_LYRIC_LENGTH = 65536;
 const MAX_SINGLE_LYRIC_LENGTH = 80;
 
@@ -52,6 +57,10 @@ export class AvSessionManager {
   private creatingSession: Promise<avSession.AVSession | null> | null = null;
   private context: common.UIAbilityContext | null = null;
   private onEvent: AvSessionEventHandler | null = null;
+  private onDebugLog: ((line: string) => void) | null = null;
+  private activeCastPicker: avSession.AVCastPickerHelper | null = null;
+  private castPickerOpening: boolean = false;
+  private lastCastPickerAtMs: number = 0;
   private currentAssetId: string = 'folia_track';
   private lastBaseMetaKey: string = '';
   private lastSingleLyric: string = '';
@@ -74,9 +83,83 @@ export class AvSessionManager {
   private lastPushAtMs: number = 0;
   private base64Helper: util.Base64Helper = new util.Base64Helper();
 
-  init(context: common.UIAbilityContext, onEvent: AvSessionEventHandler): void {
+  init(context: common.UIAbilityContext, onEvent: AvSessionEventHandler, onDebugLog?: (line: string) => void): void {
     this.context = context;
     this.onEvent = onEvent;
+    this.onDebugLog = onDebugLog ?? null;
+  }
+
+  private logCast(line: string): void {
+    console.info(line);
+    if (this.onDebugLog) {
+      this.onDebugLog(line);
+    }
+  }
+
+  private clearActiveCastPicker(): void {
+    if (this.activeCastPicker) {
+      const prev = this.activeCastPicker;
+      this.activeCastPicker = null;
+      try {
+        prev.off('pickerStateChange');
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  async openCastPicker(): Promise<OpenCastPickerResult> {
+    if (this.destroyed || !this.context) {
+      return { ok: false, error: 'context unavailable' };
+    }
+    if (!canIUse('SystemCapability.Multimedia.AVSession.AVCast')) {
+      this.logCast('[FoliaCast] AVCast capability unavailable');
+      return { ok: false, error: 'AVCast capability unavailable' };
+    }
+    const now = Date.now();
+    if (this.castPickerOpening || now - this.lastCastPickerAtMs < 500) {
+      return { ok: true };
+    }
+    this.castPickerOpening = true;
+    this.lastCastPickerAtMs = now;
+    try {
+      await this.ensureSession();
+      await this.ensureAudioSessionActivated();
+      this.clearActiveCastPicker();
+      const pickerHelper = new avSession.AVCastPickerHelper(this.context);
+      this.activeCastPicker = pickerHelper;
+      try {
+        pickerHelper.on('pickerStateChange', (state: AVCastPickerState) => {
+          this.logCast(`[FoliaCast] pickerStateChange state=${state}`);
+          if (state === AVCastPickerState.STATE_DISAPPEARING) {
+            try {
+              pickerHelper.off('pickerStateChange');
+            } catch {
+              // ignore
+            }
+            if (this.activeCastPicker === pickerHelper) {
+              this.activeCastPicker = null;
+            }
+          }
+        });
+      } catch {
+        // ignore listener registration warning
+      }
+      const options: avSession.AVCastPickerOptions = {
+        sessionType: 'audio',
+      };
+      await pickerHelper.select(options);
+      this.logCast('[FoliaCast] AVCastPickerHelper.select OK');
+      return { ok: true };
+    } catch (err) {
+      const e = err as BusinessError;
+      const msg = `code=${e?.code ?? 'unknown'} ${e?.message ?? String(err)}`;
+      this.logCast(`[FoliaCast] AVCastPickerHelper.select FAILED ${msg}`);
+      this.clearActiveCastPicker();
+      return { ok: false, error: msg };
+    } finally {
+      this.castPickerOpening = false;
+    }
   }
 
   private async releaseLastPixelMap(): Promise<void> {
@@ -464,6 +547,7 @@ export class AvSessionManager {
 
   async destroy(): Promise<void> {
     this.destroyed = true;
+    this.clearActiveCastPicker();
     this.metaGen += 1;
     this.pendingSyncPayload = null;
     if (this.pendingSyncWaiters.length > 0) {
