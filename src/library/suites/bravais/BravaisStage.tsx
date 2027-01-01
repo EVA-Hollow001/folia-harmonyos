@@ -4,7 +4,8 @@ import type { WallSlot } from '../../../components/wall/wallSlots';
 import { BRAVAIS_BLOCK_SHAPE, collectShapeSlots } from './bravaisWallShape';
 import { FLIP_MAX_TILES } from '../../../components/wall/flipPlan';
 import { useDevicePixelRatio, useMediaQuery } from '../../../hooks/useMediaQuery';
-import { LIBRARY_WALL_PORTRAIT_QUERY, resolveLibraryWallSeamHorizontal } from '../../../utils/libraryWallSeamDirection';
+import { LIBRARY_WALL_PORTRAIT_QUERY, isPortraitViewportRatio, resolveLibraryWallSeamHorizontal, resolveStableWallPortrait } from '../../../utils/libraryWallSeamDirection';
+import { isHarmonyMobile } from '../../../services/mobile/harmonyMobileHost';
 import { useReducedMotionFor } from '../../../hooks/useReducedMotionFor';
 import { useLatticeSettingsStore } from '../../../stores/useLatticeSettingsStore';
 import { useLibraryWallLookStore } from '../../../stores/useLibraryWallLookStore';
@@ -155,7 +156,51 @@ const BravaisStage: React.FC<LibrarySuiteStageProps> = ({
     const seamDirection = useLibraryWallLookStore(state => state.seamDirection);
     const collectionTilt = useLibraryWallLookStore(state => state.collectionTilt);
     const homeWideSeam = useLibraryWallLookStore(state => state.homeWideSeam);
-    const portrait = useMediaQuery(LIBRARY_WALL_PORTRAIT_QUERY);
+    const isFilterOpen = useBravaisUiStore(state => state.filterEditing);
+    const isSearchOpen = useBravaisHomeUiStore(state => state.searchOpen);
+    const mediaPortrait = useMediaQuery(LIBRARY_WALL_PORTRAIT_QUERY);
+    const stablePortraitRef = useRef<{ portrait: boolean; width: number } | null>(null);
+    const isMobileRuntime = isHarmonyMobile();
+    const currentViewportWidth = typeof window !== 'undefined' ? window.innerWidth : 0;
+    const screenWidth = typeof window !== 'undefined' ? (window.screen?.width ?? 0) : 0;
+    const screenHeight = typeof window !== 'undefined' ? (window.screen?.height ?? 0) : 0;
+    if (!stablePortraitRef.current) {
+        stablePortraitRef.current = {
+            portrait: mediaPortrait || (isMobileRuntime && isPortraitViewportRatio(screenWidth, screenHeight)),
+            width: currentViewportWidth,
+        };
+    }
+    const nonTextInputTypes = new Set(['checkbox', 'radio', 'range', 'button', 'submit', 'reset', 'file', 'color', 'image', 'hidden']);
+    const hasActiveEditableFocus = (): boolean => {
+        if (typeof document === 'undefined') return false;
+        const kbHeight = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--keyboard-height') || '0');
+        if (Number.isFinite(kbHeight) && kbHeight > 0) return true;
+        let active: Element | null = document.activeElement;
+        while (active && active.shadowRoot && active.shadowRoot.activeElement) {
+            active = active.shadowRoot.activeElement;
+        }
+        if (!active || !(active instanceof HTMLElement)) return false;
+        const tag = active.tagName.toUpperCase();
+        if (tag === 'TEXTAREA' || active.isContentEditable) return true;
+        if (tag === 'INPUT') {
+            const type = ((active as HTMLInputElement).type || 'text').toLowerCase();
+            return !nonTextInputTypes.has(type);
+        }
+        return false;
+    };
+    const portrait = resolveStableWallPortrait({
+        mediaPortrait,
+        prevPortrait: stablePortraitRef.current.portrait,
+        prevWidth: stablePortraitRef.current.width,
+        currentWidth: currentViewportWidth,
+        screenWidth,
+        screenHeight,
+        isMobileRuntime,
+        isTextEditing: isSearchOpen || isFilterOpen || hasActiveEditableFocus(),
+    });
+    if (portrait === mediaPortrait) {
+        stablePortraitRef.current = { portrait, width: currentViewportWidth };
+    }
     const seamHorizontal = resolveLibraryWallSeamHorizontal(seamDirection, portrait);
     // 换层编排里按层算开口时读最新的（不进回调的依赖）。
     const seamHorizontalRef = useRef(seamHorizontal);
@@ -175,8 +220,6 @@ const BravaisStage: React.FC<LibrarySuiteStageProps> = ({
     const seamLevel = useBravaisSeamStore(state => state.level);
     const panelFor = useBravaisUiStore(state => state.panelFor);
     const linkedKey = useBravaisUiStore(state => state.linkedKey);
-    const isFilterOpen = useBravaisUiStore(state => state.filterEditing);
-    const isSearchOpen = useBravaisHomeUiStore(state => state.searchOpen);
     const seamInputFor = useCallback((
         target: BravaisLayer,
         live?: { level: BravaisSeamLevel; panelFor: string | null; filterOpen: boolean; searchOpen: boolean },

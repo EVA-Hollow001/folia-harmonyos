@@ -4,8 +4,10 @@ import {
     LIBRARY_WALL_PORTRAIT_QUERY,
     LIBRARY_WALL_SEAM_DIRECTIONS,
     isLibraryWallSeamDirection,
+    isPortraitViewportRatio,
     normalizeLibraryWallSeamDirection,
     resolveLibraryWallSeamHorizontal,
+    resolveStableWallPortrait,
 } from '@/utils/libraryWallSeamDirection';
 
 // test/unit/utils/libraryWallSeamDirection.test.ts
@@ -47,5 +49,63 @@ describe('libraryWallSeamDirection', () => {
         expect(matchesPortraitQuery(900, 950)).toBe(false);
         expect(matchesPortraitQuery(1440, 900)).toBe(false);
         expect(matchesPortraitQuery(852, 393)).toBe(false);
+    });
+
+    it('keeps portrait seam orientation when soft keyboard shrinks height without changing width', () => {
+        expect(isPortraitViewportRatio(412, 915)).toBe(true);
+        expect(isPortraitViewportRatio(915, 412)).toBe(false);
+        expect(resolveStableWallPortrait({
+            mediaPortrait: false,
+            prevPortrait: true,
+            prevWidth: 412,
+            currentWidth: 412,
+            screenWidth: 412,
+            screenHeight: 915,
+            isMobileRuntime: true,
+            isTextEditing: true,
+        })).toBe(true);
+        expect(resolveStableWallPortrait({
+            mediaPortrait: false,
+            prevPortrait: true,
+            prevWidth: 412,
+            currentWidth: 412,
+            screenWidth: 412,
+            screenHeight: 915,
+            isMobileRuntime: true,
+            isTextEditing: false,
+        })).toBe(true);
+        expect(resolveStableWallPortrait({
+            mediaPortrait: false,
+            prevPortrait: true,
+            prevWidth: 412,
+            currentWidth: 412,
+            screenWidth: 915,
+            screenHeight: 412,
+            isMobileRuntime: false,
+            isTextEditing: true,
+        })).toBe(true);
+    });
+
+    it('switches to landscape on genuine width rotation and follows desktop non-editing resize', () => {
+        expect(resolveStableWallPortrait({
+            mediaPortrait: false,
+            prevPortrait: true,
+            prevWidth: 412,
+            currentWidth: 915,
+            screenWidth: 915,
+            screenHeight: 412,
+            isMobileRuntime: true,
+            isTextEditing: true,
+        })).toBe(false);
+        expect(resolveStableWallPortrait({
+            mediaPortrait: false,
+            prevPortrait: true,
+            prevWidth: 800,
+            currentWidth: 800,
+            screenWidth: 1440,
+            screenHeight: 900,
+            isMobileRuntime: false,
+            isTextEditing: false,
+        })).toBe(false);
     });
 });

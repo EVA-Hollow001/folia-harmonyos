@@ -38,3 +38,41 @@ export const resolveLibraryWallSeamHorizontal = (direction: LibraryWallSeamDirec
     if (direction === 'auto-reverse') return !portrait;
     return direction === 'horizontal';
 };
+
+/** 按宽高比判断是否满足「竖着的屏幕」（高 ≥ 宽 × 1.1）。 */
+export const isPortraitViewportRatio = (width: number, height: number): boolean => (
+    width > 0 && height > 0 && height >= width * 1.1
+);
+
+export type StableWallPortraitInput = {
+    mediaPortrait: boolean;
+    prevPortrait: boolean;
+    prevWidth: number;
+    currentWidth: number;
+    screenWidth: number;
+    screenHeight: number;
+    isMobileRuntime: boolean;
+    isTextEditing: boolean;
+};
+
+/**
+ * 防止手机软键盘 RESIZE 压扁可视高度后把竖屏误判成横屏，从而引发书库信息条换轴翻牌与 active.blur()。
+ * 仅在「原本竖屏、当前宽度未明显变化（非真横竖屏旋转）」且「正在输入或移动设备物理屏幕仍为竖屏」时保持竖屏。
+ */
+export const resolveStableWallPortrait = ({
+    mediaPortrait,
+    prevPortrait,
+    prevWidth,
+    currentWidth,
+    screenWidth,
+    screenHeight,
+    isMobileRuntime,
+    isTextEditing,
+}: StableWallPortraitInput): boolean => {
+    const widthUnchanged = prevWidth > 0 && Math.abs(currentWidth - prevWidth) <= 24;
+    if (prevPortrait && !mediaPortrait && widthUnchanged) {
+        if (isTextEditing) return true;
+        if (isMobileRuntime && isPortraitViewportRatio(screenWidth, screenHeight)) return true;
+    }
+    return mediaPortrait;
+};
