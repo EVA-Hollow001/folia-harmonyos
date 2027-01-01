@@ -88,6 +88,7 @@ const POSITIONS = [
   { id: 'bottom-left', label: '左下角（默认）', en: 'Bottom left (default)' },
   { id: 'bottom-right', label: '右下角', en: 'Bottom right' },
   { id: 'bottom-center', label: '底栏上方居中', en: 'Above bottom bar (center)' },
+  { id: 'top-right', label: '右上角', en: 'Top right' },
 ];
 
 const PALETTE_ORDER = ['theme', 'aurora', 'amber', 'glacier', 'neon'];
@@ -424,6 +425,8 @@ const mountStageWidget = (section, container, ctx, logger) => {
   let hiddenByDock = false;
   let effectiveMode = 'minimal';
   let avoidLiftPx = 0;
+  let effectiveAnchor = normalizePositionId(opts().position);
+  let lastReserveVal = '';
 
   const getSettingDisplayMode = () => {
     const m = displayModeOverride || opts().displayMode || 'auto';
@@ -573,6 +576,8 @@ const mountStageWidget = (section, container, ctx, logger) => {
     expandChip.style.color = inkMain;
 
     if (collapsed) {
+      shell.style.display = 'inline-flex';
+      shell.style.height = 'auto';
       shell.style.background = 'transparent';
       shell.style.boxShadow = 'none';
       shell.style.padding = '0';
@@ -583,19 +588,23 @@ const mountStageWidget = (section, container, ctx, logger) => {
       return;
     }
     const isMin = effectiveMode === 'minimal';
-    const transparent = isMin || opts().transparentBg === true;
-    shell.style.borderRadius = isMin ? '0px' : '14px';
-    shell.style.padding = isMin ? '0px' : '8px 11px 7px';
+    const transparent = opts().transparentBg === true;
+    shell.style.borderRadius = isMin ? '999px' : '14px';
+    shell.style.padding = isMin
+      ? (transparent ? '2px 4px' : '4px 6px 4px 10px')
+      : '7px 10px 6px';
     shell.style.background = transparent
       ? 'transparent'
-      : (isDay ? 'rgba(255,255,255,0.68)' : 'rgba(14,16,22,0.42)');
+      : (isMin
+          ? (isDay ? 'rgba(255,255,255,0.56)' : 'rgba(14,16,22,0.34)')
+          : (isDay ? 'rgba(255,255,255,0.68)' : 'rgba(14,16,22,0.42)'));
     shell.style.boxShadow = transparent
       ? 'none'
       : (isDay
           ? 'inset 0 1px 0 rgba(255,255,255,0.85), inset 0 0 0 1px rgba(24,24,27,0.08), 0 8px 24px rgba(15,23,42,0.12)'
           : 'inset 0 1px 0 rgba(255,255,255,0.14), inset 0 0 0 1px rgba(255,255,255,0.08), 0 10px 28px rgba(0,0,0,0.28)');
     for (const p of ['backdrop-filter', '-webkit-backdrop-filter']) {
-      try { shell.style.setProperty(p, transparent ? 'none' : 'blur(12px)'); } catch (_) {}
+      try { shell.style.setProperty(p, transparent ? 'none' : (isMin ? 'blur(10px)' : 'blur(12px)')); } catch (_) {}
     }
   };
 
@@ -611,7 +620,12 @@ const mountStageWidget = (section, container, ctx, logger) => {
       metersEl.style.display = 'none';
       specWrapEl.style.display = 'none';
       expandChip.style.display = 'inline-flex';
+      shell.style.display = 'inline-flex';
+      shell.style.flexDirection = 'row';
+      shell.style.alignItems = 'center';
+      shell.style.gap = '0px';
       shell.style.width = 'auto';
+      shell.style.height = 'auto';
       applySkin(cachedPalette);
       return;
     }
@@ -620,29 +634,63 @@ const mountStageWidget = (section, container, ctx, logger) => {
     specWrapEl.style.display = 'block';
 
     if (effectiveMode === 'minimal') {
-      shell.style.width = 'min(236px, calc(100vw - 32px))';
+      shell.style.display = 'flex';
+      shell.style.flexDirection = 'row';
+      shell.style.alignItems = 'center';
+      shell.style.gap = '7px';
+      shell.style.width = 'min(312px, calc(100vw - 28px))';
+      shell.style.height = '34px';
+      specWrapEl.style.order = '1';
+      specWrapEl.style.flex = '1 1 auto';
+      specWrapEl.style.minWidth = '96px';
+      capEl.style.order = '2';
+      capEl.style.flex = '0 0 auto';
       capEl.style.display = 'flex';
       capEl.style.justifyContent = 'flex-end';
-      capEl.style.marginBottom = '3px';
-      capEl.style.opacity = '0.82';
+      capEl.style.marginBottom = '0px';
+      capEl.style.opacity = '0.92';
       titleEl.style.display = 'none';
-      ctrlGroup.style.gap = '4px';
+      ctrlGroup.style.gap = '3px';
+      shapeBtn.style.height = '22px';
+      shapeBtn.style.padding = '0 7px';
+      shapeBtn.style.fontSize = '10px';
+      paletteBtn.style.width = '22px';
+      paletteBtn.style.height = '22px';
+      collapseBtn.style.width = '22px';
+      collapseBtn.style.height = '22px';
       metersEl.style.display = 'none';
-      canvas.style.height = meta.tall ? '48px' : '24px';
+      canvas.style.height = meta.tall ? '28px' : '22px';
       axisEl.style.display = 'none';
       axisEl.style.opacity = '0';
       axisEl.style.height = '0px';
       axisEl.style.marginTop = '0px';
     } else {
-      shell.style.width = '248px';
+      shell.style.display = 'block';
+      shell.style.flexDirection = '';
+      shell.style.alignItems = '';
+      shell.style.gap = '';
+      shell.style.width = '224px';
+      shell.style.height = 'auto';
+      specWrapEl.style.order = '';
+      specWrapEl.style.flex = '';
+      specWrapEl.style.minWidth = '';
+      capEl.style.order = '';
+      capEl.style.flex = '';
       capEl.style.display = 'flex';
       capEl.style.justifyContent = 'space-between';
-      capEl.style.marginBottom = '5px';
+      capEl.style.marginBottom = '4px';
       capEl.style.opacity = '1';
       titleEl.style.display = 'inline';
       ctrlGroup.style.gap = '4px';
+      shapeBtn.style.height = '24px';
+      shapeBtn.style.padding = '0 9px';
+      shapeBtn.style.fontSize = '10.5px';
+      paletteBtn.style.width = '24px';
+      paletteBtn.style.height = '24px';
+      collapseBtn.style.width = '24px';
+      collapseBtn.style.height = '24px';
       metersEl.style.display = 'flex';
-      canvas.style.height = meta.tall ? '88px' : '48px';
+      canvas.style.height = meta.tall ? '68px' : '38px';
       axisEl.style.display = meta.tall ? 'none' : 'block';
       axisEl.style.opacity = meta.tall ? '0' : '1';
       axisEl.style.height = meta.tall ? '0px' : '11px';
@@ -667,6 +715,26 @@ const mountStageWidget = (section, container, ctx, logger) => {
     sg.setTransform(d, 0, 0, d, 0, 0);
   };
 
+  const syncHostLyricReserve = () => {
+    try {
+      const rootEl = document.documentElement;
+      if (!rootEl) return;
+      const isPanelOpen = Boolean(typeof ctx.getDisplay === 'function' && ctx.getDisplay()?.isPanelOpen);
+      const needsReserve = appView === 'player'
+        && !isPanelOpen
+        && !hiddenByDock
+        && !collapsed
+        && (effectiveMode === 'minimal' || getSettingPosition() === 'bottom-center');
+      const nextVal = needsReserve
+        ? `${Math.min(120, Math.max(36, Math.round(shell.getBoundingClientRect().height || 34) + 10))}px`
+        : '0px';
+      if (nextVal !== lastReserveVal) {
+        lastReserveVal = nextVal;
+        rootEl.style.setProperty('--folia-sv-bottom-reserve', nextVal);
+      }
+    } catch (_) {}
+  };
+
   const applyVisibility = () => {
     const isPanelOpen = Boolean(typeof ctx.getDisplay === 'function' && ctx.getDisplay()?.isPanelOpen);
     const shouldHide = appView !== 'player' || isPanelOpen || hiddenByDock;
@@ -677,6 +745,7 @@ const mountStageWidget = (section, container, ctx, logger) => {
       shell.style.opacity = '1';
       shell.style.pointerEvents = collapsed ? 'auto' : 'none';
     }
+    syncHostLyricReserve();
   };
 
   // 查找可见底栏胶囊
@@ -748,20 +817,31 @@ const mountStageWidget = (section, container, ctx, logger) => {
 
   const applyAnchorPosition = (liftPx = 0) => {
     const pos = getSettingPosition();
-    shell.style.top = 'auto';
+    const cardAnchor = effectiveMode === 'card' ? effectiveAnchor : pos;
     if (collapsed) {
+      shell.style.top = 'auto';
       shell.style.left = 'auto';
       shell.style.right = isNarrow() ? '14px' : '24px';
       shell.style.transform = 'none';
       return;
     }
     if (effectiveMode === 'minimal' || pos === 'bottom-center') {
+      shell.style.top = 'auto';
       shell.style.right = 'auto';
       shell.style.left = '50%';
       shell.style.transform = 'translateX(-50%)';
       return;
     }
-    if (pos === 'bottom-right') {
+    if (cardAnchor === 'top-right') {
+      shell.style.top = 'calc(64px + var(--safe-area-top, 0px))';
+      shell.style.bottom = 'auto';
+      shell.style.left = 'auto';
+      shell.style.right = '24px';
+      shell.style.transform = 'none';
+      return;
+    }
+    shell.style.top = 'auto';
+    if (cardAnchor === 'bottom-right') {
       shell.style.left = 'auto';
       shell.style.right = '24px';
       shell.style.transform = 'none';
@@ -772,7 +852,7 @@ const mountStageWidget = (section, container, ctx, logger) => {
     }
     const baseBottom = 20;
     const cRect = container.getBoundingClientRect();
-    const curH = shell.getBoundingClientRect().height || 140;
+    const curH = shell.getBoundingClientRect().height || 120;
     // 严格保证 top >= cRect.top + 72，绝对不进入顶部标题栏拖拽区
     const maxSafeBottom = Math.max(baseBottom, Math.floor((cRect.height || window.innerHeight || 800) - curH - 72));
     shell.style.bottom = `${Math.min(maxSafeBottom, baseBottom + Math.max(0, liftPx))}px`;
@@ -788,18 +868,19 @@ const mountStageWidget = (section, container, ctx, logger) => {
 
     const ih = window.innerHeight || 0;
     if (rect && !dockExpanded && rect.height >= 40 && rect.height <= 110) {
-      const b = Math.max(16, Math.round(ih - rect.top + 10));
+      const b = Math.max(12, Math.round(ih - rect.top + 6));
       shell.style.bottom = `${b}px`;
     } else if (capsuleState === 'none') {
-      shell.style.bottom = 'calc(18px + env(safe-area-inset-bottom, 0px))';
+      shell.style.bottom = 'calc(14px + env(safe-area-inset-bottom, 0px))';
     } else {
       shell.style.bottom = isNarrow()
-        ? 'calc(84px + env(safe-area-inset-bottom, 0px))'
-        : 'calc(24px + env(safe-area-inset-bottom, 0px))';
+        ? 'calc(80px + env(safe-area-inset-bottom, 0px))'
+        : 'calc(20px + env(safe-area-inset-bottom, 0px))';
     }
 
     reveal();
     applyVisibility();
+    syncHostLyricReserve();
     applyAiStatementGap();
   };
 
@@ -811,9 +892,11 @@ const mountStageWidget = (section, container, ctx, logger) => {
       syncShapeChrome();
       if (effectiveMode === 'minimal' || collapsed || getSettingPosition() === 'bottom-center') {
         avoidLiftPx = 0;
+        effectiveAnchor = getSettingPosition();
         placeMinimalOrCollapsed();
       } else {
         hiddenByDock = false;
+        effectiveAnchor = getSettingPosition();
         applyAnchorPosition(avoidLiftPx);
         applyVisibility();
       }
@@ -876,6 +959,7 @@ const mountStageWidget = (section, container, ctx, logger) => {
       });
     }
     applyVisibility();
+    syncHostLyricReserve();
     triggerTick();
   };
 
@@ -968,12 +1052,23 @@ const mountStageWidget = (section, container, ctx, logger) => {
   ro.observe(canvas);
   resize();
 
-  /* 自动避让逻辑（仅在左下/右下卡片模式下向上微调，严禁进入顶部标题栏 y < 72） */
+  /* 自动避让逻辑（卡片模式优先切空角，严禁直冲居中歌词主区或顶部标题栏 y < 72） */
   const AVOID = {
-    step: 16, maxLift: 180,
+    step: 16, maxLift: 80,
     interval: 450, retryMax: 3200, forcedGap: 140,
-    bleedRatio: 0.6, minArea: 400, cols: 4, rows: 3,
+    bleedRatio: 0.6, minArea: 80, cols: 4, rows: 3,
     smoothBack: 3000, cooldown: 1200,
+  };
+
+  const rectForCorner = (corner, curW, curH, cRect, liftPx = 0) => {
+    if (corner === 'top-right') {
+      const safeTop = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--safe-area-top') || '0') || 0;
+      return { left: cRect.right - 24 - curW, top: cRect.top + 64 + safeTop, width: curW, height: curH };
+    }
+    if (corner === 'bottom-right') {
+      return { left: cRect.right - 24 - curW, top: cRect.bottom - 20 - liftPx - curH, width: curW, height: curH };
+    }
+    return { left: cRect.left + 24, top: cRect.bottom - 20 - liftPx - curH, width: curW, height: curH };
   };
 
   const hitRoot = (() => {
@@ -1069,18 +1164,22 @@ const mountStageWidget = (section, container, ctx, logger) => {
       return;
     }
 
+    const pref = getSettingPosition();
     const display = typeof ctx.getDisplay === 'function' ? ctx.getDisplay() : null;
     hiddenByDock = false;
-    if (opts().autoAvoid === false) {
+    if (opts().autoAvoid === false || pref === 'top-right') {
+      effectiveAnchor = pref;
       avoidLiftPx = 0;
       applyAnchorPosition(0);
       reveal();
       applyVisibility();
+      syncHostLyricReserve();
       return;
     }
     if (appView !== 'player' || (display && display.isPanelOpen)) {
       applyAnchorPosition(avoidLiftPx);
       applyVisibility();
+      syncHostLyricReserve();
       nextScan = now + AVOID.retryMax;
       return;
     }
@@ -1100,20 +1199,44 @@ const mountStageWidget = (section, container, ctx, logger) => {
     else { blocked = 0; if (!cleanSince) cleanSince = now; }
 
     const maxLift = Math.max(0, Math.min(AVOID.maxLift, Math.floor(cRect.height - cur.height - 92)));
+    let nextAnchor = effectiveAnchor;
     let nextLift = avoidLiftPx;
 
-    if (curScore === 0 && avoidLiftPx > 0 && now - cleanSince > AVOID.smoothBack && now >= cooldownUntil) {
-      const testBottom = { left: cur.left, top: cRect.bottom - 20 - cur.height, width: cur.width, height: cur.height };
-      if (scoreRect(testBottom, cRect) === 0) nextLift = 0;
+    if (curScore === 0 && (effectiveAnchor !== pref || avoidLiftPx > 0) && now - cleanSince > AVOID.smoothBack && now >= cooldownUntil) {
+      const testPref = rectForCorner(pref, cur.width, cur.height, cRect, 0);
+      if (scoreRect(testPref, cRect) === 0) {
+        nextAnchor = pref;
+        nextLift = 0;
+      }
     } else if (blocked >= 2 && now >= cooldownUntil) {
-      for (let lift = 0; lift <= maxLift; lift += AVOID.step) {
-        const cand = { left: cur.left, top: cRect.bottom - 20 - lift - cur.height, width: cur.width, height: cur.height };
-        if (cand.top < cRect.top + 72) break;
-        if (scoreRect(cand, cRect) === 0) { nextLift = lift; break; }
+      const altCorner = pref === 'bottom-left' ? 'bottom-right' : 'bottom-left';
+      const cornerOrder = [pref, altCorner, 'top-right'];
+      let pickedCorner = null;
+      for (const corner of cornerOrder) {
+        const cand = rectForCorner(corner, cur.width, cur.height, cRect, 0);
+        if (cand.top >= cRect.top + 60 && scoreRect(cand, cRect) === 0) {
+          pickedCorner = corner;
+          break;
+        }
+      }
+      if (pickedCorner) {
+        nextAnchor = pickedCorner;
+        nextLift = 0;
+      } else {
+        for (let lift = AVOID.step; lift <= maxLift; lift += AVOID.step) {
+          const cand = rectForCorner(pref, cur.width, cur.height, cRect, lift);
+          if (cand.top < cRect.top + 72) break;
+          if (scoreRect(cand, cRect) === 0) {
+            nextAnchor = pref;
+            nextLift = lift;
+            break;
+          }
+        }
       }
     }
 
-    if (nextLift !== avoidLiftPx) {
+    if (nextAnchor !== effectiveAnchor || nextLift !== avoidLiftPx) {
+      effectiveAnchor = nextAnchor;
       avoidLiftPx = nextLift;
       applyAnchorPosition(avoidLiftPx);
       cooldownUntil = now + AVOID.cooldown;
@@ -1123,6 +1246,7 @@ const mountStageWidget = (section, container, ctx, logger) => {
     nextScan = now + AVOID.interval;
     reveal();
     applyVisibility();
+    syncHostLyricReserve();
   };
 
   applyAnchorPosition(0);
@@ -1541,6 +1665,7 @@ const mountStageWidget = (section, container, ctx, logger) => {
     try { ro.disconnect(); } catch (_) {}
     try { dockMo && dockMo.disconnect(); } catch (_) {}
     try { co && co.disconnect(); } catch (_) {}
+    try { document.documentElement?.style.setProperty('--folia-sv-bottom-reserve', '0px'); } catch (_) {}
     try { shell.remove(); } catch (_) {}
     try {
       delete window.__foliaSvSetShape;

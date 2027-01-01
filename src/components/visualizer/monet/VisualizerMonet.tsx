@@ -306,7 +306,16 @@ const VisualizerMonet: React.FC<VisualizerMonetProps> = (props) => {
                         <div
                             className={`flex min-h-0 min-w-0 flex-1 flex-col justify-center px-5 py-5 sm:px-8 sm:py-6 lg:px-14 lg:py-8 2xl:px-20 ${mirrored ? 'items-end text-right' : ''}`}
                             data-monet-mirrored={mirrored ? '' : undefined}
-                            style={isHarmonyMobile() ? { paddingTop: 'calc(20px + var(--safe-area-top, 0px))', paddingBottom: 'calc(84px + var(--safe-area-bottom, 0px))' } : undefined}
+                            style={isHarmonyMobile()
+                                ? {
+                                    paddingTop: 'calc(20px + var(--safe-area-top, 0px))',
+                                    paddingBottom: 'calc(84px + var(--safe-area-bottom, 0px) + var(--folia-sv-bottom-reserve, 0px))',
+                                    transition: 'padding-bottom 220ms ease',
+                                }
+                                : {
+                                    paddingBottom: 'calc(1.5rem + var(--folia-sv-bottom-reserve, 0px))',
+                                    transition: 'padding-bottom 220ms ease',
+                                }}
                         >
                             <div className={`mb-3 space-y-1.5 ${mirrored ? 'flex w-full flex-col items-end' : ''}`} style={{ maxWidth: headerMaxWidth }}>
                                 <motion.div

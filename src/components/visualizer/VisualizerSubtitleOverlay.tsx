@@ -34,7 +34,8 @@ export const getUpcomingLyricsClassName = (blur = true): string => (
 const STAGE_WIDGET_SAFE_AREA_STYLE: React.CSSProperties = {
     paddingLeft: 'clamp(1rem, 17vw, 17rem)',
     paddingRight: 'clamp(1rem, 17vw, 17rem)',
-    paddingBottom: 'clamp(0.5rem, 4vh, 2rem)',
+    paddingBottom: 'calc(clamp(0.5rem, 4vh, 2rem) + var(--folia-sv-bottom-reserve, 0px))',
+    transition: 'padding-bottom 220ms ease',
 };
 
 interface VisualizerSubtitleOverlayProps {
