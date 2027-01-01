@@ -12,6 +12,8 @@ interface MobileModEntry {
     description: string | null;
     enabled: boolean;
     clientUrl: string | null;
+    iconUrl?: string | null;
+    previewUrl?: string | null;
     permissions: string[];
     hasMain: boolean;
     status: string;
@@ -113,6 +115,8 @@ function toRuntimeInfo(m: MobileModEntry): ModRuntimeInfo {
         folia: null,
         hasMain: m.hasMain,
         clientUrl: m.clientUrl,
+        iconUrl: m.iconUrl ?? null,
+        previewUrl: m.previewUrl ?? null,
         folium: m.folium === 2 ? 2 : 1,
         tier: 'user',
         kind: m.kind === 'source' ? 'source' : 'standard',

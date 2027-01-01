@@ -241,6 +241,7 @@ export const buildSettingsCommandContext = (
         toggleShuffleRoundNoRepeat: () => audio.handleToggleShuffleRoundNoRepeat(
             !useAudioSettingsStore.getState().shuffleRoundNoRepeat,
         ),
+        toggleTrueRandomMode: () => audio.handleToggleTrueRandomMode(),
         toggleTrackClickFilteredQueue: () => {
             const state = useAudioSettingsStore.getState();
             state.handleToggleTrackClickPlaysFilteredOnly(!state.trackClickPlaysFilteredOnly);

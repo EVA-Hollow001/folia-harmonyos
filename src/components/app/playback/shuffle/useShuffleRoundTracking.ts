@@ -57,8 +57,8 @@ export const useShuffleRoundTracking = ({
     const reshuffledRef = useRef<{ orderHash: string; currentKey: string } | null>(null);
 
     useEffect(() => {
-        const { shuffleRoundNoRepeat, loopMode } = useAudioSettingsStore.getState();
-        if (!shuffleRoundNoRepeat || !currentSong || isFmMode || isStageActive) return;
+        const { shuffleRoundNoRepeat, trueRandomMode, loopMode } = useAudioSettingsStore.getState();
+        if (!shuffleRoundNoRepeat || trueRandomMode || !currentSong || isFmMode || isStageActive) return;
         const state = readShuffleRoundState();
         const currentKey = getPlaybackSongKey(currentSong);
         const step = decideRoundStep({

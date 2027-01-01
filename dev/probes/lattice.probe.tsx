@@ -117,6 +117,7 @@ function LatticeProbe({ covers = 'off', queueLength = 12, withLyrics = false, wi
                 slotSecondary: 'lyrics-timeline',
                 slotContext: {
                     onShuffle: () => {}, canShuffle: true,
+                    trueRandomMode: false, onToggleTrueRandom: () => {},
                     onLike: () => {}, isLiked: false, likeDisabled: false,
                     invokeCommandById: setCommand, canInvokeCommandById: () => true,
                 },

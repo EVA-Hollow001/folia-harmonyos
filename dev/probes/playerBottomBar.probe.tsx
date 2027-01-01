@@ -121,6 +121,8 @@ const PlayerBottomBarProbe: React.FC = () => {
                 slotContext={{
                     onShuffle: () => setSlotHits(hits => [...hits, 'shuffle']),
                     canShuffle: true,
+                    trueRandomMode: false,
+                    onToggleTrueRandom: () => setSlotHits(hits => [...hits, 'true-random']),
                     onLike: () => setSlotHits(hits => [...hits, 'like']),
                     isLiked: false,
                     likeDisabled: false,

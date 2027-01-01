@@ -50,6 +50,8 @@ const TrackTitleNavigatorProbe: React.FC = () => {
                 slotContext={{
                     onShuffle: () => {},
                     canShuffle: false,
+                    trueRandomMode: false,
+                    onToggleTrueRandom: () => {},
                     onLike: () => {},
                     isLiked: false,
                     likeDisabled: true,

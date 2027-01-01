@@ -1,8 +1,9 @@
 import React from 'react';
 import { List, useListRef, type RowComponentProps } from 'react-window';
-import { ListEnd, ListMusic, ListPlus, NotebookPen, PanelsTopLeft, Shuffle, Trash2 } from 'lucide-react';
+import { Dices, ListEnd, ListMusic, ListPlus, NotebookPen, PanelsTopLeft, Shuffle, Trash2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { SongResult } from '../../types';
+import { useAudioSettingsStore } from '../../stores/useAudioSettingsStore';
 import TextInputDialog from '../shared/TextInputDialog';
 import { Button } from '../modal/settings/kit';
 import { useKitReducedMotion } from '../modal/settings/kit/motion';
@@ -146,6 +147,8 @@ const QueueTab: React.FC<QueueTabProps> = ({
 }) => {
     const { t } = useTranslation();
     const reduced = useKitReducedMotion();
+    const trueRandomMode = useAudioSettingsStore(state => state.trueRandomMode);
+    const toggleTrueRandom = useAudioSettingsStore(state => state.handleToggleTrueRandomMode);
     const currentSongKey = currentSong ? getPlaybackSongKey(currentSong) : null;
     // As tall as its rows up to the most it shows; never under two rows, so in a very low window
     // the tab scrolls instead.
@@ -265,6 +268,15 @@ const QueueTab: React.FC<QueueTabProps> = ({
                             <PanelsTopLeft size={15} />
                         </PanelIconButton>
                     )}
+                    <PanelIconButton
+                        size="s"
+                        filled={trueRandomMode}
+                        pressed={trueRandomMode}
+                        label={t(trueRandomMode ? 'queue.trueRandomOn' : 'queue.trueRandomOff')}
+                        onClick={() => toggleTrueRandom()}
+                    >
+                        <Dices size={15} className={trueRandomMode ? 'text-[color:var(--st-accent)]' : undefined} />
+                    </PanelIconButton>
                     {onShuffle && (
                         <PanelIconButton size="s" label={t('queue.shuffle')} onClick={onShuffle}>
                             <Shuffle size={15} />

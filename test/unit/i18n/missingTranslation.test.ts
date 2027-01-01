@@ -117,6 +117,8 @@ describe('player control slot loop action resolution', () => {
             onNext: () => {},
             onShuffle: () => {},
             canShuffle: true,
+            trueRandomMode: false,
+            onToggleTrueRandom: () => {},
             onLike: () => {},
             isLiked: false,
             likeDisabled: false,

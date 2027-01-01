@@ -5,6 +5,7 @@ import type { NextTrackOptions } from '../../types/appPlayback';
 import type { HifiPlaybackStatus, PlaybackRoute } from '../../types/hifi';
 import { useAudioSettingsStore } from '../../stores/useAudioSettingsStore';
 import { useHifiSettingsStore } from '../../stores/useHifiSettingsStore';
+import { peekTrueRandomNext, useTrueRandomStore } from '../../stores/useTrueRandomStore';
 import { setPlayerState, usePlaybackStore } from '../../stores/usePlaybackStore';
 import { hifiEngine, useHifiEngineStore } from '../../services/hifi/hifiEngine';
 import { hifiMediaShim } from '../../services/hifi/hifiMediaShim';
@@ -60,8 +61,13 @@ export const hifiGaplessNextSong = (
     if (engineTrackKey !== current.trackKey || (engineStatus !== 'playing' && engineStatus !== 'paused')) return null;
     if (loopMode === 'one') return null;
     if (!currentSong || getPlaybackSongKey(currentSong) !== current.songKey) return null;
-    const nextIndex = nextQueueIndex(playQueue.length, queueIndexOf(playQueue, currentSong), queueLoopMode(loopMode, isFmMode));
-    const next = nextIndex >= 0 ? playQueue[nextIndex] : null;
+    let next: SongResult | null = null;
+    if (!isFmMode && useAudioSettingsStore.getState().trueRandomMode) {
+        next = peekTrueRandomNext(playQueue, currentSong);
+    } else {
+        const nextIndex = nextQueueIndex(playQueue.length, queueIndexOf(playQueue, currentSong), queueLoopMode(loopMode, isFmMode));
+        next = nextIndex >= 0 ? playQueue[nextIndex] : null;
+    }
     if (!next) return null;
     const songKey = getPlaybackSongKey(next);
     if (songKey === current.songKey) return null;
@@ -135,6 +141,8 @@ export function useHifiGaplessPreload({ handleNextTrack, playSong, loopMode, isF
     const eqEnabled = useAudioSettingsStore(state => state.audioEqualizerSettings.enabled);
     const runtimeAvailable = useHifiEngineStore(state => state.runtime?.available === true);
     const circuitOpen = useHifiEngineStore(state => state.circuitOpen);
+    const trueRandomMode = useAudioSettingsStore(state => state.trueRandomMode);
+    const trueRandomNextKey = useTrueRandomStore(state => state.pendingNextKey);
 
     const latestRef = useRef<GaplessFollowParams>({ handleNextTrack, playSong });
     useEffect(() => {
@@ -144,9 +152,9 @@ export function useHifiGaplessPreload({ handleNextTrack, playSong, loopMode, isF
     const desired = useMemo(() => hifiGaplessNextSong({
         playbackRoute, current, loadState, engineTrackKey, engineStatus, playQueue, currentSong, loopMode, isFmMode,
     }),
-    // enabled、navidrome、bypassEqualizer、eqEnabled、runtimeAvailable、circuitOpen 不在函数体里，是 hifiRouteFor 读的。
+    // enabled、navidrome、bypassEqualizer、eqEnabled、runtimeAvailable、circuitOpen、trueRandomMode、trueRandomNextKey 不在函数体里，是内部读取的。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [bypassEqualizer, circuitOpen, current, currentSong, enabled, engineStatus, engineTrackKey, eqEnabled, isFmMode, loadState, loopMode, navidrome, playQueue, playbackRoute, runtimeAvailable]);
+    [bypassEqualizer, circuitOpen, current, currentSong, enabled, engineStatus, engineTrackKey, eqEnabled, isFmMode, loadState, loopMode, navidrome, playQueue, playbackRoute, runtimeAvailable, trueRandomMode, trueRandomNextKey]);
     const desiredKey = desired ? getPlaybackSongKey(desired) : null;
     const desiredRef = useRef<SongResult | null>(desired);
     useEffect(() => {

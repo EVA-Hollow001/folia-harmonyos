@@ -147,11 +147,14 @@ const CONTENT_TYPES = {
     // Folium 2.0 (plan §4.6): a `folium: 2` mod's own icons, images and language tables.
     '.svg': 'image/svg+xml',
     '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
     '.webp': 'image/webp',
     '.json': 'application/json; charset=utf-8',
 };
 // Only a `folium: 2` mod's files are served with these; a `folium: 1` mod keeps the scripts-only rule of 1.9.
-const FOLIUM_2_STATIC_EXTENSIONS = new Set(['.svg', '.png', '.webp', '.json']);
+const FOLIUM_2_STATIC_EXTENSIONS = new Set(['.svg', '.png', '.jpg', '.jpeg', '.webp', '.json']);
+const ARTWORK_EXTENSIONS = new Set(['.svg', '.png', '.jpg', '.jpeg', '.webp']);
 
 /*
  * Scheme privileges for folia-mod, exported as data instead of a registration
@@ -203,7 +206,7 @@ const attachModProtocolHandler = (
     protocol,
     resolveModDirectory,
     resolvePickedFile = () => null,
-    { resolveModFolium = () => 1, resolveMediaHandler = () => null, legacyMediaSchemes = [] } = {},
+    { resolveModFolium = () => 1, resolveMediaHandler = () => null, resolveModArtworkDirectory = () => null, legacyMediaSchemes = [] } = {},
 ) => {
     for (const { scheme, modId } of legacyMediaSchemes) {
         protocol.handle(scheme, (request) => {
@@ -235,11 +238,6 @@ const attachModProtocolHandler = (
                 return filePath ? servePickedFile(request, filePath) : new Response('Unknown file', { status: 404 });
             }
             const modId = decodePathSegment(url.host);
-            const modDirectory = modId ? resolveModDirectory(modId) : null;
-            if (!modDirectory) {
-                return new Response('Unknown mod', { status: 404 });
-            }
-
             const segments = url.pathname.split('/').filter(Boolean).map(decodePathSegment);
             // A segment is one path step after decoding: `%2F` inside it (`a%2F..%2Fx`) would smuggle `..` past this
             // check into the `_media` handler's path, which has no folder of its own to stay inside of.
@@ -247,15 +245,40 @@ const attachModProtocolHandler = (
                 || segment.includes('\\') || path.isAbsolute(segment))) {
                 return new Response('Invalid path', { status: 400 });
             }
+            const relativePath = segments.join('/');
+            const extension = path.extname(relativePath).toLowerCase();
+
+            // Allow declared mod.icon / mod.preview artwork for discovered mods even when disabled or Folium 1.
+            const tryServeArtwork = () => {
+                if (!modId || !relativePath || !ARTWORK_EXTENSIONS.has(extension)) return null;
+                const artwork = resolveModArtworkDirectory(modId);
+                if (!artwork || !artwork.dirPath) return null;
+                if (relativePath !== artwork.icon && relativePath !== artwork.preview) return null;
+                const resolvedRoot = path.resolve(artwork.dirPath);
+                const artPath = path.resolve(resolvedRoot, relativePath);
+                if (!artPath.startsWith(resolvedRoot + path.sep) || !fs.existsSync(artPath)) return null;
+                const artData = fs.readFileSync(artPath);
+                return new Response(artData, {
+                    status: 200,
+                    headers: {
+                        'Content-Type': CONTENT_TYPES[extension],
+                        'Cache-Control': 'no-store',
+                        'X-Content-Type-Options': 'nosniff',
+                    },
+                });
+            };
+
+            const modDirectory = modId ? resolveModDirectory(modId) : null;
+            if (!modDirectory) {
+                return tryServeArtwork() ?? new Response('Unknown mod', { status: 404 });
+            }
             if (segments[0] === MEDIA_ROUTE) {
                 return serveModMedia(request, url, segments.slice(1), resolveMediaHandler, modId);
             }
-            const relativePath = segments.join('/');
-            const extension = path.extname(relativePath).toLowerCase();
             const servable = SERVABLE_EXTENSIONS.has(extension)
                 || (FOLIUM_2_STATIC_EXTENSIONS.has(extension) && resolveModFolium(modId) === 2);
             if (!relativePath || !servable) {
-                return new Response('Forbidden file type', { status: 403 });
+                return tryServeArtwork() ?? new Response('Forbidden file type', { status: 403 });
             }
 
             const absolutePath = path.join(modDirectory, relativePath);

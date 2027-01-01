@@ -1,4 +1,6 @@
 import { fmNextIsUnfetchedAt, nextQueueIndex, queueIndexOf } from '../../../../utils/playbackNeighbors';
+import { useAudioSettingsStore } from '../../../../stores/useAudioSettingsStore';
+import { peekTrueRandomNext } from '../../../../stores/useTrueRandomStore';
 import type { SongResult } from '../../../../types';
 // src/components/app/overlays/now-playing-toast/resolveNextUpTrack.ts
 
@@ -45,6 +47,9 @@ export const resolveNextUpTrack = ({
 
     if (currentIndex < 0 && !fallbackToQueueHead) {
         return null;
+    }
+    if (!isFmMode && useAudioSettingsStore.getState().trueRandomMode && playQueue.length > 1) {
+        return peekTrueRandomNext(playQueue, song);
     }
     const nextIndex = nextQueueIndex(playQueue.length, currentIndex, loopMode);
     return nextIndex >= 0 ? playQueue[nextIndex] ?? null : null;

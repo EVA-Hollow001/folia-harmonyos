@@ -593,6 +593,8 @@ ${partition}`;
             // Client entries are only exposed for mods that are enabled and
             // loaded; the protocol handler enforces the same rule per request.
             clientUrl: entry.status === 'loaded' ? clientUrl(entry) : null,
+            iconUrl: entry.manifest.icon ? `folia-mod://${entry.manifest.id}/${entry.manifest.icon}?v=${versionTag(entry)}` : null,
+            previewUrl: entry.manifest.preview ? `folia-mod://${entry.manifest.id}/${entry.manifest.preview}?v=${versionTag(entry)}` : null,
             status: entry.status,
             error: entry.error,
             enabled: entry.enabled,
@@ -1907,6 +1909,12 @@ ${partition}`;
     };
     attachModProtocolHandler(protocol, resolveModDirectory, resolvePickedFile, {
         resolveModFolium: (modId) => mods.get(modId)?.manifest?.folium ?? 1,
+        resolveModArtworkDirectory: (modId) => {
+            const rt = mods.get(modId);
+            return rt?.dirPath
+                ? { dirPath: rt.dirPath, icon: rt.manifest?.icon ?? null, preview: rt.manifest?.preview ?? null }
+                : null;
+        },
         // A `_media` route answers only while its mod runs (its main entry registered the handler).
         resolveMediaHandler: (modId, name) => (mods.get(modId)?.status === 'loaded' ? mediaHandlers.get(modId)?.get(name) ?? null : null),
         // The schemes built-in platforms served media under before they became mods: saved songs still name them.

@@ -90,6 +90,8 @@ const PlayerBarModButtonsProbe: React.FC = () => {
                 slotContext={{
                     onShuffle: () => { },
                     canShuffle: true,
+                    trueRandomMode: false,
+                    onToggleTrueRandom: () => { },
                     onLike: () => { },
                     isLiked: false,
                     likeDisabled: false,

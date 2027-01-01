@@ -52,6 +52,13 @@ import { applyQueueAddBehavior, queueForPlayingNow } from '../../../../utils/que
 import { moveQueueItem } from '../../../../utils/queueReorder';
 import { shuffledCopy } from '../../../../utils/shuffledCopy';
 import { shuffleQueueInRounds, useShuffleRoundTracking } from '../shuffle/useShuffleRoundTracking';
+import {
+    clearTrueRandomState,
+    consumeTrueRandomNext,
+    peekOrRollTrueRandomNext,
+    popTrueRandomPrevIndex,
+    rerollTrueRandomNext,
+} from '../../../../stores/useTrueRandomStore';
 import { buildStagePlayerSnapshot, resolveStagePlayerQueueItemIndex } from '../../../../utils/stagePlayerSnapshot';
 import type { LocalLibraryDisplayCatalog } from '../../../../services/playbackAdapters';
 import {
@@ -322,6 +329,7 @@ export function usePlaybackQueueController({
     const { t } = useTranslation();
     const audioQuality = useAudioSettingsStore(state => state.audioQuality);
     const loopMode = useAudioSettingsStore(state => state.loopMode);
+    const trueRandomMode = useAudioSettingsStore(state => state.trueRandomMode);
     const activePlaybackContext = usePlaybackStore(state => state.activePlaybackContext);
     const currentSong = usePlaybackStore(state => state.currentSong);
     const playQueue = usePlaybackStore(state => state.playQueue);
@@ -1370,6 +1378,15 @@ export function usePlaybackQueueController({
         onAddNavidromeSongsToQueue,
     ]);
 
+    // 真随机模式：在 effect 内预摇下一首（避免 render 期写 store），供下一首按钮、预告卡片和 HiFi 无缝预载保持一致。
+    useEffect(() => {
+        if (!trueRandomMode || isFmMode || isNowPlayingStageActive || loopMode === 'one' || !currentSong || playQueue.length <= 1) {
+            if (!trueRandomMode) clearTrueRandomState();
+            return;
+        }
+        peekOrRollTrueRandomNext(playQueue, currentSong, isQueueSongPlayable);
+    }, [currentSong, isFmMode, isNowPlayingStageActive, loopMode, playQueue, trueRandomMode]);
+
     const handleNextTrack = useCallback(async (options?: NextTrackOptions) => {
         if (isNowPlayingStageActive) return;
         // The FM top-up below waits for the radio: a whole-queue write during that wait has ended FM.
@@ -1492,7 +1509,19 @@ export function usePlaybackQueueController({
             return;
         }
 
-        const nextIndex = nextPlayableQueueIndex(playQueue, currentIndex, indexLoopMode, isQueueSongPlayable);
+        const stepFromSong = heldSong ?? options?.fromSong ?? currentSong;
+        let nextIndex = -1;
+        if (trueRandomMode && !isFmMode) {
+            nextIndex = consumeTrueRandomNext(playQueue, stepFromSong, isQueueSongPlayable, {
+                recordHistory: options?.unavailableSkipCount === undefined && !options?.fromSong,
+                excludeKey: options?.fromSong ? getPlaybackSongKey(options.fromSong) : null,
+            });
+            if (nextIndex < 0 && playQueue.length === 1 && loopMode === 'all' && isQueueSongPlayable(playQueue[0])) {
+                nextIndex = 0;
+            }
+        } else {
+            nextIndex = nextPlayableQueueIndex(playQueue, currentIndex, indexLoopMode, isQueueSongPlayable);
+        }
 
         if (nextIndex >= 0) {
             void playSong(playQueue[nextIndex], playQueue, isFmMode, {
@@ -1504,7 +1533,7 @@ export function usePlaybackQueueController({
         } else if (options?.allowStopOnMissing) {
             stopAtQueueEnd();
         }
-    }, [audioRef, currentSong, endHeldTransition, getDisplaySong, isFmMode, isNowPlayingStageActive, loopMode, playQueue, playSong, setPlayQueue, setPlayerState, shouldNavigateToPlayerOnTrackChange]);
+    }, [audioRef, currentSong, endHeldTransition, getDisplaySong, isFmMode, isNowPlayingStageActive, loopMode, playQueue, playSong, setPlayQueue, setPlayerState, shouldNavigateToPlayerOnTrackChange, trueRandomMode]);
 
     const handlePrevTrack = useCallback(() => {
         if (isNowPlayingStageActive) return;
@@ -1515,9 +1544,16 @@ export function usePlaybackQueueController({
         // replays the current song instead of going past it.
         const heldSong = getDisplaySong?.() ?? null;
         if (heldSong) endHeldTransition?.();
-        const currentIndex = queueIndexOf(playQueue, heldSong ?? currentSong);
-        // Nor does Personal FM jump back from its first track to the newest one at the queue's end.
-        const prevIndex = prevQueueIndex(playQueue.length, currentIndex, queueLoopMode(loopMode, isFmMode));
+        const stepFromSong = heldSong ?? currentSong;
+        const currentIndex = queueIndexOf(playQueue, stepFromSong);
+        let prevIndex = -1;
+        if (trueRandomMode && !isFmMode) {
+            prevIndex = popTrueRandomPrevIndex(playQueue, stepFromSong);
+        }
+        if (prevIndex < 0) {
+            // Nor does Personal FM jump back from its first track to the newest one at the queue's end.
+            prevIndex = prevQueueIndex(playQueue.length, currentIndex, queueLoopMode(loopMode, isFmMode));
+        }
 
         if (prevIndex >= 0) {
             void playSong(playQueue[prevIndex], playQueue, isFmMode, {
@@ -1525,7 +1561,7 @@ export function usePlaybackQueueController({
                 manualQueueStep: true,
             });
         }
-    }, [currentSong, endHeldTransition, getDisplaySong, isFmMode, isNowPlayingStageActive, loopMode, playQueue, playSong, shouldNavigateToPlayerOnTrackChange]);
+    }, [currentSong, endHeldTransition, getDisplaySong, isFmMode, isNowPlayingStageActive, loopMode, playQueue, playSong, shouldNavigateToPlayerOnTrackChange, trueRandomMode]);
 
     // A failure's buttons may be pressed long after: they call the newest handleNextTrack / playSong, with
     // the queue of that moment. The failures of playSong use it too; their closures read `.current` only
@@ -1918,14 +1954,14 @@ export function usePlaybackQueueController({
             songsToShuffle = [...playQueue];
         }
 
-        for (let index = songsToShuffle.length - 1; index > 0; index -= 1) {
-            const randomIndex = Math.floor(Math.random() * (index + 1));
-            [songsToShuffle[index], songsToShuffle[randomIndex]] = [songsToShuffle[randomIndex], songsToShuffle[index]];
-        }
+        songsToShuffle = shuffledCopy(songsToShuffle);
 
         const nextQueue = firstSong ? [firstSong, ...songsToShuffle] : songsToShuffle;
 
         setPlayQueue(nextQueue);
+        if (useAudioSettingsStore.getState().trueRandomMode) {
+            rerollTrueRandomNext(nextQueue, currentSong, isQueueSongPlayable);
+        }
         setStatusMsg({ type: 'success', text: t('status.queueShuffled') || 'Queue Shuffled', channel: 'play-mode' });
 
         if (currentSong && nextQueue.length > 1) {

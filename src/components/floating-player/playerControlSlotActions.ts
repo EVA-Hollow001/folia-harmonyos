@@ -1,4 +1,4 @@
-import { Captions, ChartBar, Crosshair, Heart, LayoutGrid, ListMusic, PanelsTopLeft, Pin, Repeat, Shuffle, SkipBack, SkipForward, Star, Timer, Volume2 } from 'lucide-react';
+import { Captions, ChartBar, Crosshair, Dices, Heart, LayoutGrid, ListMusic, PanelsTopLeft, Pin, Repeat, Shuffle, SkipBack, SkipForward, Star, Timer, Volume2 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import type { PlayerControlSlotActionId } from '../../types/playerControlSlots';
 import { noteLoopButtonPress } from '../../services/ponder/loopShuffleHint';
@@ -25,6 +25,8 @@ export type PlayerControlSlotContext = {
     canNext: boolean;
     onShuffle: () => void;
     canShuffle: boolean;
+    trueRandomMode: boolean;
+    onToggleTrueRandom: () => void;
     onLike: () => void;
     isLiked: boolean;
     likeDisabled: boolean;
@@ -61,6 +63,7 @@ export const PLAYER_CONTROL_SLOT_OPTIONS: readonly { id: PlayerControlSlotAction
     { id: 'prev', icon: SkipBack, labelKey: 'options.playerControlSlotAction_prev' },
     { id: 'next', icon: SkipForward, labelKey: 'options.playerControlSlotAction_next' },
     { id: 'shuffle', icon: Shuffle, labelKey: 'options.playerControlSlotAction_shuffle' },
+    { id: 'true-random', icon: Dices, labelKey: 'options.playerControlSlotAction_trueRandom' },
     { id: 'like', icon: Heart, labelKey: 'options.playerControlSlotAction_like' },
     { id: 'lyrics-timeline', icon: ChartBar, labelKey: 'options.playerControlSlotAction_lyricsTimeline' },
     { id: 'volume', icon: Volume2, labelKey: 'options.playerControlSlotAction_volume' },
@@ -83,6 +86,7 @@ export const PLAYER_CONTROL_SLOT_COMMAND_IDS: Readonly<Record<Exclude<PlayerCont
     prev: 'playback-prev',
     next: 'playback-next',
     shuffle: 'playback-shuffle',
+    'true-random': 'playback-true-random',
     like: 'playback-like',
     volume: 'playback-volume',
     queue: 'queue',
@@ -150,6 +154,15 @@ export const resolvePlayerControlSlot = (
                 disabled: !context.canShuffle,
                 onActivate: context.onShuffle,
                 labelKey: 'options.playerControlSlotAction_shuffle',
+            };
+        case 'true-random':
+            return {
+                icon: Dices,
+                filled: false,
+                active: context.trueRandomMode,
+                disabled: !context.canShuffle && !context.trueRandomMode,
+                onActivate: context.onToggleTrueRandom,
+                labelKey: 'options.playerControlSlotAction_trueRandom',
             };
         case 'like':
             return {

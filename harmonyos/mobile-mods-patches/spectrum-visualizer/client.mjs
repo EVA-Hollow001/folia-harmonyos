@@ -18,6 +18,66 @@ const SHAPES = [
   { id: 'halo', label: '液态极光球', en: 'Halo Orb', tall: true },
 ];
 
+const SIGNATURE_SPECTRUM_SVG = `<svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+  <rect x="1.5" y="7" width="1.8" height="4.2" rx="0.9" fill="currentColor" opacity="0.58"/>
+  <rect x="4.3" y="4.5" width="1.8" height="8" rx="0.9" fill="currentColor" opacity="0.8"/>
+  <rect x="7.1" y="2" width="1.8" height="12" rx="0.9" fill="currentColor"/>
+  <rect x="9.9" y="4.8" width="1.8" height="7.6" rx="0.9" fill="currentColor" opacity="0.8"/>
+  <rect x="12.7" y="6.8" width="1.8" height="4.6" rx="0.9" fill="currentColor" opacity="0.58"/>
+</svg>`;
+
+const COLLAPSE_ICON_SVG = `<svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+  <path d="M4 6.5L8 10.5L12 6.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>`;
+
+const SHAPE_ICON_SVG = {
+  bars: `<svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+    <rect x="1.6" y="8.2" width="2.1" height="5.3" rx="1.05" fill="currentColor" opacity="0.62"/>
+    <rect x="4.8" y="4.6" width="2.1" height="8.9" rx="1.05" fill="currentColor" opacity="0.86"/>
+    <rect x="8" y="2.5" width="2.1" height="11" rx="1.05" fill="currentColor"/>
+    <rect x="11.2" y="6.1" width="2.1" height="7.4" rx="1.05" fill="currentColor" opacity="0.76"/>
+  </svg>`,
+  mirror: `<svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+    <path d="M1.5 8H14.5" stroke="currentColor" stroke-width="1" stroke-linecap="round" opacity="0.35"/>
+    <rect x="2.2" y="5.6" width="1.9" height="4.8" rx="0.95" fill="currentColor" opacity="0.65"/>
+    <rect x="5.4" y="3.2" width="1.9" height="9.6" rx="0.95" fill="currentColor"/>
+    <rect x="8.6" y="4.4" width="1.9" height="7.2" rx="0.95" fill="currentColor" opacity="0.85"/>
+    <rect x="11.8" y="6.2" width="1.9" height="3.6" rx="0.95" fill="currentColor" opacity="0.6"/>
+  </svg>`,
+  wave: `<svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+    <path d="M1.5 9.6C3.4 9.6 3.7 4 5.7 4C7.7 4 8.2 12 10.3 12C12.2 12 12.7 6.8 14.5 6.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+    <circle cx="5.7" cy="4" r="1.2" fill="currentColor" opacity="0.65"/>
+    <circle cx="10.3" cy="12" r="1.2" fill="currentColor" opacity="0.65"/>
+  </svg>`,
+  ring: `<svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+    <circle cx="8" cy="8" r="3.4" stroke="currentColor" stroke-width="1.25" opacity="0.55"/>
+    <path d="M8 1.6V3.2M8 12.8V14.4M1.6 8H3.2M12.8 8H14.4M3.5 3.5L4.6 4.6M11.4 11.4L12.5 12.5M12.5 3.5L11.4 4.6M4.6 11.4L3.5 12.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>
+  </svg>`,
+  mountain: `<svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+    <path d="M1.5 12.5L5.2 6.8L8.2 10.4L10.7 5.2L14.5 12.5Z" fill="currentColor" opacity="0.32"/>
+    <path d="M1.5 12.5L5.2 6.8L8.2 10.4L10.7 5.2L14.5 12.5" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round"/>
+  </svg>`,
+  dots: `<svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+    <circle cx="3" cy="11.5" r="1.25" fill="currentColor" opacity="0.6"/>
+    <circle cx="3" cy="8.2" r="1.25" fill="currentColor" opacity="0.45"/>
+    <circle cx="6.4" cy="11.5" r="1.25" fill="currentColor" opacity="0.85"/>
+    <circle cx="6.4" cy="8.2" r="1.25" fill="currentColor" opacity="0.85"/>
+    <circle cx="6.4" cy="4.9" r="1.25" fill="currentColor"/>
+    <circle cx="9.8" cy="11.5" r="1.25" fill="currentColor" opacity="0.72"/>
+    <circle cx="9.8" cy="8.2" r="1.25" fill="currentColor" opacity="0.72"/>
+    <circle cx="13" cy="11.5" r="1.25" fill="currentColor" opacity="0.58"/>
+  </svg>`,
+  ribbon: `<svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+    <path d="M1.5 8C3.5 4.2 6.2 4.2 8 8C9.8 11.8 12.5 11.8 14.5 8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+    <path d="M1.5 8C3.5 11.8 6.2 11.8 8 8C9.8 4.2 12.5 4.2 14.5 8" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" opacity="0.48"/>
+  </svg>`,
+  halo: `<svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+    <circle cx="8" cy="8" r="5.6" fill="currentColor" opacity="0.24"/>
+    <circle cx="8" cy="8" r="3.4" stroke="currentColor" stroke-width="1.45"/>
+    <circle cx="8" cy="8" r="1.15" fill="currentColor" opacity="0.85"/>
+  </svg>`,
+};
+
 const DISPLAY_MODES = [
   { id: 'auto', label: '自动（窄屏极简）', en: 'Auto (minimal on narrow)' },
   { id: 'minimal', label: '极简透明条', en: 'Minimal transparent strip' },
@@ -414,7 +474,7 @@ const mountStageWidget = (section, container, ctx, logger) => {
           color:rgba(244,247,251,.94);
           font:10.5px/1 system-ui,'PingFang SC',sans-serif;
           transition:background .15s ease,border-color .15s ease,opacity .15s ease;
-        ">◈ <span data-sv-shape-label>分频柱</span></button>
+        "><span data-sv-shape-icon style="display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;flex:none;">${SHAPE_ICON_SVG.bars}</span><span data-sv-shape-label>分频柱</span></button>
         <button type="button" class="sv-palette-btn" data-sv-interactive="1" title="点击切换配色主题" style="
           pointer-events:auto;cursor:pointer;touch-action:manipulation;user-select:none;-webkit-app-region:no-drag;
           display:inline-flex;align-items:center;justify-content:center;
@@ -430,9 +490,8 @@ const mountStageWidget = (section, container, ctx, logger) => {
           border:1px solid rgba(255,255,255,.16);
           background:rgba(255,255,255,.09);
           color:rgba(244,247,251,.88);
-          font:12px/1 system-ui,sans-serif;
           transition:background .15s ease,opacity .15s ease;
-        ">—</button>
+        ">${COLLAPSE_ICON_SVG}</button>
       </div>
     </div>
 
@@ -454,11 +513,12 @@ const mountStageWidget = (section, container, ctx, logger) => {
       height:26px;padding:0 11px;border-radius:999px;
       border:1px solid rgba(255,255,255,.18);
       background:rgba(14,16,22,.46);
+      box-shadow:inset 0 1px 0 rgba(255,255,255,.22),0 6px 18px rgba(0,0,0,.24);
       color:rgba(244,247,251,.94);
       font:11px/1 system-ui,'PingFang SC',sans-serif;
       backdrop-filter:blur(10px);
       -webkit-backdrop-filter:blur(10px);
-    ">◈ <span>频谱</span></button>
+    "><span style="display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;flex:none;">${SIGNATURE_SPECTRUM_SVG}</span><span>频谱</span></button>
   `;
 
   const capEl = shell.querySelector('.sv-cap');
@@ -472,6 +532,7 @@ const mountStageWidget = (section, container, ctx, logger) => {
   const powerEl = shell.querySelector('[data-meter="power"]');
   const peakEl = shell.querySelector('[data-meter="peak"]');
   const shapeBtn = shell.querySelector('.sv-shape-btn');
+  const shapeIconEl = shell.querySelector('[data-sv-shape-icon]');
   const shapeLabelEl = shell.querySelector('[data-sv-shape-label]');
   const paletteBtn = shell.querySelector('.sv-palette-btn');
   const paletteDotEl = shell.querySelector('[data-sv-palette-dot]');
@@ -540,6 +601,7 @@ const mountStageWidget = (section, container, ctx, logger) => {
 
   const syncShapeChrome = () => {
     const meta = findShape(activeShape);
+    if (shapeIconEl) shapeIconEl.innerHTML = SHAPE_ICON_SVG[meta.id] || SHAPE_ICON_SVG.bars;
     if (shapeLabelEl) shapeLabelEl.textContent = meta.label;
     shell.setAttribute('data-sv-shape', meta.id);
     shell.setAttribute('data-sv-palette', activePalette);
@@ -1096,14 +1158,15 @@ const mountStageWidget = (section, container, ctx, logger) => {
   const co = typeof ResizeObserver === 'function' ? new ResizeObserver(() => schedulePlace(true)) : null;
   if (co) co.observe(container);
 
-  const offSub = typeof ctx.subscribe === 'function'
-    ? ctx.subscribe(() => {
-        cachedPalette = resolvePalette(activePalette, ctx);
-        lastPaletteSig = '';
-        applySkin(cachedPalette);
-        applyVisibility();
-      })
-    : null;
+  const onCtxChange = () => {
+    cachedPalette = resolvePalette(activePalette, ctx);
+    lastPaletteSig = '';
+    applySkin(cachedPalette);
+    applyVisibility();
+  };
+  const offSub = typeof ctx.onChange === 'function'
+    ? ctx.onChange(onCtxChange)
+    : (typeof ctx.subscribe === 'function' ? ctx.subscribe(onCtxChange) : null);
 
   /* ---- 频率轴 ---- */
   let axisSpecLen = -1, axisSr = -1;

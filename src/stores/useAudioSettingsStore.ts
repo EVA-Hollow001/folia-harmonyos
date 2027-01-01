@@ -87,6 +87,11 @@ export const AUTO_SKIP_UNPLAYABLE_KEY = 'folia_auto_skip_unplayable';
 export const SHUFFLE_ROUND_NO_REPEAT_KEY = 'folia_shuffle_round_no_repeat';
 
 /**
+ * 「真随机模式」：每切一首通过硬件级 CSPRNG 从当前队列可播曲目中等概率独立抽歌，并保留「上一首」回溯历史栈。
+ */
+export const TRUE_RANDOM_MODE_KEY = 'folia_true_random_mode';
+
+/**
  * 集合里开着筛选时点一首歌：开着只把筛出的歌放进队列；关着（默认）放整个集合的可播放曲目，从点的这首开始。
  * 筛选只是临时缩小显示，「播放全部 / 随机 / 入队」这类批量操作照旧只作用于筛出的歌，不看这个开关。
  */
@@ -257,6 +262,8 @@ export type AudioSettingsState = {
     autoSkipUnplayable: boolean;
     /** Shuffle in rounds: songs heard this round go after the rest; a finished round reshuffles under list loop. Off by default. */
     shuffleRoundNoRepeat: boolean;
+    /** True random mode: independently draws every next track via hardware CSPRNG with a full Previous history stack. */
+    trueRandomMode: boolean;
     /** With a collection filtered, clicking a song queues only the filtered songs instead of the whole collection. Off by default. */
     trackClickPlaysFilteredOnly: boolean;
     audioOutputDeviceId: string;
@@ -285,6 +292,7 @@ export type AudioSettingsState = {
     handleTogglePlaybackFade: (enable: boolean) => void;
     handleToggleAutoSkipUnplayable: (enable: boolean) => void;
     handleToggleShuffleRoundNoRepeat: (enable: boolean) => void;
+    handleToggleTrueRandomMode: (enable?: boolean) => void;
     handleToggleTrackClickPlaysFilteredOnly: (enable: boolean) => void;
     handleSetAudioOutputDeviceId: (deviceId: string) => void;
     /*
@@ -377,6 +385,7 @@ export const useAudioSettingsStore = create<AudioSettingsState>((set, get) => ({
     // Off unless asked for: skipping a song the listener picked is not something to do by default.
     autoSkipUnplayable: getStoredBoolean(AUTO_SKIP_UNPLAYABLE_KEY, false),
     shuffleRoundNoRepeat: getStoredBoolean(SHUFFLE_ROUND_NO_REPEAT_KEY, false),
+    trueRandomMode: getStoredBoolean(TRUE_RANDOM_MODE_KEY, false),
     trackClickPlaysFilteredOnly: getStoredBoolean(TRACK_CLICK_FILTERED_QUEUE_KEY, false),
     audioOutputDeviceId: readStoredAudioOutputDeviceId(),
     audioEqualizerSettings: initialAudioEqualizerSettings,
@@ -443,6 +452,17 @@ export const useAudioSettingsStore = create<AudioSettingsState>((set, get) => ({
     handleToggleShuffleRoundNoRepeat: (enable) => {
         setStoredBoolean(SHUFFLE_ROUND_NO_REPEAT_KEY, enable);
         set({ shuffleRoundNoRepeat: enable });
+    },
+    handleToggleTrueRandomMode: (enable) => {
+        const next = enable === undefined ? !get().trueRandomMode : Boolean(enable);
+        if (next === get().trueRandomMode) return;
+        setStoredBoolean(TRUE_RANDOM_MODE_KEY, next);
+        set({ trueRandomMode: next });
+        setStatusMessage({
+            type: 'success',
+            text: i18n.t(next ? 'notifications.trueRandomOn' : 'notifications.trueRandomOff'),
+            channel: 'play-mode',
+        });
     },
     handleToggleTrackClickPlaysFilteredOnly: (enable) => {
         setStoredBoolean(TRACK_CLICK_FILTERED_QUEUE_KEY, enable);
@@ -588,6 +608,7 @@ export const selectAudioSettingsSnapshot = (state: AudioSettingsState) => ({
     playbackFadeEnabled: state.playbackFadeEnabled,
     autoSkipUnplayable: state.autoSkipUnplayable,
     shuffleRoundNoRepeat: state.shuffleRoundNoRepeat,
+    trueRandomMode: state.trueRandomMode,
     audioOutputDeviceId: state.audioOutputDeviceId,
     audioEqualizerSettings: state.audioEqualizerSettings,
     isAudioEqualizerOpen: state.isAudioEqualizerOpen,
@@ -604,6 +625,7 @@ export const selectAudioSettingsSnapshot = (state: AudioSettingsState) => ({
     handleTogglePlaybackFade: state.handleTogglePlaybackFade,
     handleToggleAutoSkipUnplayable: state.handleToggleAutoSkipUnplayable,
     handleToggleShuffleRoundNoRepeat: state.handleToggleShuffleRoundNoRepeat,
+    handleToggleTrueRandomMode: state.handleToggleTrueRandomMode,
     handleSetAudioOutputDeviceId: state.handleSetAudioOutputDeviceId,
     handleSetAudioEqualizerSettings: state.handleSetAudioEqualizerSettings,
     handleApplyAudioSoundPreset: state.handleApplyAudioSoundPreset,

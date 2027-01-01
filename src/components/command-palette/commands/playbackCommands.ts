@@ -1,5 +1,5 @@
 import { PlayerState } from '../../../types';
-import { Heart, ListX, Pause, Pencil, Piano, Play, Repeat, Search, Shuffle, SkipBack, SkipForward, Star, Undo2, Volume1, Volume2, VolumeX } from 'lucide-react';
+import { Dices, Heart, ListX, Pause, Pencil, Piano, Play, Repeat, Search, Shuffle, SkipBack, SkipForward, Star, Undo2, Volume1, Volume2, VolumeX } from 'lucide-react';
 import { executeModeCommand } from './executeModeCommand';
 import { queueCommand } from './queueCommand';
 import { volumeCommand } from './volumeCommand';
@@ -182,6 +182,15 @@ export const playbackCommands: CommandPaletteCommand[] = [
         // The palette's context does not say whether the stage is playing, so that part is false.
         isAvailable: context => (context ? canShuffleQueue(context.playback.queue.length, context.playback.isFmMode, false) : true),
     }),
+    createToggleCommand(
+        'playback-true-random',
+        'playback',
+        'True random mode',
+        'Toggle drawing every next track independently via hardware CSPRNG with Previous history',
+        ['true random', 'random', 'dice', '真随机', '真随机模式', '完全随机'],
+        context => context.settings.toggleTrueRandomMode(),
+        { icon: Dices },
+    ),
     {
         id: 'playback-clear-queue',
         isAvailable: context => (context ? !context.playback.isFmMode && context.playback.queue.length > 0 : true),

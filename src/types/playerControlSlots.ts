@@ -10,6 +10,7 @@ export type PlayerControlSlotActionId =
     | 'prev'
     | 'next'
     | 'shuffle'
+    | 'true-random'
     | 'like'
     | 'lyrics-timeline'
     | 'volume'
@@ -27,6 +28,7 @@ export const PLAYER_CONTROL_SLOT_ACTION_IDS: readonly PlayerControlSlotActionId[
     'prev',
     'next',
     'shuffle',
+    'true-random',
     'like',
     'lyrics-timeline',
     'volume',

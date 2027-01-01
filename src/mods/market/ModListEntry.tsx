@@ -20,7 +20,7 @@ const hueOf = (id: string) => {
 
 /* The mod's picture, cut to a square from the middle; a letter on a colour of its id without one. */
 export const ModIcon: React.FC<{ item: ModViewItem; size: number }> = ({ item, size }) => {
-    const preview = item.market?.preview?.url ?? null;
+    const preview = item.installed?.iconUrl ?? item.installed?.previewUrl ?? item.market?.preview?.url ?? null;
     const style: React.CSSProperties = { width: size, height: size, borderRadius: Math.round(size / 4.5) };
     if (preview) {
         return (

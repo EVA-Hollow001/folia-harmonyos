@@ -1,5 +1,7 @@
 import { getPlaybackSongKey } from './appPlaybackGuards';
 import { resolvePlaybackSongArtist, resolvePlaybackSongCoverUrl } from './playbackSongMeta';
+import { useAudioSettingsStore } from '../stores/useAudioSettingsStore';
+import { peekTrueRandomNext, peekTrueRandomPrevIndex } from '../stores/useTrueRandomStore';
 import type { SongResult, StageLoopMode } from '../types';
 // src/utils/playbackNeighbors.ts
 // 队列里「上一首 / 下一首」的规则只写在这里。前半是下标规则，都是纯函数（不碰 React、store、时钟），
@@ -118,6 +120,7 @@ export const hasTrackToSkipTo = (
 ): boolean => (
     currentIndex >= 0 && (
         hasTrackAfter(queueLength, currentIndex, loopMode)
+        || (!isFmMode && queueLength > 1 && useAudioSettingsStore.getState().trueRandomMode)
         || (isFmMode && fmNextIsUnfetchedAt(queueLength, currentIndex))
     )
 );
@@ -137,6 +140,10 @@ export const nextTransitionSong = (
     const currentKey = getPlaybackSongKey(currentSong);
     const index = queueIndexOfKey(queue, currentKey);
     if (isFmMode && fmNextIsUnfetchedAt(queue.length, index)) return null;
+    if (!isFmMode && loopMode !== 'one' && useAudioSettingsStore.getState().trueRandomMode) {
+        const rolled = peekTrueRandomNext(queue, currentSong);
+        return rolled && getPlaybackSongKey(rolled) !== currentKey ? rolled : null;
+    }
 
     const next = hasTrackAfter(queue.length, index, loopMode)
         ? queue[nextQueueIndex(queue.length, index, loopMode)]
@@ -226,7 +233,21 @@ export const resolvePlaybackNeighbors = ({
     };
 
     const indexLoopMode = queueLoopMode(loopMode, isFmMode);
-    const prevIndex = prevQueueIndex(playQueue.length, currentIndex, indexLoopMode);
+    const trueRandom = !isFmMode && useAudioSettingsStore.getState().trueRandomMode;
+    let prevIndex = trueRandom ? peekTrueRandomPrevIndex(playQueue, currentSong) : -1;
+    if (prevIndex < 0) {
+        prevIndex = prevQueueIndex(playQueue.length, currentIndex, indexLoopMode);
+    }
+
+    if (trueRandom && loopMode !== 'one' && playQueue.length > 1) {
+        const rolled = peekTrueRandomNext(playQueue, currentSong);
+        const rolledIdx = rolled ? queueIndexOf(playQueue, rolled) : -1;
+        return {
+            prev: prevIndex >= 0 ? neighborAt(prevIndex) : blockedNeighbor(),
+            next: rolledIdx >= 0 ? neighborAt(rolledIdx) : unknownNeighbor(),
+        };
+    }
+
     const nextIndex = nextQueueIndex(playQueue.length, currentIndex, indexLoopMode);
 
     // FM 走到队列末尾时会追加新曲目再跳，标题此刻无法预知

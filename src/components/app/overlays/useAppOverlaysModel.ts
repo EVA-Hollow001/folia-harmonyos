@@ -8,6 +8,8 @@ import { useSearchNavigationStore } from '../../../stores/useSearchNavigationSto
 import { useThemeSettingsStore } from '../../../stores/useThemeSettingsStore';
 import { useStageSettingsStore } from '../../../stores/useStageSettingsStore';
 import { usePlayerChromeSettingsStore } from '../../../stores/usePlayerChromeSettingsStore';
+import { useAudioSettingsStore } from '../../../stores/useAudioSettingsStore';
+import { useTrueRandomStore } from '../../../stores/useTrueRandomStore';
 import { useTranslation } from 'react-i18next';
 import {
     selectDisplayCoverUrl,
@@ -52,6 +54,10 @@ export const useAppOverlaysModel = (deps: AppOverlaysDeps): AppOverlaysModel => 
     const playQueue = usePlaybackStore(state => state.playQueue);
     const isFmMode = usePlaybackStore(state => state.isFmMode);
     const activePlaybackContext = usePlaybackStore(state => state.activePlaybackContext);
+    const trueRandomMode = useAudioSettingsStore(state => state.trueRandomMode);
+    const handleToggleTrueRandomMode = useAudioSettingsStore(state => state.handleToggleTrueRandomMode);
+    const trueRandomNextKey = useTrueRandomStore(state => state.pendingNextKey);
+    const trueRandomHistoryLen = useTrueRandomStore(state => state.historyKeys.length);
     // The held picture, not the live one: a blend keeps song, lyrics, duration and cover describing
     // the same track for its whole length. See the note on `coverUrl` above.
     const displaySong = usePlaybackStore(selectDisplaySong);
@@ -62,6 +68,8 @@ export const useAppOverlaysModel = (deps: AppOverlaysDeps): AppOverlaysModel => 
     const playerControlSlotContext = useMemo(() => ({
         onShuffle: deps.shuffleQueue,
         canShuffle: canShuffleQueue(playQueue.length, isFmMode, deps.isNowPlayingStageActive),
+        trueRandomMode,
+        onToggleTrueRandom: () => handleToggleTrueRandomMode(),
         onLike: deps.handleLike,
         isLiked: deps.isDisplaySongLiked,
         likeDisabled: resolveLikeAvailability(
@@ -81,8 +89,10 @@ export const useAppOverlaysModel = (deps: AppOverlaysDeps): AppOverlaysModel => 
         deps.isNowPlayingStageActive,
         deps.shuffleQueue,
         displaySong,
+        handleToggleTrueRandomMode,
         isFmMode,
         playQueue.length,
+        trueRandomMode,
     ]);
 
     return useMemo(() => buildAppOverlaysModel({
@@ -146,6 +156,9 @@ export const useAppOverlaysModel = (deps: AppOverlaysDeps): AppOverlaysModel => 
         playerControlSlotSecondary,
         playerControlSlotContext,
         handleSetPlayerBottomBarOffset,
+        trueRandomMode,
+        trueRandomNextKey,
+        trueRandomHistoryLen,
         t,
     ]);
 };

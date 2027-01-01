@@ -39,6 +39,7 @@ const O = {
     transcode: option(SOUND, 'transcodeFallback', 'options.transcodeFallback', { electronOnly: true }),
     queueBehavior: option(BEHAVIOR, 'queueDefaultBehavior', 'options.queueDefaultBehavior'),
     autoSkipUnplayable: option(BEHAVIOR, 'autoSkipUnplayable', 'options.autoSkipUnplayable'),
+    trueRandomMode: option(BEHAVIOR, 'trueRandomMode', 'options.trueRandomMode'),
     shuffleRoundNoRepeat: option(BEHAVIOR, 'shuffleRoundNoRepeat', 'options.shuffleRoundNoRepeat'),
     trackClickFilteredQueue: option(BEHAVIOR, 'trackClickFilteredQueue', 'options.trackClickFilteredQueue'),
     preventSleep: option(BEHAVIOR, 'preventDisplaySleepDuringPlayback', 'options.preventDisplaySleepDuringPlayback', { electronOnly: true }),
@@ -80,6 +81,7 @@ const PlaybackPage: React.FC = () => {
         transcode: state.enableTranscodeFallback,
         queueBehavior: state.queueAddBehavior,
         autoSkipUnplayable: state.autoSkipUnplayable,
+        trueRandomMode: state.trueRandomMode,
         shuffleRoundNoRepeat: state.shuffleRoundNoRepeat,
         trackClickFilteredQueue: state.trackClickPlaysFilteredOnly,
         setMediaCache: state.handleToggleMediaCache,
@@ -87,6 +89,7 @@ const PlaybackPage: React.FC = () => {
         setTranscode: state.handleToggleTranscodeFallback,
         setQueueBehavior: state.handleSetQueueAddBehavior,
         setAutoSkipUnplayable: state.handleToggleAutoSkipUnplayable,
+        setTrueRandomMode: state.handleToggleTrueRandomMode,
         setShuffleRoundNoRepeat: state.handleToggleShuffleRoundNoRepeat,
         setTrackClickFilteredQueue: state.handleToggleTrackClickPlaysFilteredOnly,
     })));
@@ -234,6 +237,9 @@ const PlaybackPage: React.FC = () => {
                 </Row>
                 <Row option={O.autoSkipUnplayable} note={t('options.autoSkipUnplayableDesc')}>
                     <Toggle checked={audio.autoSkipUnplayable} onChange={audio.setAutoSkipUnplayable} />
+                </Row>
+                <Row option={O.trueRandomMode} note={t('options.trueRandomModeDesc')}>
+                    <Toggle checked={audio.trueRandomMode} onChange={audio.setTrueRandomMode} />
                 </Row>
                 <Row option={O.shuffleRoundNoRepeat} note={t('options.shuffleRoundNoRepeatDesc')}>
                     <Toggle checked={audio.shuffleRoundNoRepeat} onChange={audio.setShuffleRoundNoRepeat} />

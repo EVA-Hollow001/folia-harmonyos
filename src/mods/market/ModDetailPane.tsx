@@ -95,15 +95,16 @@ export const ModDetailPane: React.FC<ModDetailPaneProps> = ({ item, narrow, cost
     const [menuOpen, setMenuOpen] = useState(false);
     const menuRef = useRef<HTMLDivElement>(null);
 
+    const localOrMarketPreview = item.installed?.previewUrl ?? market?.preview?.url ?? null;
     const tabs = useMemo(() => {
         const list: Array<{ id: Tab; label: string; dot?: boolean }> = [{ id: 'readme', label: t('mods.view.tabReadme') }];
-        if (market?.preview) list.push({ id: 'preview', label: t('mods.view.tabPreview') });
+        if (localOrMarketPreview) list.push({ id: 'preview', label: t('mods.view.tabPreview') });
         if (mod) list.push({ id: 'settings', label: t('mods.view.tabSettings') });
         if (!awesome) list.push({ id: 'permissions', label: t('mods.view.tabPermissions') });
         if (mod) list.push({ id: 'runtime', label: t('mods.view.tabRuntime'), dot: Boolean(mod.error && mod.error !== 'community-off') || mod.trustStale });
         if (!awesome) list.push({ id: 'version', label: t('mods.view.tabVersion') });
         return list;
-    }, [awesome, market?.preview, mod, t]);
+    }, [awesome, localOrMarketPreview, mod, t]);
     // An installed mod opens on its own settings, the way the old list row did; anything else on its README.
     const [tab, setTab] = useState<Tab>(mod ? 'settings' : 'readme');
     const [descExpanded, setDescExpanded] = useState(false);
@@ -295,19 +296,19 @@ export const ModDetailPane: React.FC<ModDetailPaneProps> = ({ item, narrow, cost
 
             <Tabs tabs={tabs} activeId={shownTab} onSelect={(id) => setTab(id as Tab)} label={item.name} className="mt-3" />
             <div className="pt-3">
-                {shownTab === 'preview' && market?.preview ? (
-                    <img src={market.preview.url} alt={t('mods.view.tabPreview')} className="max-h-[70vh] max-w-full self-start rounded-lg" />
+                {shownTab === 'preview' && localOrMarketPreview ? (
+                    <img src={localOrMarketPreview} alt={t('mods.view.tabPreview')} className="max-h-[70vh] max-w-full self-start rounded-lg" />
                 ) : null}
                 {shownTab === 'readme' ? (
                     readmeUrl && readme?.text ? (
-                        <ReadmeView text={readme.text} base={readmeUrl} imageOrigin={catalogOrigin} imageBase={readmeImageBaseUrl} previewImageUrl={market?.preview?.url ?? null} />
+                        <ReadmeView text={readme.text} base={readmeUrl} imageOrigin={catalogOrigin} imageBase={readmeImageBaseUrl} previewImageUrl={localOrMarketPreview} />
                     ) : readmeUrl && (!readme || (readme.text === null && !readme.error)) ? (
                         <div className="text-[12px] text-[color:var(--st-t3)]">{t('mods.view.loading')}</div>
                     ) : (
                         <div className="flex flex-col gap-3">
                             {item.description ? <p className="text-[13px] leading-[21px] text-[color:var(--st-t1)]">{item.description}</p> : null}
-                            {market?.preview ? <img src={market.preview.url} alt="" loading="lazy" className="max-h-[320px] max-w-full self-start rounded-lg" /> : null}
-                            {!item.description && !market?.preview ? <span className="text-[12px] text-[color:var(--st-t3)]">{t('mods.view.noReadme')}</span> : null}
+                            {localOrMarketPreview ? <img src={localOrMarketPreview} alt="" loading="lazy" className="max-h-[320px] max-w-full self-start rounded-lg" /> : null}
+                            {!item.description && !localOrMarketPreview ? <span className="text-[12px] text-[color:var(--st-t3)]">{t('mods.view.noReadme')}</span> : null}
                         </div>
                     )
                 ) : null}

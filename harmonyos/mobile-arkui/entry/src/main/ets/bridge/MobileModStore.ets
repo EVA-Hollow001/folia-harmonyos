@@ -19,6 +19,8 @@ export interface MobileModManifest {
   description?: string | Record<string, string>;
   client?: string;
   main?: string;
+  icon?: string;
+  preview?: string;
   permissions?: string[];
   kind?: string;
   defaultEnabled?: boolean;
@@ -45,6 +47,8 @@ export interface MobileModEntry {
   description: string | null;
   enabled: boolean;
   clientUrl: string | null;
+  iconUrl?: string | null;
+  previewUrl?: string | null;
   permissions: string[];
   hasMain: boolean;
   status: string;
@@ -64,6 +68,8 @@ interface BuiltinModIndexItem {
   author?: string | null;
   description?: string | null;
   client?: string | null;
+  icon?: string | null;
+  preview?: string | null;
   hasMain?: boolean;
   permissions?: string[];
   kind?: string;
@@ -430,6 +436,9 @@ export class MobileModStore {
           ? explicit !== false
           : (b.defaultEnabled !== undefined ? b.defaultEnabled === true : (MOBILE_DEFAULT_OFF_MODS.indexOf(b.id) < 0));
         const clientFile = b.client ?? '';
+        const iconFile = b.icon ?? '';
+        const previewFile = b.preview ?? '';
+        const verTag = encodeURIComponent(this.builtinIndex?.bundleVersion ?? '1');
         const hasMain = b.hasMain === true;
         const isSource = b.kind === 'source' || (Array.isArray(b.sources) && b.sources.length > 0);
         const entry: MobileModEntry = {
@@ -439,7 +448,9 @@ export class MobileModStore {
           author: b.author ?? null,
           description: b.description ?? null,
           enabled,
-          clientUrl: clientFile ? `https://folia.local/mobile-mods/${b.id}/${clientFile}?v=${encodeURIComponent(this.builtinIndex?.bundleVersion ?? '1')}` : null,
+          clientUrl: clientFile ? `https://folia.local/mobile-mods/${b.id}/${clientFile}?v=${verTag}` : null,
+          iconUrl: iconFile ? `https://folia.local/mobile-mods/${b.id}/${iconFile}?v=${verTag}` : null,
+          previewUrl: previewFile ? `https://folia.local/mobile-mods/${b.id}/${previewFile}?v=${verTag}` : null,
           permissions: normalizePermissions(b.permissions),
           hasMain,
           status: !clientFile ? 'error' : (enabled ? 'loaded' : 'disabled'),
@@ -470,6 +481,9 @@ export class MobileModStore {
           const enabled = explicit !== undefined ? explicit !== false : (MOBILE_DEFAULT_OFF_MODS.indexOf(m.id) < 0);
           const hasMain = Boolean(m.main);
           const clientFile = m.client ?? '';
+          const iconFile = typeof m.icon === 'string' ? m.icon : '';
+          const previewFile = typeof m.preview === 'string' ? m.preview : '';
+          const diskVerTag = encodeURIComponent(m.version || '1');
           const mappedSources: MobileModSourceEntry[] | undefined = Array.isArray(m.sources)
             ? m.sources.map((s: MobileModManifestSource): MobileModSourceEntry => ({
                 localId: s.id,
@@ -488,7 +502,9 @@ export class MobileModStore {
             author: m.author ?? null,
             description: pickLocaleText(m.description, '') || null,
             enabled,
-            clientUrl: clientFile ? `https://folia.local/mobile-mods/${m.id}/${clientFile}?v=${encodeURIComponent(m.version || '1')}` : null,
+            clientUrl: clientFile ? `https://folia.local/mobile-mods/${m.id}/${clientFile}?v=${diskVerTag}` : null,
+            iconUrl: iconFile ? `https://folia.local/mobile-mods/${m.id}/${iconFile}?v=${diskVerTag}` : null,
+            previewUrl: previewFile ? `https://folia.local/mobile-mods/${m.id}/${previewFile}?v=${diskVerTag}` : null,
             permissions: normalizePermissions(m.permissions),
             hasMain,
             status: !clientFile ? 'error' : (enabled ? 'loaded' : 'disabled'),

@@ -481,6 +481,7 @@ const validateManifest = (raw) => {
         experimental: Array.isArray(raw.experimental) ? raw.experimental : [],
         embedOrigins: Array.isArray(raw.embedOrigins) ? raw.embedOrigins : [],
         folia: raw.folia ?? null,
+        icon: raw.icon ?? null,
         preview: raw.preview ?? null,
         // Folium 2 only (validateFolium2Fields); null when the mod.json does not have them.
         sources: raw.sources ?? null,
@@ -528,7 +529,10 @@ const validateManifest = (raw) => {
     if (manifest.client !== null && (!isSafeRelativePath(manifest.client) || !/\.m?js$/.test(manifest.client))) {
         errors.push('mod.client must be a relative .mjs/.js path inside the mod directory');
     }
-    // Introduction image (shown by the mod market): optional here, required there.
+    // Optional mod icon and introduction image (shown by the mod panel and market).
+    if (manifest.icon !== null && (!isSafeRelativePath(manifest.icon) || !/\.(png|jpe?g|webp|svg)$/i.test(manifest.icon))) {
+        errors.push('mod.icon must be a relative .png/.jpg/.webp/.svg path inside the mod directory');
+    }
     if (manifest.preview !== null && (!isSafeRelativePath(manifest.preview) || !/\.(png|jpe?g|webp)$/i.test(manifest.preview))) {
         errors.push('mod.preview must be a relative .png/.jpg/.webp path inside the mod directory');
     }

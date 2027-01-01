@@ -395,6 +395,7 @@ export type CommandPaletteSettingsContext = {
     /** Whether restricted songs and unknown failures count down to a skip, like taken-down ones. */
     toggleAutoSkipUnplayable: () => void;
     toggleShuffleRoundNoRepeat: () => void;
+    toggleTrueRandomMode: () => void;
     /** Whether clicking a song in a filtered collection queues only the filtered songs instead of the whole collection. */
     toggleTrackClickFilteredQueue: () => void;
     /**
