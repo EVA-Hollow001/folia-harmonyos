@@ -1,6 +1,8 @@
 // 鸿蒙 7（API 26）全量原生 NDK + HMS 能力桥：libohos_native_kit.so
 // 仅静态链接 libc.so，所有系统库均通过 dlopen/dlsym 运行时安全加载，绝不因缺符号崩溃。
 #include <dlfcn.h>
+#include <math.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -15,6 +17,7 @@ typedef struct {
 } OhosVibratorAttr;
 
 typedef struct {
+    uint64_t displayId;
     int32_t windowId;
     bool showing;
     const char* label;
@@ -107,6 +110,7 @@ static int32_t g_solo_min = 60;
 static int32_t g_solo_max = 120;
 static int32_t g_solo_exp = 120;
 
+static pthread_mutex_t g_pick_mu = PTHREAD_MUTEX_INITIALIZER;
 static bool g_has_picked_color = false;
 static int32_t g_pick_r = 0, g_pick_g = 0, g_pick_b = 0, g_pick_a = 255;
 static int64_t g_pick_ts = 0;
@@ -193,15 +197,17 @@ static void soloist_noop_cb(long long ts, long long target_ts, void* data) {
 
 static void on_color_picked(void* user_data, OhosGcpPickedColorInfo info, const int32_t code) {
     (void)user_data;
+    pthread_mutex_lock(&g_pick_mu);
     g_pick_code = code;
     if (code == 0) {
-        g_has_picked_color = true;
         g_pick_r = info.color.red;
         g_pick_g = info.color.green;
         g_pick_b = info.color.blue;
         g_pick_a = info.color.alpha;
         g_pick_ts = info.timestamp;
+        g_has_picked_color = true;
     }
+    pthread_mutex_unlock(&g_pick_mu);
 }
 
 // ===== 1. 设备信息 =====
@@ -286,7 +292,8 @@ static napi_value fn_get_all_displays(napi_env env, napi_callback_info info) {
     }
     OhosDisplaysInfo* all = NULL;
     int32_t rc = create_all(&all);
-    if (rc != 0 || !all) {
+    if (rc != 0 || !all || !all->displaysInfo) {
+        if (all) destroy_all(all);
         char ebuf[128];
         snprintf(ebuf, sizeof(ebuf), "{\"ok\":false,\"rc\":%d,\"count\":0,\"displays\":[]}", rc);
         return make_utf8(env, ebuf);
@@ -383,6 +390,7 @@ static napi_value fn_set_window_brightness(napi_env env, napi_callback_info info
     size_t argc = 1; napi_value argv[1];
     napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
     double val = -1.0; if (argc >= 1) napi_get_value_double(env, argv[0], &val);
+    if (!isfinite(val)) val = -1.0;
     if (val >= 0.0 && val < 0.05) val = 0.05;
     if (val > 1.0) val = 1.0;
     if (val < 0.0) val = -1.0;
@@ -455,7 +463,7 @@ static napi_value fn_get_window_density(napi_env env, napi_callback_info info) {
     (void)info;
     int32_t wid = find_main_window_id();
     typedef int32_t (*get_fn)(int32_t, const void**);
-    typedef float (*get_val_fn)(const void*);
+    typedef int32_t (*get_val_fn)(const void*, float*);
     typedef int32_t (*rel_fn)(const void*);
     get_fn get_copy = (get_fn)load_sym(&g_win_lib, "libnative_window_manager.so", "OH_WindowManager_GetDensityInfoCopy");
     get_val_fn get_def = (get_val_fn)load_sym(&g_win_lib, "libnative_window_manager.so", "OH_WindowManager_DensityInfo_GetDefaultDensity");
@@ -481,9 +489,10 @@ static napi_value fn_get_window_density(napi_env env, napi_callback_info info) {
         snprintf(ebuf, sizeof(ebuf), "{\"ok\":false,\"rc\":%d,\"windowId\":%d}", rc, wid);
         return make_utf8(env, ebuf);
     }
-    float defD = get_def ? get_def(dinfo) : 0.0f;
-    float sysD = get_sys ? get_sys(dinfo) : 0.0f;
-    float cusD = get_cus ? get_cus(dinfo) : 0.0f;
+    float defD = 0.0f, sysD = 0.0f, cusD = 0.0f;
+    if (get_def) get_def(dinfo, &defD);
+    if (get_sys) get_sys(dinfo, &sysD);
+    if (get_cus) get_cus(dinfo, &cusD);
     if (rel) rel(dinfo);
     char buf[256];
     snprintf(buf, sizeof(buf), "{\"ok\":true,\"windowId\":%d,\"defaultDensity\":%.2f,\"systemDensity\":%.2f,\"customDensity\":%.2f}",
@@ -512,9 +521,11 @@ static napi_value fn_vibrate(napi_env env, napi_callback_info info) {
         OhosVibratorAttr attr; attr.vibratorId = 0; attr.usage = usage;
         rc = play(ms, attr);
     }
-    char buf[192];
+    char escStyle[64];
+    json_escape(escStyle, sizeof(escStyle), style);
+    char buf[224];
     snprintf(buf, sizeof(buf), "{\"ok\":%s,\"rc\":%d,\"ms\":%d,\"style\":\"%s\"}",
-        rc == 0 ? "true" : "false", rc, ms, style);
+        rc == 0 ? "true" : "false", rc, ms, escStyle);
     return make_utf8(env, buf);
 }
 
@@ -553,7 +564,11 @@ static napi_value fn_get_pasteboard_info(napi_env env, napi_callback_info info) 
     if (!pb) return make_utf8(env, "{\"ok\":false,\"isRemote\":false,\"source\":\"\"}");
     bool remote = is_remote ? is_remote(pb) : false;
     char src[160] = "";
-    if (get_src) get_src(pb, src, sizeof(src));
+    if (get_src && get_src(pb, src, sizeof(src)) == 0) {
+        src[sizeof(src) - 1] = '\0';
+    } else {
+        src[0] = '\0';
+    }
     char esc[200]; json_escape(esc, sizeof(esc), src);
     destroy(pb);
     char buf[320];
@@ -569,7 +584,11 @@ static napi_value fn_set_expected_fps(napi_env env, napi_callback_info info) {
     if (argc >= 1) napi_get_value_int32(env, argv[0], &minF);
     if (argc >= 2) napi_get_value_int32(env, argv[1], &maxF);
     if (argc >= 3) napi_get_value_int32(env, argv[2], &expF);
-    if (minF < 0) minF = 0; if (maxF > 144) maxF = 144; if (expF < minF) expF = minF; if (expF > maxF) expF = maxF;
+    if (minF < 0) minF = 0;
+    if (maxF > 120) maxF = 120;
+    if (minF > maxF) minF = maxF;
+    if (expF < minF) expF = minF;
+    if (expF > maxF) expF = maxF;
 
     typedef void* (*create_fn)(bool);
     typedef int32_t (*set_fn)(void*, OhosSoloistRange*);
@@ -578,18 +597,34 @@ static napi_value fn_set_expected_fps(napi_env env, napi_callback_info info) {
     set_fn set_r = (set_fn)load_sym(&g_solo_lib, "libnative_display_soloist.so", "OH_DisplaySoloist_SetExpectedFrameRateRange");
     start_fn start = (start_fn)load_sym(&g_solo_lib, "libnative_display_soloist.so", "OH_DisplaySoloist_Start");
     if (!create || !set_r) return make_utf8(env, "{\"ok\":false,\"error\":\"display soloist unavailable\"}");
+    bool createdNow = false;
     if (!g_soloist) {
         g_soloist = create(false);
-        if (g_soloist && start) start(g_soloist, soloist_noop_cb, NULL);
+        createdNow = (g_soloist != NULL);
     }
     if (!g_soloist) return make_utf8(env, "{\"ok\":false,\"error\":\"create soloist failed\"}");
     OhosSoloistRange r = { minF, maxF, expF };
     int32_t rc = set_r(g_soloist, &r);
+    if (createdNow && start) start(g_soloist, soloist_noop_cb, NULL);
     if (rc == 0) { g_solo_min = minF; g_solo_max = maxF; g_solo_exp = expF; }
     char buf[224];
     snprintf(buf, sizeof(buf), "{\"ok\":%s,\"rc\":%d,\"min\":%d,\"max\":%d,\"expected\":%d}",
         rc == 0 ? "true" : "false", rc, minF, maxF, expF);
     return make_utf8(env, buf);
+}
+
+static napi_value fn_stop_expected_fps(napi_env env, napi_callback_info info) {
+    (void)info;
+    typedef int32_t (*stop_fn)(void*);
+    typedef void (*destroy_fn)(void*);
+    stop_fn stop = (stop_fn)load_sym(&g_solo_lib, "libnative_display_soloist.so", "OH_DisplaySoloist_Stop");
+    destroy_fn destroy = (destroy_fn)load_sym(&g_solo_lib, "libnative_display_soloist.so", "OH_DisplaySoloist_Destroy");
+    if (g_soloist) {
+        if (stop) stop(g_soloist);
+        if (destroy) destroy(g_soloist);
+        g_soloist = NULL;
+    }
+    return make_utf8(env, "{\"ok\":true}");
 }
 
 // ===== 9. HarmonyOS 7 API 26 FASTKit 调度优化 =====
@@ -651,8 +686,10 @@ static napi_value fn_start_color_picker(napi_env env, napi_callback_info info) {
     pick_fn fn = (pick_fn)load_sym(&g_gcp_lib, "libcolorpicker_ndk.z.so", "HMS_GCP_StartColorPickerWithColorValue");
     if (!fn) fn = (pick_fn)load_sym(&g_gcp_lib, "libcolorpicker_ndk.z.so", "HMS_GCP_StartColorPicker");
     if (!fn) return make_utf8(env, "{\"ok\":false,\"error\":\"colorpicker unavailable\"}");
+    pthread_mutex_lock(&g_pick_mu);
     g_has_picked_color = false;
     g_pick_code = -1;
+    pthread_mutex_unlock(&g_pick_mu);
     int32_t rc = fn(x, y, on_color_picked, NULL);
     char buf[192];
     snprintf(buf, sizeof(buf), "{\"ok\":%s,\"rc\":%d,\"x\":%d,\"y\":%d}", rc == 0 ? "true" : "false", rc, x, y);
@@ -661,13 +698,17 @@ static napi_value fn_start_color_picker(napi_env env, napi_callback_info info) {
 
 static napi_value fn_get_last_picked_color(napi_env env, napi_callback_info info) {
     (void)info;
+    pthread_mutex_lock(&g_pick_mu);
+    bool has = g_has_picked_color;
+    int32_t code = g_pick_code;
+    int32_t r = g_pick_r, g = g_pick_g, b = g_pick_b, a = g_pick_a;
+    int64_t ts = g_pick_ts;
+    pthread_mutex_unlock(&g_pick_mu);
     char buf[256];
     snprintf(buf, sizeof(buf),
         "{\"ok\":%s,\"code\":%d,\"r\":%d,\"g\":%d,\"b\":%d,\"a\":%d,\"hex\":\"#%02X%02X%02X\",\"ts\":%lld}",
-        g_has_picked_color ? "true" : "false", g_pick_code,
-        g_pick_r, g_pick_g, g_pick_b, g_pick_a,
-        g_pick_r & 0xFF, g_pick_g & 0xFF, g_pick_b & 0xFF,
-        (long long)g_pick_ts);
+        has ? "true" : "false", code, r, g, b, a,
+        r & 0xFF, g & 0xFF, b & 0xFF, (long long)ts);
     return make_utf8(env, buf);
 }
 
@@ -705,7 +746,7 @@ static napi_value fn_get_sensors_info(napi_env env, napi_callback_info info) {
 static napi_value fn_report_network_qoe(napi_env env, napi_callback_info info) {
     size_t argc = 2; napi_value argv[2];
     napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
-    int32_t svc = 2, qoe = 0; // 默认：音乐/流媒体服务 + 良好
+    int32_t svc = 22, qoe = 0; // 默认：NB_SERVICE_AUDIO (22) + 良好
     if (argc >= 1) napi_get_value_int32(env, argv[0], &svc);
     if (argc >= 2) napi_get_value_int32(env, argv[1], &qoe);
     typedef int32_t (*qoe_fn)(int32_t, int32_t);
@@ -768,6 +809,7 @@ static napi_value init(napi_env env, napi_value exports) {
         { "getLocalDeviceName", NULL, fn_get_local_device_name, NULL, NULL, NULL, napi_default, NULL },
         { "getPasteboardInfo", NULL, fn_get_pasteboard_info, NULL, NULL, NULL, napi_default, NULL },
         { "setExpectedFps", NULL, fn_set_expected_fps, NULL, NULL, NULL, napi_default, NULL },
+        { "stopExpectedFps", NULL, fn_stop_expected_fps, NULL, NULL, NULL, napi_default, NULL },
         { "reportPerfScene", NULL, fn_report_perf_scene, NULL, NULL, NULL, napi_default, NULL },
         { "startColorPicker", NULL, fn_start_color_picker, NULL, NULL, NULL, napi_default, NULL },
         { "getLastPickedColor", NULL, fn_get_last_picked_color, NULL, NULL, NULL, napi_default, NULL },

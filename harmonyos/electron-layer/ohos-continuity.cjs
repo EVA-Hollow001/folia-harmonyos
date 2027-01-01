@@ -29,12 +29,13 @@ const COLLECT_JS = `(async function(){
     }
     // 2) Web Audio route (audio elements)
     if (info.engine !== 'mpv') {
-      const auds = Array.from(document.querySelectorAll('audio')).filter(a => !a.dataset?.ohosSpectrumTap && a.style.display !== 'none' && ((a.src && !a.src.startsWith('blob:')) || (a.src && a.src.startsWith('blob:'))));
+      const auds = Array.from(document.querySelectorAll('audio')).filter(a => !a.dataset?.ohosSpectrumTap && a.style.display !== 'none' && Boolean(a.currentSrc || a.src) && !(a.currentSrc || a.src).startsWith('blob:'));
       const active = auds.find(a => !a.paused) || auds[0];
       if (active) {
         info.positionSec = Number(active.currentTime || 0);
         info.paused = !!active.paused;
-        info.url = active.currentSrc || active.src || '';
+        const candUrl = active.currentSrc || active.src || '';
+        if (/^https?:\/\//i.test(candUrl)) info.url = candUrl;
       }
     }
     // 3) Title / artist / cover from localStorage queue or visible DOM
@@ -110,6 +111,7 @@ function install() {
       return;
     }
     const timer = setTimeout(() => safeReply(JSON.stringify({ source: 'folia-harmony', ts: Date.now(), timeout: true })), 1800);
+    if (timer && typeof timer.unref === 'function') timer.unref();
     wc.executeJavaScript(COLLECT_JS, true)
       .then((s) => { clearTimeout(timer); log('continue payload: ' + String(s).slice(0, 300)); safeReply(s); })
       .catch((e) => { clearTimeout(timer); log('collect failed: ' + String(e)); safeReply(JSON.stringify({ source: 'folia-harmony', error: String(e) })); });
@@ -132,8 +134,12 @@ function deliverToRenderer(dataJson) {
     attempts += 1;
     const wc = findMainContents();
     if (!wc) {
-      if (attempts < maxAttempts) setTimeout(tryDeliver, 600);
-      else log('deliver skipped: no renderer after retries');
+      if (attempts < maxAttempts) {
+        const t = setTimeout(tryDeliver, 600);
+        if (t && typeof t.unref === 'function') t.unref();
+      } else {
+        log('deliver skipped: no renderer after retries');
+      }
       return;
     }
     const js = `(function(){ try { if (typeof window.__foliaOhosHandleContinue === 'function') { window.__foliaOhosHandleContinue(${JSON.stringify(String(dataJson || ''))}); return true; } return false; } catch(e) { return false; } })()`;
@@ -143,18 +149,25 @@ function deliverToRenderer(dataJson) {
         if (ok) {
           stopped = true;
         } else if (attempts < maxAttempts) {
-          setTimeout(tryDeliver, 600);
+          const t = setTimeout(tryDeliver, 600);
+          if (t && typeof t.unref === 'function') t.unref();
         }
       })
       .catch((e) => {
         log('deliver err: ' + e);
-        if (attempts < maxAttempts) setTimeout(tryDeliver, 600);
+        if (attempts < maxAttempts) {
+          const t = setTimeout(tryDeliver, 600);
+          if (t && typeof t.unref === 'function') t.unref();
+        }
       });
   };
   if (app.isReady()) {
     tryDeliver();
   } else {
-    app.whenReady().then(() => setTimeout(tryDeliver, 1200));
+    app.whenReady().then(() => {
+      const t = setTimeout(tryDeliver, 1200);
+      if (t && typeof t.unref === 'function') t.unref();
+    });
   }
 }
 

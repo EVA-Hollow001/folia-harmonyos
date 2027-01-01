@@ -586,9 +586,23 @@ const FloatingPlayerControls: React.FC<FloatingPlayerControlsProps> = ({
         return () => window.removeEventListener('keydown', onKeyDown);
     }, [cancelPositioning, handleCommitPositioning, isPositioning]);
 
+    // 胶囊隐藏、变形为命令面板、被挂件压制或切换页面时立即重置悬停状态与计时器，避免残留 hover 吃掉返回键。
+    useEffect(() => {
+        if (expandTimeoutRef.current !== null) {
+            window.clearTimeout(expandTimeoutRef.current);
+            expandTimeoutRef.current = null;
+        }
+        if (collapseTimeoutRef.current !== null) {
+            window.clearTimeout(collapseTimeoutRef.current);
+            collapseTimeoutRef.current = null;
+        }
+        setIsHovered(false);
+    }, [currentView, isHidden, isHoverSuppressed, isMorphedIntoPalette]);
+
     // 侧滑返回 / Escape 时收起展开中的触控紧凑胶囊，避免需要二次点击空白处才能退出。
     useEffect(() => {
-        if (!isTouchRevealed && !isHovered) return;
+        if (isHidden || isMorphedIntoPalette) return;
+        if (!isTouchRevealed && !hoverExpands) return;
         if (isPositioning || slotPicker !== null || isTimelineOpen) return;
         const onKeyDown = (event: KeyboardEvent) => {
             if (event.key !== 'Escape' || event.defaultPrevented) return;
@@ -600,7 +614,7 @@ const FloatingPlayerControls: React.FC<FloatingPlayerControlsProps> = ({
         };
         window.addEventListener('keydown', onKeyDown);
         return () => window.removeEventListener('keydown', onKeyDown);
-    }, [endTouchReveal, isHovered, isPositioning, isTimelineOpen, isTouchRevealed, slotPicker]);
+    }, [endTouchReveal, hoverExpands, isHidden, isMorphedIntoPalette, isPositioning, isTimelineOpen, isTouchRevealed, slotPicker]);
 
     // 命中区补丁按离底距离收敛。抬高后胶囊下面不再是屏幕边缘，多出来的 padding
     // 只会变成一块吃掉指针事件的死区。
@@ -642,6 +656,9 @@ const FloatingPlayerControls: React.FC<FloatingPlayerControlsProps> = ({
     }, []);
 
     const handleMouseEnter = () => {
+        if (isHidden || isMorphedIntoPalette || (isTouchHover && clickOpensPalette)) {
+            return;
+        }
         if (collapseTimeoutRef.current !== null) {
             window.clearTimeout(collapseTimeoutRef.current);
             collapseTimeoutRef.current = null;

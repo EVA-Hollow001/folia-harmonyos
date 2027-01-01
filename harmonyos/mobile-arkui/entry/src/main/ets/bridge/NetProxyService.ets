@@ -164,13 +164,13 @@ export class NetProxyService {
       f = fs.openSync(fpath, fs.OpenMode.READ_ONLY);
       const buf = new ArrayBuffer(st.size);
       const outBytes = new Uint8Array(buf);
+      const chunkBuf = new ArrayBuffer(Math.min(st.size, 262144));
       let totalRead = 0;
       while (totalRead < st.size) {
-        const remain = st.size - totalRead;
-        const chunk = new ArrayBuffer(remain);
-        const n = fs.readSync(f.fd, chunk, { offset: 0, length: remain });
+        const toRead = Math.min(st.size - totalRead, 262144);
+        const n = fs.readSync(f.fd, chunkBuf, { offset: totalRead, length: toRead });
         if (n <= 0) break;
-        outBytes.set(new Uint8Array(chunk, 0, n), totalRead);
+        outBytes.set(new Uint8Array(chunkBuf, 0, n), totalRead);
         totalRead += n;
       }
       return totalRead < st.size ? buf.slice(0, totalRead) : buf;
@@ -361,6 +361,8 @@ export class NetProxyService {
           totalBytes += chunk.byteLength;
         } catch (err) {
           writeErr = this.formatError(err as Object);
+          try { client.off('dataReceive'); } catch { /* ignore */ }
+          try { client.destroy(); } catch { /* ignore */ }
         }
       });
       const status = await client.requestInStream(rawUrl, options);
@@ -390,9 +392,11 @@ export class NetProxyService {
         body: '',
         isBase64: true,
         byteLength: 0,
-        error: this.formatError(err as Object),
+        error: writeErr || this.formatError(err as Object),
       };
     } finally {
+      try { client.off('headersReceive'); } catch { /* ignore */ }
+      try { client.off('dataReceive'); } catch { /* ignore */ }
       if (outFile) {
         try { fs.closeSync(outFile); } catch { /* ignore */ }
       }
@@ -400,7 +404,7 @@ export class NetProxyService {
         this.unlinkSafe(destPath);
       }
       this.unlinkSafe(req.bodyFilePath);
-      client.destroy();
+      try { client.destroy(); } catch { /* ignore */ }
     }
   }
 }

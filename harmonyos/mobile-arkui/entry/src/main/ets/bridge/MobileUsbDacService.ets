@@ -1,6 +1,7 @@
 import { usbManager } from '@kit.BasicServicesKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
+import { util } from '@kit.ArkTS';
 import foliaNative from 'libfolia_native.so';
 
 export interface UsbHidInterfaceInfo {
@@ -182,26 +183,29 @@ export class MobileUsbDacService {
   private autoPromptedDevices: Set<string> = new Set<string>();
   private autoPromptInFlight: boolean = false;
   private acYieldedForWeb: boolean = false;
+  private cachedAcClaimed: boolean = false;
+  private onDirectModeChanged: ((enabled: boolean) => void) | null = null;
 
   constructor(emit: (event: string, dataJson: string) => void, onDebugLog?: (line: string) => void) {
     this.emit = emit;
     this.onDebugLog = onDebugLog ?? null;
   }
 
+  setOnDirectModeChanged(cb: ((enabled: boolean) => void) | null): void {
+    this.onDirectModeChanged = cb;
+  }
+
   initPrefs(filesDir: string): void {
     if (!filesDir) return;
     this.prefsPath = `${filesDir}/ohos-usb-dac-prefs.json`;
+    let f: fs.File | null = null;
     try {
-      const f = fs.openSync(this.prefsPath, fs.OpenMode.READ_ONLY);
+      f = fs.openSync(this.prefsPath, fs.OpenMode.READ_ONLY);
       const buf = new ArrayBuffer(4096);
       const n = fs.readSync(f.fd, buf);
-      fs.closeSync(f);
       if (n > 0) {
         const bytes = new Uint8Array(buf, 0, n);
-        let text = '';
-        for (let i = 0; i < bytes.length; i++) {
-          text += String.fromCharCode(bytes[i]);
-        }
+        const text = util.TextDecoder.create('utf-8', { ignoreBOM: true }).decodeToString(bytes);
         const obj = JSON.parse(text) as Record<string, Object>;
         if (typeof obj['directModeEnabled'] === 'boolean') {
           this.directModeEnabled = obj['directModeEnabled'] as boolean;
@@ -212,21 +216,34 @@ export class MobileUsbDacService {
       }
     } catch {
       // prefs file may not exist yet
+    } finally {
+      if (f) {
+        try { fs.closeSync(f); } catch { /* ignore */ }
+      }
     }
   }
 
   private savePrefs(): void {
     if (!this.prefsPath) return;
+    const tmpPath = `${this.prefsPath}.tmp`;
+    let f: fs.File | null = null;
     try {
       const data = JSON.stringify({
         directModeEnabled: this.directModeEnabled,
         preferredDeviceName: this.preferredDeviceName,
       });
-      const f = fs.openSync(this.prefsPath, fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.WRITE_ONLY);
+      f = fs.openSync(tmpPath, fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.WRITE_ONLY);
       fs.writeSync(f.fd, data);
       fs.closeSync(f);
+      f = null;
+      fs.renameSync(tmpPath, this.prefsPath);
     } catch (err) {
       this.log(`savePrefs failed: ${String(err)}`);
+      try { fs.unlinkSync(tmpPath); } catch { /* ignore */ }
+    } finally {
+      if (f) {
+        try { fs.closeSync(f); } catch { /* ignore */ }
+      }
     }
   }
 
@@ -242,6 +259,7 @@ export class MobileUsbDacService {
   isOpen(): boolean {
     try {
       const st = JSON.parse(foliaNative.usbGetStatus()) as RawNativeStatus;
+      this.cachedAcClaimed = st.acClaimed === true;
       return st.open === true;
     } catch {
       return false;
@@ -251,10 +269,38 @@ export class MobileUsbDacService {
   isAcClaimed(): boolean {
     try {
       const st = JSON.parse(foliaNative.usbGetStatus()) as RawNativeStatus;
-      return st.acClaimed === true;
+      this.cachedAcClaimed = st.acClaimed === true;
+      return this.cachedAcClaimed;
     } catch {
+      this.cachedAcClaimed = false;
       return false;
     }
+  }
+
+  isDirectAudioActive(): boolean {
+    return this.directModeEnabled && !this.acYieldedForWeb && this.openDeviceName.length > 0 && this.cachedAcClaimed;
+  }
+
+  private pickPreferredDevice(devices: UsbAudioDeviceInfo[], requirePermission: boolean, requireHidOrDirect: boolean): UsbAudioDeviceInfo | null {
+    const matchesFilter = (dev: UsbAudioDeviceInfo): boolean => {
+      if (requirePermission && !dev.hasPermission) return false;
+      if (!requirePermission && dev.hasPermission) return false;
+      if (requireHidOrDirect && !dev.hasHid && !this.directModeEnabled) return false;
+      return true;
+    };
+    if (this.preferredDeviceName) {
+      for (let i = 0; i < devices.length; i++) {
+        if (devices[i].deviceName === this.preferredDeviceName && matchesFilter(devices[i])) {
+          return devices[i];
+        }
+      }
+    }
+    for (let i = 0; i < devices.length; i++) {
+      if (matchesFilter(devices[i])) {
+        return devices[i];
+      }
+    }
+    return null;
   }
 
   private closeArkPipe(): void {
@@ -417,14 +463,17 @@ export class MobileUsbDacService {
     const hidCb = (eventJson: string): void => {
       this.handleNativeHidJson(eventJson);
     };
+    const wantAc = this.directModeEnabled && !this.acYieldedForWeb;
     // Attempt 1: direct native C OH_UsbManager connect
     try {
-      const resRaw = foliaNative.usbOpenExclusive(deviceName, hidCb, this.directModeEnabled);
+      const resRaw = foliaNative.usbOpenExclusive(deviceName, hidCb, wantAc);
       const res = JSON.parse(resRaw) as RawNativeOpenResult;
       if (res.ok === true) {
+        this.closeArkPipe();
         this.openDeviceName = deviceName;
         this.lastError = '';
-        this.log(`openExclusive(native) ok dev=${deviceName} hid=${String(res.hidClaimed)} mode=${res.hidMode ?? ''}`);
+        this.isAcClaimed();
+        this.log(`openExclusive(native) ok dev=${deviceName} hid=${String(res.hidClaimed)} mode=${res.hidMode ?? ''} ac=${String(this.cachedAcClaimed)}`);
         return res;
       }
       this.log(`openExclusive(native) failed: ${res.error ?? String(res.rc ?? '')}, trying ArkTS fd fallback`);
@@ -462,13 +511,14 @@ export class MobileUsbDacService {
         target.productId,
         fd,
         hidCb,
-        this.directModeEnabled
+        wantAc
       );
       const res = JSON.parse(resRaw) as RawNativeOpenResult;
       if (res.ok === true) {
         this.openDeviceName = deviceName;
         this.lastError = '';
-        this.log(`openExclusive(ark-fd) ok dev=${deviceName} fd=${fd} hid=${String(res.hidClaimed)} mode=${res.hidMode ?? ''}`);
+        this.isAcClaimed();
+        this.log(`openExclusive(ark-fd) ok dev=${deviceName} fd=${fd} hid=${String(res.hidClaimed)} mode=${res.hidMode ?? ''} ac=${String(this.cachedAcClaimed)}`);
       } else {
         this.closeArkPipe();
         this.lastError = res.error ?? 'openExclusiveWithFd failed';
@@ -524,7 +574,10 @@ export class MobileUsbDacService {
     }
 
     if (granted) {
-      this.openExclusive(targetName);
+      const opened = this.openExclusive(targetName);
+      if (opened.ok === true && this.directModeEnabled && !this.acYieldedForWeb && this.isAcClaimed()) {
+        this.emit('usb:acChanged', JSON.stringify({ acClaimed: true, directModeEnabled: true }));
+      }
     }
     return {
       ok: granted || errCode === 0,
@@ -540,8 +593,12 @@ export class MobileUsbDacService {
     this.acYieldedForWeb = false;
     if (!enabled) {
       this.directModeEnabled = false;
+      this.cachedAcClaimed = false;
       this.savePrefs();
       try { foliaNative.usbDirectStop(); } catch { /* ignore */ }
+      if (this.onDirectModeChanged) {
+        try { this.onDirectModeChanged(false); } catch { /* ignore */ }
+      }
       try { foliaNative.usbClaimAudioControl(false); } catch { /* ignore */ }
       this.emit('usb:acChanged', JSON.stringify({ acClaimed: false, directModeEnabled: false }));
       return {
@@ -579,9 +636,14 @@ export class MobileUsbDacService {
       const crRaw = foliaNative.usbClaimAudioControl(true);
       const cr = JSON.parse(crRaw) as Record<string, Object>;
       acClaimedNow = cr['acClaimed'] === true;
+      this.cachedAcClaimed = acClaimedNow;
       this.log(`claimAudioControl(true) -> ${crRaw}`);
     } catch (err) {
+      this.cachedAcClaimed = false;
       this.log(`claimAudioControl(true) err: ${String(err)}`);
+    }
+    if (this.onDirectModeChanged) {
+      try { this.onDirectModeChanged(true); } catch { /* ignore */ }
     }
     this.emit('usb:acChanged', JSON.stringify({ acClaimed: acClaimedNow, directModeEnabled: true }));
     return {
@@ -593,9 +655,13 @@ export class MobileUsbDacService {
 
   release(keepDirectPref?: boolean): void {
     this.acYieldedForWeb = false;
+    this.cachedAcClaimed = false;
     if (keepDirectPref !== true) {
       this.directModeEnabled = false;
       this.savePrefs();
+      if (this.onDirectModeChanged) {
+        try { this.onDirectModeChanged(false); } catch { /* ignore */ }
+      }
     }
     try { foliaNative.usbDirectStop(); } catch { /* ignore */ }
     try { foliaNative.usbCloseExclusive(); } catch { /* ignore */ }
@@ -654,6 +720,7 @@ export class MobileUsbDacService {
     let probe: RawNativeProbeResult = {};
     try { st = JSON.parse(foliaNative.usbGetStatus()) as RawNativeStatus; } catch { /* ignore */ }
     try { probe = JSON.parse(foliaNative.usbProbeFf()) as RawNativeProbeResult; } catch { /* ignore */ }
+    this.cachedAcClaimed = st.acClaimed === true;
     const direct = this.getDirectStatus();
     return {
       'directModeEnabled': this.directModeEnabled,
@@ -695,8 +762,11 @@ export class MobileUsbDacService {
     if (action === 'usbDacList') {
       const list = this.listDevices();
       // Auto-open HID monitor when a permitted DAC is attached but not opened yet
-      if (list.devices.length > 0 && list.devices[0].hasPermission && !this.isOpen()) {
-        this.openExclusive(list.devices[0].deviceName);
+      if (list.devices.length > 0 && !this.isOpen()) {
+        const chosen = this.pickPreferredDevice(list.devices, true, false);
+        if (chosen) {
+          this.openExclusive(chosen.deviceName);
+        }
       }
       const res: Record<string, Object> = {
         'ok': true,
@@ -730,10 +800,9 @@ export class MobileUsbDacService {
       try {
         const crRaw = foliaNative.usbClaimAudioControl(claim);
         const cr = JSON.parse(crRaw) as Record<string, Object>;
+        this.cachedAcClaimed = cr['acClaimed'] === true;
         this.log(`claimAudioControl(${String(claim)}, forWeb=${String(forWeb)}) -> ${crRaw}`);
-        if (claim && cr['acClaimed'] === true) {
-          this.emit('usb:acChanged', JSON.stringify({ acClaimed: true, directModeEnabled: this.directModeEnabled }));
-        }
+        this.emit('usb:acChanged', JSON.stringify({ acClaimed: this.cachedAcClaimed, directModeEnabled: this.directModeEnabled }));
         return cr as Object;
       } catch (err) {
         const failRes: Record<string, Object> = { 'ok': false, 'error': String(err) };
@@ -770,6 +839,7 @@ export class MobileUsbDacService {
       }
       let st: RawNativeStatus = {};
       try { st = JSON.parse(foliaNative.usbGetStatus()) as RawNativeStatus; } catch { /* ignore */ }
+      this.cachedAcClaimed = st.acClaimed === true;
 
       // Hotplug self-healing: release stale handle if disconnected or removed from USB bus
       if (st.open === true) {
@@ -791,24 +861,10 @@ export class MobileUsbDacService {
         this.autoPromptedDevices.clear();
         return;
       }
-      let target: UsbAudioDeviceInfo | null = null;
-      for (let i = 0; i < devices.length; i++) {
-        const dev = devices[i];
-        if (dev.hasPermission && (dev.hasHid || this.directModeEnabled)) {
-          target = dev;
-          break;
-        }
-      }
+      const target = this.pickPreferredDevice(devices, true, true);
       if (!target) {
         // HarmonyOS resets USB HasRight after reinstall/replug; auto-prompt once per plug-in session.
-        let unauth: UsbAudioDeviceInfo | null = null;
-        for (let i = 0; i < devices.length; i++) {
-          const dev = devices[i];
-          if (!dev.hasPermission && (dev.hasHid || this.directModeEnabled)) {
-            unauth = dev;
-            break;
-          }
-        }
+        const unauth = this.pickPreferredDevice(devices, false, true);
         if (unauth && !this.autoPromptInFlight && !this.autoPromptedDevices.has(unauth.deviceName)) {
           this.autoPromptedDevices.add(unauth.deviceName);
           this.autoPromptInFlight = true;
@@ -825,7 +881,7 @@ export class MobileUsbDacService {
       if (needOpen) {
         this.log(`auto-attach HID monitor: ${target.deviceName} (${target.productName || 'USB DAC'})`);
         const opened = this.openExclusive(target.deviceName);
-        if (opened.ok === true && this.directModeEnabled && this.isAcClaimed()) {
+        if (opened.ok === true && this.directModeEnabled && !this.acYieldedForWeb && this.isAcClaimed()) {
           this.emit('usb:acChanged', JSON.stringify({ acClaimed: true, directModeEnabled: true }));
         }
       } else if (this.directModeEnabled && !this.acYieldedForWeb && st.open === true && st.acClaimed !== true) {
@@ -833,6 +889,7 @@ export class MobileUsbDacService {
           const crRaw = foliaNative.usbClaimAudioControl(true);
           const cr = JSON.parse(crRaw) as Record<string, Object>;
           if (cr['acClaimed'] === true) {
+            this.cachedAcClaimed = true;
             this.log(`auto-claimed AC interface: ${crRaw}`);
             this.emit('usb:acChanged', JSON.stringify({ acClaimed: true, directModeEnabled: true }));
           }
@@ -869,6 +926,6 @@ export class MobileUsbDacService {
 
   destroy(): void {
     this.stopAutoAttach();
-    this.release();
+    this.release(true);
   }
 }

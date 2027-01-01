@@ -68,6 +68,11 @@ export const CloudSyncGroup: React.FC = () => {
             if (!res.ok) console.error('[FoliaCloudSync] test failed:', res.message);
             setMsg(res.message);
             setStatusMessage({ type: res.ok ? 'success' : 'error', text: res.message });
+        } catch (err) {
+            const text = err instanceof Error ? err.message : String(err);
+            console.error('[FoliaCloudSync] test threw:', text);
+            setMsg(`检测失败：${text}`);
+            setStatusMessage({ type: 'error', text: `检测失败：${text}` });
         } finally {
             setBusy(false);
         }
@@ -166,6 +171,11 @@ export const CloudSyncGroup: React.FC = () => {
             const summary = summarizeSyncSnapshot(snap);
             setMsg(`已导出 ${Math.round(gz.length / 1024)} KB · ${summary}`);
             setStatusMessage({ type: 'success', text: `已导出全量快照（${Math.round(gz.length / 1024)} KB）` });
+        } catch (err) {
+            const text = err instanceof Error ? err.message : String(err);
+            console.error('[FoliaCloudSync] export failed:', text);
+            setMsg(`导出失败：${text}`);
+            setStatusMessage({ type: 'error', text: `导出失败：${text}` });
         } finally {
             setBusy(false);
         }
@@ -201,12 +211,17 @@ export const CloudSyncGroup: React.FC = () => {
     };
 
     const handleRestoreFromPaste = async () => {
-        if (!pasteText.trim()) return;
+        if (!pasteText.trim() || busy) return;
+        setBusy(true);
         try {
             const snap = JSON.parse(pasteText.trim()) as FoliaCloudSyncSnapshot;
             await applySnapshot(snap);
-        } catch {
+        } catch (err) {
+            const text = err instanceof Error ? err.message : String(err);
+            setMsg(`粘贴还原失败：${text}`);
             setStatusMessage({ type: 'error', text: '粘贴的快照 JSON 格式无效' });
+        } finally {
+            setBusy(false);
         }
     };
 

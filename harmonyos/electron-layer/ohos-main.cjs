@@ -214,7 +214,7 @@ function installSingleWindowPerfCheck() {
         const wins = BrowserWindow.getAllWindows();
         let target = null;
         for (const w of wins) {
-          if (w && !w.isDestroyed()) {
+          if (w && !w.isDestroyed() && w.webContents && !w.webContents.isDestroyed()) {
             const u = w.webContents.getURL();
             if (!u.includes('perfCheck=1') && !u.includes('remote=1')) {
               target = w;
@@ -222,14 +222,15 @@ function installSingleWindowPerfCheck() {
             }
           }
         }
-        if (!target) target = wins[0];
+        if (!target) target = wins.find((w) => w && !w.isDestroyed() && w.webContents && !w.webContents.isDestroyed()) || null;
         if (!target) return false;
         if (target.webContents.getURL().includes('perfCheck=1')) return true;
         homeUrl = target.webContents.getURL();
         if (!target.webContents.__ohosPerfCheckEscAttached) {
           target.webContents.__ohosPerfCheckEscAttached = true;
           target.webContents.on('before-input-event', (ev, input) => {
-            if (input && input.key === 'Escape' && target.webContents.getURL().includes('perfCheck=1') && homeUrl) {
+            if (!target.isDestroyed() && target.webContents && !target.webContents.isDestroyed()
+              && input && input.key === 'Escape' && target.webContents.getURL().includes('perfCheck=1') && homeUrl) {
               ev.preventDefault();
               target.loadURL(homeUrl).catch(() => {});
             }
@@ -254,7 +255,7 @@ function installSingleWindowPerfCheck() {
     ipcMain.handle('perf-check-apply', async (_ev, choice) => {
       try {
         if (!choice || typeof choice !== 'object') return false;
-        const wins = BrowserWindow.getAllWindows().filter((w) => w && !w.isDestroyed());
+        const wins = BrowserWindow.getAllWindows().filter((w) => w && !w.isDestroyed() && w.webContents && !w.webContents.isDestroyed());
         if (!wins.length) return false;
         const target = wins.find((w) => {
           try { return w.webContents.getURL().includes('perfCheck=1'); } catch (_) { return false; }
@@ -274,8 +275,9 @@ function installSingleWindowPerfCheck() {
           await target.loadURL(homeUrl).catch(() => {});
           await new Promise(r => setTimeout(r, 2500));
         }
-        target.webContents.send('perf-check-apply', choice);
-        setTimeout(() => { try { if (!target.isDestroyed()) target.webContents.send('perf-check-apply', choice); } catch (e) {} }, 1500);
+        if (!target.isDestroyed() && target.webContents && !target.webContents.isDestroyed()) {
+          target.webContents.send('perf-check-apply', choice);
+        }
         return true;
       } catch (e) {
         log('SingleWindowPerfCheck apply err: ' + String(e));

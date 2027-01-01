@@ -48,10 +48,25 @@ const AppOverlays: React.FC<AppOverlaysProps> = ({ model }) => {
     const currentView = baseFloatingControls?.currentView;
     const hideControlBar = Boolean(baseFloatingControls?.hideControlBar);
     const songKey = baseFloatingControls?.currentSong ? String((baseFloatingControls.currentSong as { id?: unknown }).id ?? '') : '';
+    const isCompanionOpen = useBottomDockStore(state => Object.keys(state.openCompanions).length > 0);
+    const isSearchOverlayOpen = Boolean(searchOverlay);
+    const [modFullscreen, setModFullscreen] = useState(() => (
+        typeof document !== 'undefined' && document.documentElement.dataset.foliaModFullscreen === '1'
+    ));
+    useEffect(() => {
+        const syncFs = () => {
+            setModFullscreen(document.documentElement.dataset.foliaModFullscreen === '1');
+        };
+        syncFs();
+        window.addEventListener('folia:home-bar-state', syncFs);
+        return () => window.removeEventListener('folia:home-bar-state', syncFs);
+    }, []);
     const isHomeAutoHideActive = currentView === 'home' && autoHideHomeProgressBar && !hideControlBar;
     const [homeBarHidden, setHomeBarHidden] = useState(false);
     const homeBarTimerRef = useRef<number | undefined>(undefined);
     const pointerInEdgeRef = useRef(false);
+    const overlaysOpenRef = useRef(false);
+    overlaysOpenRef.current = isCompanionOpen || isSearchOverlayOpen;
 
     const clearHomeBarTimer = useCallback(() => {
         if (homeBarTimerRef.current !== undefined) {
@@ -65,6 +80,11 @@ const AppOverlays: React.FC<AppOverlaysProps> = ({ model }) => {
         if (pointerInEdgeRef.current) return;
         homeBarTimerRef.current = window.setTimeout(() => {
             homeBarTimerRef.current = undefined;
+            const hasDialog = Boolean(document.querySelector('[role="dialog"], [data-folia-keyboard-window="true"]:not([data-folium-home-page])'));
+            if (pointerInEdgeRef.current || overlaysOpenRef.current || hasDialog) {
+                scheduleHomeBarHide(1200);
+                return;
+            }
             setHomeBarHidden(true);
         }, delayMs);
     }, [clearHomeBarTimer]);
@@ -85,9 +105,14 @@ const AppOverlays: React.FC<AppOverlaysProps> = ({ model }) => {
         setHomeBarHidden(false);
         scheduleHomeBarHide(2200);
 
-        const handleEdgeActivity = (e: PointerEvent | MouseEvent) => {
-            const inEdge = e.clientY >= window.innerHeight - 104;
-            const inKeepZone = e.clientY >= window.innerHeight - 112;
+        const extraOffset = Math.max(0, playerBottomBarOffset - 32);
+        const edgeThreshold = 104 + extraOffset;
+        const keepThreshold = edgeThreshold + 12;
+
+        const handlePointerMove = (e: PointerEvent) => {
+            if (e.pointerType !== 'mouse') return;
+            const inEdge = e.clientY >= window.innerHeight - edgeThreshold;
+            const inKeepZone = e.clientY >= window.innerHeight - keepThreshold;
             if (inEdge) {
                 pointerInEdgeRef.current = true;
                 clearHomeBarTimer();
@@ -97,30 +122,46 @@ const AppOverlays: React.FC<AppOverlaysProps> = ({ model }) => {
                 scheduleHomeBarHide(900);
             }
         };
-        const handleLeaveWindow = () => {
+        const handlePointerDown = (e: PointerEvent) => {
+            const inEdge = e.clientY >= window.innerHeight - edgeThreshold;
+            if (e.pointerType === 'touch') {
+                pointerInEdgeRef.current = false;
+                if (inEdge) {
+                    setHomeBarHidden(false);
+                    scheduleHomeBarHide(3200);
+                }
+                return;
+            }
+            if (inEdge) {
+                pointerInEdgeRef.current = true;
+                clearHomeBarTimer();
+                setHomeBarHidden(false);
+            }
+        };
+        const handleLeaveWindow = (e: MouseEvent) => {
+            if (e.relatedTarget !== null) return;
             pointerInEdgeRef.current = false;
             scheduleHomeBarHide(900);
         };
-        window.addEventListener('pointermove', handleEdgeActivity, { passive: true });
-        window.addEventListener('mousemove', handleEdgeActivity, { passive: true });
-        window.addEventListener('pointerdown', handleEdgeActivity, { passive: true });
+        window.addEventListener('pointermove', handlePointerMove, { passive: true });
+        window.addEventListener('pointerdown', handlePointerDown, { passive: true });
         window.addEventListener('mouseout', handleLeaveWindow, { passive: true });
         return () => {
             clearHomeBarTimer();
-            window.removeEventListener('pointermove', handleEdgeActivity);
-            window.removeEventListener('mousemove', handleEdgeActivity);
-            window.removeEventListener('pointerdown', handleEdgeActivity);
+            window.removeEventListener('pointermove', handlePointerMove);
+            window.removeEventListener('pointerdown', handlePointerDown);
             window.removeEventListener('mouseout', handleLeaveWindow);
         };
-    }, [clearHomeBarTimer, isHomeAutoHideActive, scheduleHomeBarHide, songKey]);
+    }, [clearHomeBarTimer, isHomeAutoHideActive, playerBottomBarOffset, scheduleHomeBarHide, songKey]);
 
     const isHomeBarHidden = isHomeAutoHideActive && homeBarHidden;
+    const isCapsuleForcedHidden = modFullscreen || isHomeBarHidden;
 
     const floatingControls = useMemo(() => {
         if (!baseFloatingControls) return null;
-        if (!isHomeBarHidden) return baseFloatingControls;
+        if (!isCapsuleForcedHidden) return baseFloatingControls;
         return { ...baseFloatingControls, isHidden: true };
-    }, [baseFloatingControls, isHomeBarHidden]);
+    }, [baseFloatingControls, isCapsuleForcedHidden]);
 
     const showsCapsule = Boolean(floatingControls)
         && (floatingControls?.currentView !== 'lattice' || !isCurrentSongPosterVisible);
@@ -128,7 +169,7 @@ const AppOverlays: React.FC<AppOverlaysProps> = ({ model }) => {
         showsCapsule
         && currentView === 'home'
         && !hideControlBar
-        && !isHomeBarHidden,
+        && !isCapsuleForcedHidden,
     );
 
     useEffect(() => {
@@ -170,7 +211,7 @@ const AppOverlays: React.FC<AppOverlaysProps> = ({ model }) => {
         && (nowPlayingToast.mode === 'always' || nowPlayingToast.isNextUp === true || transitionCue !== null);
     const capsuleCarriesCard = isCompact && showsCapsule && !floatingControls?.hideControlBar
         && !(floatingControls?.isHidden && cardMustStay);
-    const showToastOnHome = !(currentView === 'home' && isHomeBarHidden && !isPositioningCard);
+    const showToastOnHome = !modFullscreen && !(currentView === 'home' && isHomeBarHidden && !isPositioningCard);
 
     return (
         <>
@@ -182,7 +223,7 @@ const AppOverlays: React.FC<AppOverlaysProps> = ({ model }) => {
 
             {floatingControls && showsCapsule && <FloatingPlayerControls {...floatingControls} />}
 
-            {showsCapsule && isHomeBarHidden && (
+            {showsCapsule && isHomeBarHidden && !modFullscreen && (
                 <button
                     type="button"
                     aria-label="显示底部播放条"
@@ -194,7 +235,16 @@ const AppOverlays: React.FC<AppOverlaysProps> = ({ model }) => {
                 </button>
             )}
 
-            {nowPlayingToast && showToastOnHome && (!capsuleCarriesCard || isPositioningCard) && <NowPlayingToast {...nowPlayingToast} />}
+            {nowPlayingToast && (!capsuleCarriesCard || isPositioningCard) && (
+                <div
+                    className={showToastOnHome
+                        ? 'transition-opacity duration-200 opacity-100'
+                        : 'transition-opacity duration-200 opacity-0 pointer-events-none [&_*]:!pointer-events-none'}
+                    aria-hidden={!showToastOnHome}
+                >
+                    <NowPlayingToast {...nowPlayingToast} />
+                </div>
+            )}
 
             {/* The one HiFi signal-path sheet: the badge, the controls tab tile and the palette command open it through hifiPanelStore. */}
             <HifiSignalPathPanel />

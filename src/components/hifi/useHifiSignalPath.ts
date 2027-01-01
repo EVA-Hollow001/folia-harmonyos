@@ -38,10 +38,13 @@ export const useIsHifiEqualizerWebFallback = (): boolean => {
 /** 当前曲目是恢复出来、暂停着、还没交给 mpv 载入的（loadState 'deferred'）：按下播放才载入，在那之前没有输出格式可比。 */
 export const useHifiTrackDeferred = () => useHifiTrackStore(state => state.loadState === 'deferred');
 
-/** 桌面版所在的系统（'win32'、'darwin'、'linux'），网页版为 null。每次现读，测试可以换。 */
-export const readHifiPlatform = (): string | null => (
-    typeof window !== 'undefined' ? window.electron?.platform ?? null : null
-);
+/** 桌面版或鸿蒙移动端所在的系统（'win32'、'darwin'、'linux'、'openharmony'），网页版为 null。每次现读，测试可以换。 */
+export const readHifiPlatform = (): string | null => {
+    if (typeof window === 'undefined') return null;
+    const w = window as unknown as { foliaMobile?: { platform?: string } };
+    if (w.foliaMobile?.platform === 'openharmony-mobile') return 'openharmony';
+    return window.electron?.platform ?? null;
+};
 
 /**
  * 当前曲目的信号链路：源格式 + 主进程的引擎状态 + HiFi 设置，Linux 上再加 PipeWire 的探测。不在 HiFi 路线上时为 null。

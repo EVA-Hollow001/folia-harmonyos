@@ -59,6 +59,12 @@ export class AvSessionManager {
   private lastCoverUrlForFallback: string = '';
   private lastPixelMap: image.PixelMap | null = null;
   private audioSessionActivated: boolean = false;
+  private audioSessionDeactivatedCb: ((ev: audio.AudioSessionDeactivatedEvent) => void) | null = null;
+  private destroyed: boolean = false;
+  private syncInFlight: boolean = false;
+  private pendingSyncPayload: AvSessionPayload | null = null;
+  private pendingSyncWaiters: Array<(ok: boolean) => void> = [];
+  private metaGen: number = 0;
   private lastPlaying: boolean | null = null;
   private lastFav: boolean | null = null;
   private lastLoop: avSession.LoopMode | null = null;
@@ -147,15 +153,32 @@ export class AvSessionManager {
   }
 
   private async ensureAudioSessionActivated(): Promise<void> {
-    if (this.audioSessionActivated) return;
+    if (this.audioSessionActivated || this.destroyed) return;
     if (!canIUse('SystemCapability.Multimedia.Audio.Core')) return;
     try {
       const sessionMgr = audio.getAudioManager().getSessionManager();
+      if (!this.audioSessionDeactivatedCb) {
+        const cb = (ev: audio.AudioSessionDeactivatedEvent): void => {
+          this.audioSessionActivated = false;
+          console.info(`[FoliaAVSession] audioSessionDeactivated reason=${String(ev?.reason)}`);
+          if (!this.destroyed && this.onEvent) {
+            this.onEvent('pause', '{}');
+          }
+        };
+        this.audioSessionDeactivatedCb = cb;
+        try {
+          sessionMgr.on('audioSessionDeactivated', cb);
+        } catch {
+          this.audioSessionDeactivatedCb = null;
+        }
+      }
       const strategy: audio.AudioSessionStrategy = {
         concurrencyMode: audio.AudioConcurrencyMode.CONCURRENCY_MIX_WITH_OTHERS,
       };
       await sessionMgr.activateAudioSession(strategy);
-      this.audioSessionActivated = true;
+      if (!this.destroyed) {
+        this.audioSessionActivated = true;
+      }
     } catch (err) {
       const e = err as BusinessError;
       console.warn(`[FoliaAVSession] activateAudioSession warn: ${e?.code} ${e?.message}`);
@@ -245,13 +268,52 @@ export class AvSessionManager {
     return await this.creatingSession;
   }
 
-  async sync(payload: AvSessionPayload): Promise<boolean> {
+  sync(payload: AvSessionPayload): Promise<boolean> {
+    if (this.destroyed) return Promise.resolve(false);
+    if (this.syncInFlight) {
+      this.pendingSyncPayload = payload;
+      return new Promise<boolean>((resolve: (ok: boolean) => void) => {
+        this.pendingSyncWaiters.push(resolve);
+      });
+    }
+    this.syncInFlight = true;
+    return this.runSyncLoop(payload);
+  }
+
+  private async runSyncLoop(initialPayload: AvSessionPayload): Promise<boolean> {
+    let firstOk = false;
+    try {
+      firstOk = await this.performSync(initialPayload);
+      while (!this.destroyed && this.pendingSyncPayload !== null) {
+        const nextPayload = this.pendingSyncPayload;
+        this.pendingSyncPayload = null;
+        const waiters = this.pendingSyncWaiters.splice(0, this.pendingSyncWaiters.length);
+        const ok = await this.performSync(nextPayload);
+        for (let i = 0; i < waiters.length; i++) {
+          waiters[i](ok);
+        }
+      }
+    } finally {
+      this.syncInFlight = false;
+      if (this.pendingSyncWaiters.length > 0) {
+        const rest = this.pendingSyncWaiters.splice(0, this.pendingSyncWaiters.length);
+        for (let i = 0; i < rest.length; i++) {
+          rest[i](false);
+        }
+      }
+    }
+    return firstOk;
+  }
+
+  private async performSync(payload: AvSessionPayload): Promise<boolean> {
+    if (this.destroyed) return false;
     const s = await this.ensureSession();
-    if (!s) return false;
+    if (!s || this.destroyed) return false;
     try {
       const isPlaying = payload.playing === true;
       if (isPlaying) {
         await this.ensureAudioSessionActivated();
+        if (this.destroyed) return false;
       }
 
       if (payload.title) {
@@ -279,64 +341,75 @@ export class AvSessionManager {
         const metaChanged = baseMetaKey !== this.lastBaseMetaKey || singleLyric !== this.lastSingleLyric;
 
         if (metaChanged) {
-          let newPmToRelease: image.PixelMap | null = null;
+          const myMetaGen = ++this.metaGen;
+          let oldPmToRelease: image.PixelMap | null = null;
           let mediaImageValue: image.PixelMap | string | undefined = undefined;
 
-          if (coverKey !== this.lastCoverKey) {
-            let decoded: image.PixelMap | null = null;
-            if (isDataCover) {
-              decoded = await this.decodeDataUrlToPixelMap(rawCover);
-            } else if (isHttpCover) {
-              decoded = await this.fetchCoverToPixelMap(rawCover);
+          try {
+            if (coverKey !== this.lastCoverKey) {
+              let decoded: image.PixelMap | null = null;
+              if (isDataCover) {
+                decoded = await this.decodeDataUrlToPixelMap(rawCover);
+              } else if (isHttpCover) {
+                decoded = await this.fetchCoverToPixelMap(rawCover);
+              }
+              if (this.destroyed || myMetaGen !== this.metaGen) {
+                if (decoded) {
+                  try { await decoded.release(); } catch { /* ignore */ }
+                }
+                return false;
+              }
+              oldPmToRelease = this.lastPixelMap;
+              this.lastPixelMap = decoded;
+              this.lastCoverKey = coverKey;
+              this.lastCoverUrlForFallback = (!decoded && isPublicHttpCover) ? rawCover : '';
             }
-            newPmToRelease = this.lastPixelMap;
-            this.lastPixelMap = decoded;
-            this.lastCoverKey = coverKey;
-            this.lastCoverUrlForFallback = (!decoded && isPublicHttpCover) ? rawCover : '';
-          }
 
-          if (this.lastPixelMap) {
-            mediaImageValue = this.lastPixelMap;
-          } else if (this.lastCoverUrlForFallback) {
-            mediaImageValue = this.lastCoverUrlForFallback;
-          }
+            if (this.lastPixelMap) {
+              mediaImageValue = this.lastPixelMap;
+            } else if (this.lastCoverUrlForFallback) {
+              mediaImageValue = this.lastCoverUrlForFallback;
+            }
 
-          const meta: avSession.AVMetadata = {
-            assetId: this.currentAssetId,
-            title: payload.title,
-            artist: payload.artist ?? '',
-            album: payload.album ?? '',
-            duration: durMs,
-            filter: avSession.ProtocolType.TYPE_CAST_PLUS_AUDIO,
-          };
-          if (mediaImageValue !== undefined) {
-            meta.mediaImage = mediaImageValue;
-          }
-          if (lrc.length > 0) {
-            meta.lyric = lrc;
-          }
-          if (singleLyric.length > 0) {
-            meta.singleLyricText = singleLyric;
-          }
-          if (hasPrev) {
-            meta.previousAssetId = 'prev_track';
-          }
-          if (hasNext) {
-            meta.nextAssetId = 'next_track';
-          }
+            const meta: avSession.AVMetadata = {
+              assetId: this.currentAssetId,
+              title: payload.title,
+              artist: payload.artist ?? '',
+              album: payload.album ?? '',
+              duration: durMs,
+              filter: avSession.ProtocolType.TYPE_CAST_PLUS_AUDIO,
+            };
+            if (mediaImageValue !== undefined) {
+              meta.mediaImage = mediaImageValue;
+            }
+            if (lrc.length > 0) {
+              meta.lyric = lrc;
+            }
+            if (singleLyric.length > 0) {
+              meta.singleLyricText = singleLyric;
+            }
+            if (hasPrev) {
+              meta.previousAssetId = 'prev_track';
+            }
+            if (hasNext) {
+              meta.nextAssetId = 'next_track';
+            }
 
-          await s.setAVMetadata(meta);
-          if (newPmToRelease) {
-            try {
-              await newPmToRelease.release();
-            } catch {
-              // ignore
+            await s.setAVMetadata(meta);
+            this.lastBaseMetaKey = baseMetaKey;
+            this.lastSingleLyric = singleLyric;
+          } finally {
+            if (oldPmToRelease) {
+              try {
+                await oldPmToRelease.release();
+              } catch {
+                // ignore
+              }
             }
           }
-          this.lastBaseMetaKey = baseMetaKey;
-          this.lastSingleLyric = singleLyric;
         }
       }
+      if (this.destroyed) return false;
 
       const nowMs = Date.now();
       const curPosMs = Math.max(0, Math.floor(payload.positionMs ?? 0));
@@ -390,6 +463,15 @@ export class AvSessionManager {
   }
 
   async destroy(): Promise<void> {
+    this.destroyed = true;
+    this.metaGen += 1;
+    this.pendingSyncPayload = null;
+    if (this.pendingSyncWaiters.length > 0) {
+      const rest = this.pendingSyncWaiters.splice(0, this.pendingSyncWaiters.length);
+      for (let i = 0; i < rest.length; i++) {
+        rest[i](false);
+      }
+    }
     if (this.creatingSession) {
       try {
         await this.creatingSession;
@@ -430,16 +512,24 @@ export class AvSessionManager {
         // ignore
       }
     }
-    if (this.audioSessionActivated) {
-      this.audioSessionActivated = false;
-      if (canIUse('SystemCapability.Multimedia.Audio.Core')) {
-        try {
-          const sessionMgr = audio.getAudioManager().getSessionManager();
-          await sessionMgr.deactivateAudioSession();
-        } catch {
-          // ignore
+    if (canIUse('SystemCapability.Multimedia.Audio.Core')) {
+      try {
+        const sessionMgr = audio.getAudioManager().getSessionManager();
+        if (this.audioSessionDeactivatedCb) {
+          try { sessionMgr.off('audioSessionDeactivated', this.audioSessionDeactivatedCb); } catch { /* ignore */ }
+          this.audioSessionDeactivatedCb = null;
         }
+        if (this.audioSessionActivated) {
+          this.audioSessionActivated = false;
+          await sessionMgr.deactivateAudioSession();
+        }
+      } catch {
+        this.audioSessionActivated = false;
+        this.audioSessionDeactivatedCb = null;
       }
+    } else {
+      this.audioSessionActivated = false;
+      this.audioSessionDeactivatedCb = null;
     }
     await this.releaseLastPixelMap();
   }

@@ -47,6 +47,7 @@
     "original",
     "sources",
     "test/fixtures/folium-sources",
-    "dist-mods"
+    "dist-mods",
+    "harmonyos"
   ]
 }

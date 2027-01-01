@@ -18,8 +18,8 @@ interface ProxyConnState {
   closed: boolean;
 }
 
-const MAX_CONCURRENT_CONNS = 6;
-const MAX_PENDING_BYTES = 2 * 1024 * 1024;
+const MAX_CONCURRENT_CONNS = 16;
+const MAX_PENDING_BYTES = 8 * 1024 * 1024;
 
 /**
  * 本地 HTTPS -> HTTP 流式 Range 代理（127.0.0.1:18931..18945）。
@@ -30,6 +30,7 @@ export class MobileHifiHttpProxy {
   private server: socket.TCPSocketServer | null = null;
   private port: number = 0;
   private started: boolean = false;
+  private startingPromise: Promise<number> | null = null;
   private seq: number = 0;
   private entries: Map<string, ProxyStreamEntry> = new Map<string, ProxyStreamEntry>();
   private activeCleanups: Array<() => void> = [];
@@ -51,30 +52,38 @@ export class MobileHifiHttpProxy {
     if (this.started && this.port > 0) {
       return this.port;
     }
-    const candidatePorts: number[] = [18931, 18932, 18933, 18934, 18935, 18936, 18937, 18938, 18939, 18940];
-    for (let i = 0; i < candidatePorts.length; i++) {
-      const p = candidatePorts[i];
-      const srv = socket.constructTCPSocketServerInstance();
-      try {
-        await srv.listen({ address: '127.0.0.1', port: p, family: 1 });
-        srv.on('connect', (conn: socket.TCPSocketConnection) => {
-          this.handleConnection(conn);
-        });
-        this.server = srv;
-        this.port = p;
-        this.started = true;
-        this.log(`[FoliaHifiProxy] listening on 127.0.0.1:${p}`);
-        return p;
-      } catch {
+    if (this.startingPromise) {
+      return await this.startingPromise;
+    }
+    this.startingPromise = (async (): Promise<number> => {
+      const candidatePorts: number[] = [18931, 18932, 18933, 18934, 18935, 18936, 18937, 18938, 18939, 18940];
+      for (let i = 0; i < candidatePorts.length; i++) {
+        const p = candidatePorts[i];
+        const srv = socket.constructTCPSocketServerInstance();
         try {
-          await srv.close();
+          await srv.listen({ address: '127.0.0.1', port: p, family: 1 });
+          srv.on('connect', (conn: socket.TCPSocketConnection) => {
+            this.handleConnection(conn);
+          });
+          this.server = srv;
+          this.port = p;
+          this.started = true;
+          this.log(`[FoliaHifiProxy] listening on 127.0.0.1:${p}`);
+          return p;
         } catch {
-          // ignore
+          try {
+            await srv.close();
+          } catch {
+            // ignore
+          }
         }
       }
-    }
-    this.log('[FoliaHifiProxy] failed to bind any local port');
-    return 0;
+      this.log('[FoliaHifiProxy] failed to bind any local port');
+      return 0;
+    })().finally(() => {
+      this.startingPromise = null;
+    });
+    return await this.startingPromise;
   }
 
   registerStream(url: string, headers?: Record<string, string>): string {
@@ -139,18 +148,12 @@ export class MobileHifiHttpProxy {
     }
   }
 
-  private registerConnCleanup(fn: () => void): void {
-    this.activeCleanups.push(fn);
-    while (this.activeCleanups.length > MAX_CONCURRENT_CONNS) {
-      const oldest = this.activeCleanups.shift();
-      if (oldest) {
-        try {
-          oldest();
-        } catch {
-          // ignore
-        }
-      }
+  private registerConnCleanup(fn: () => void): boolean {
+    if (this.activeCleanups.length >= MAX_CONCURRENT_CONNS) {
+      return false;
     }
+    this.activeCleanups.push(fn);
+    return true;
   }
 
   private removeConnCleanup(fn: () => void): void {
@@ -180,7 +183,13 @@ export class MobileHifiHttpProxy {
       state.closed = true;
       clearHeaderTimer();
       this.removeConnCleanup(cleanup);
+      try { conn.off('close'); } catch { /* ignore */ }
+      try { conn.off('error'); } catch { /* ignore */ }
+      try { conn.off('message'); } catch { /* ignore */ }
       if (client) {
+        try { client.off('headersReceive'); } catch { /* ignore */ }
+        try { client.off('dataReceive'); } catch { /* ignore */ }
+        try { client.off('dataEnd'); } catch { /* ignore */ }
         try {
           client.destroy();
         } catch {
@@ -195,7 +204,13 @@ export class MobileHifiHttpProxy {
       }
     };
 
-    this.registerConnCleanup(cleanup);
+    if (!this.registerConnCleanup(cleanup)) {
+      this.log(`[FoliaHifiProxy] max concurrent connections (${MAX_CONCURRENT_CONNS}) reached, rejecting excess socket`);
+      void this.sendText(conn, 'HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n').finally(() => {
+        try { void conn.close(); } catch { /* ignore */ }
+      });
+      return;
+    }
     headerTimer = setTimeout(() => {
       if (!handled && !state.closed) {
         cleanup();
@@ -287,9 +302,10 @@ export class MobileHifiHttpProxy {
 
     const buildHeadText = (norm: Record<string, string>): string => {
       const contentRange = norm['content-range'] ?? '';
+      const hasValidPartialRange = contentRange.length > 0 && !/^bytes\s+\*\//i.test(contentRange.trim());
       const contentType = norm['content-type'] ?? 'application/octet-stream';
       let contentLength = norm['content-length'] ?? '';
-      if (isHead && contentRange) {
+      if (isHead && hasValidPartialRange) {
         const slashIdx = contentRange.lastIndexOf('/');
         if (slashIdx >= 0) {
           const total = contentRange.substring(slashIdx + 1).trim();
@@ -298,13 +314,13 @@ export class MobileHifiHttpProxy {
           }
         }
       }
-      const statusLine = (!isHead && contentRange) ? 'HTTP/1.1 206 Partial Content' : 'HTTP/1.1 200 OK';
+      const statusLine = (!isHead && hasValidPartialRange) ? 'HTTP/1.1 206 Partial Content' : 'HTTP/1.1 200 OK';
       let respHead = `${statusLine}\r\n`;
       respHead += 'Content-Type: ' + contentType + '\r\n';
       respHead += 'Accept-Ranges: bytes\r\n';
       respHead += 'Access-Control-Allow-Origin: *\r\n';
       respHead += 'Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\n';
-      if (!isHead && contentRange) {
+      if (!isHead && hasValidPartialRange) {
         respHead += `Content-Range: ${contentRange}\r\n`;
       }
       if (contentLength) {
@@ -316,7 +332,8 @@ export class MobileHifiHttpProxy {
 
     const isSuspectMime = (norm: Record<string, string>): boolean => {
       const ct = (norm['content-type'] ?? '').toLowerCase();
-      const cr = norm['content-range'] ?? '';
+      const cr = (norm['content-range'] ?? '').trim();
+      if (/^bytes\s+\*\//i.test(cr)) return true;
       if (cr) return false;
       return ct.indexOf('text/html') >= 0
         || ct.indexOf('application/json') >= 0
@@ -484,6 +501,12 @@ export class MobileHifiHttpProxy {
       }
       if ((headersDeferred || (!headersSent && code >= 200 && code < 400)) && !state.closed) {
         flushDeferredAsOk(true);
+        return;
+      }
+      if (!headersDeferred && headersSent && !state.closed) {
+        sendChain = sendChain.finally(() => {
+          cleanup();
+        });
       }
     }).catch((err: BusinessError) => {
       upstreamDone = true;
@@ -494,7 +517,9 @@ export class MobileHifiHttpProxy {
       if (!headersSent && !state.closed) {
         void this.sendText(conn, 'HTTP/1.1 502 Bad Gateway\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\nContent-Length: 0\r\n\r\n').finally(cleanup);
       } else {
-        cleanup();
+        sendChain = sendChain.finally(() => {
+          cleanup();
+        });
       }
     });
   }

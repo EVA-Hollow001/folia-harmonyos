@@ -88,6 +88,7 @@ import { getSongAlbumLabel, getSongArtistLabel, getSongCoverUrl } from './servic
 import { isNavidromeEnabled } from './services/navidromeService';
 import { useAppNavigation } from './hooks/useAppNavigation';
 import { useLibraryAccountController } from './library/app/useLibraryAccountController';
+import { previewUsbHardwareVolume, useUsbHwVolumeStore } from './stores/useUsbHwVolumeStore';
 import { createLibraryAccountSwitchCleanupPort } from './library/app/createLibraryAccountPort';
 import { useAppWallToolsHost } from './components/app/wall-tools/useAppWallToolsHost';
 import { useRemoteQueueCommands } from './components/app/playback/bridges/useRemoteQueueCommands';
@@ -638,11 +639,15 @@ export default function App() {
             const nextVolume = pendingVolumePreviewRef.current;
             if (nextVolume !== null) {
                 syncOutputGain(nextVolume, 0.015);
-                // On HiFi with software volume the drag is heard from mpv; the engine skips a config it already has.
+                // On HiFi with software volume the drag is heard from mpv; with USB HW volume active drag writes directly to DAC.
                 const hifiSettings = useHifiSettingsStore.getState();
-                if (isHifiRoute() && hifiSettings.softwareVolume) {
-                    const { replayGainMode, replayGainAppliedDb } = usePlaybackStore.getState();
-                    void hifiEngine.configure(selectHifiEngineConfig(hifiSettings, nextVolume, isMuted, replayGainMode, replayGainAppliedDb));
+                if (isHifiRoute()) {
+                    if (hifiSettings.softwareVolume) {
+                        const { replayGainMode, replayGainAppliedDb } = usePlaybackStore.getState();
+                        void hifiEngine.configure(selectHifiEngineConfig(hifiSettings, nextVolume, isMuted, replayGainMode, replayGainAppliedDb));
+                    } else if (useUsbHwVolumeStore.getState().active) {
+                        previewUsbHardwareVolume(nextVolume, isMuted);
+                    }
                 }
                 previewExternalPlaybackVolume(nextVolume);
             }

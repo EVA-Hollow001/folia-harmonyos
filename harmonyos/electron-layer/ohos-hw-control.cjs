@@ -46,12 +46,14 @@ function readPrefs() {
 }
 
 function writePrefs(p) {
+  const fp = prefsFile();
+  const tmp = `${fp}.tmp.${process.pid}.${Date.now()}`;
   try {
-    const fp = prefsFile();
-    const tmp = fp + '.tmp';
     fs.writeFileSync(tmp, JSON.stringify(p), 'utf8');
     fs.renameSync(tmp, fp);
-  } catch (e) {}
+  } catch (e) {
+    try { fs.unlinkSync(tmp); } catch (_) {}
+  }
 }
 
 function blurBridge() {
@@ -175,7 +177,7 @@ async function getState() {
   let srLive = { done: 0, failed: 0, port: 0 };
   try {
     const wins = BrowserWindow.getAllWindows().filter((w) => {
-      if (!w || w.isDestroyed()) return false;
+      if (!w || w.isDestroyed() || !w.webContents || w.webContents.isDestroyed()) return false;
       const u = w.webContents.getURL();
       return u.includes('index.html') && !u.includes('remote=1') && !u.includes('perfCheck=1');
     });
@@ -249,7 +251,7 @@ function setCoverSr(enabled, mode) {
     } catch(e) { return false; }
   })()`;
   for (const w of BrowserWindow.getAllWindows()) {
-    if (!w || w.isDestroyed()) continue;
+    if (!w || w.isDestroyed() || !w.webContents || w.webContents.isDestroyed()) continue;
     const u = w.webContents.getURL();
     if (u.includes('index.html') && !u.includes('remote=1') && !u.includes('perfCheck=1')) {
       w.webContents.executeJavaScript(js, true).catch(() => {});

@@ -3,7 +3,7 @@
 // `transparent_player_background` behave with upstream Win/Mac semantics.
 'use strict';
 
-const { app, BrowserWindow } = require('electron');
+const { app, BrowserWindow, nativeTheme } = require('electron');
 
 const SETTING_KEY = 'enable_player_page_native_blur';
 const log = (...a) => console.info('[ohos-blur]', ...a);
@@ -58,7 +58,10 @@ function applyNativeBlur(enabled) {
     if (!w || w.isDestroyed() || !w.webContents || w.webContents.isDestroyed()) continue;
     const url = w.webContents.getURL();
     if (url.includes('remote=1') || url.includes('perfCheck=1')) continue;
-    try { w.setBackgroundColor(next || isTransparentBgOn() ? '#00000000' : '#09090b'); } catch (e) {}
+    try {
+      const opaqueBg = nativeTheme && nativeTheme.shouldUseDarkColors ? '#09090b' : '#f4f4f5';
+      w.setBackgroundColor(next || isTransparentBgOn() ? '#00000000' : opaqueBg);
+    } catch (e) {}
     const syncJs = `(function(){try{localStorage.setItem('enable_player_page_native_blur',${next ? "'true'" : "'false'"});window.dispatchEvent(new Event('ohos-blur-changed'));}catch(e){}})();`;
     w.webContents.executeJavaScript(syncJs + cleanupLegacyGlassJs(), true).catch(() => {});
   }
@@ -74,7 +77,7 @@ function getBlurState() {
 function install() {
   const runHooks = (win) => {
     try {
-      if (!win || win.isDestroyed()) return;
+      if (!win || win.isDestroyed() || !win.webContents || win.webContents.isDestroyed()) return;
       const url = win.webContents.getURL();
       if (!url.includes('index.html') || url.includes('perfCheck=1') || url.includes('remote=1')) return;
       win.webContents.executeJavaScript(cleanupLegacyGlassJs(), true).catch(() => {});

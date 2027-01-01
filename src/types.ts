@@ -1412,6 +1412,7 @@ export type StatusChannel =
   | 'fm-mode'
   | 'volume'
   | 'replay-gain'
+  | 'mobile:back'
   /** Hiding and showing the player's controls. */
   | 'player-chrome'
   /** The lyric style switched. */

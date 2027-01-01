@@ -182,6 +182,7 @@ enum mpv_event_id {
 
 struct MpvApi {
     void* lib = nullptr;
+    bool symbolsOk = false;
     std::string err;
     mpv_handle* (*create)() = nullptr;
     int (*set_option_string)(mpv_handle*, const char*, const char*) = nullptr;
@@ -217,7 +218,7 @@ void folia_libcxx_to_chars_anchor() {
 
 bool EnsureMpvLoaded() {
     std::lock_guard<std::mutex> lk(g_mpv_load_mu);
-    if (g_mpv.lib) return true;
+    if (g_mpv.lib) return g_mpv.symbolsOk;
     // libmpv.so is linked via DT_NEEDED so it shares the same symbol scope as libfolia_native.so.
     g_mpv.lib = dlopen("libmpv.so", RTLD_NOW | RTLD_NOLOAD);
     if (!g_mpv.lib) g_mpv.lib = dlopen("libmpv.so", RTLD_NOW | RTLD_GLOBAL);
@@ -246,9 +247,11 @@ bool EnsureMpvLoaded() {
 
     if (!g_mpv.create || !g_mpv.initialize || !g_mpv.wait_event || !g_mpv.terminate_destroy) {
         g_mpv.err = "missing required mpv symbols";
+        g_mpv.symbolsOk = false;
         OH_LOG_ERROR(LOG_APP, "libmpv.so missing required symbols");
         return false;
     }
+    g_mpv.symbolsOk = true;
     OH_LOG_INFO(LOG_APP, "libmpv.so loaded successfully");
     return true;
 }
@@ -256,6 +259,7 @@ bool EnsureMpvLoaded() {
 // ---- libmnn_napi dynamic symbols ----
 struct MnnApi {
     void* lib = nullptr;
+    bool symbolsOk = false;
     std::string err;
     const char* (*isa)() = nullptr;
     void (*prefer_fast_cores)() = nullptr;
@@ -271,9 +275,12 @@ std::mutex g_mnn_load_mu;
 
 bool EnsureMnnLoaded() {
     std::lock_guard<std::mutex> lk(g_mnn_load_mu);
-    if (g_mnn.lib) return true;
-    // Preload libace_napi.z.so globally so libmnn_napi.so resolves napi_* symbols
-    dlopen("libace_napi.z.so", RTLD_NOW | RTLD_GLOBAL);
+    if (g_mnn.lib) return g_mnn.symbolsOk;
+    static std::once_flag s_napi_preload_once;
+    std::call_once(s_napi_preload_once, [] {
+        // Preload libace_napi.z.so globally once so libmnn_napi.so resolves napi_* symbols
+        dlopen("libace_napi.z.so", RTLD_NOW | RTLD_GLOBAL);
+    });
     g_mnn.lib = dlopen("libmnn_napi.so", RTLD_LAZY);
     if (!g_mnn.lib) {
         const char* e = dlerror();
@@ -294,8 +301,10 @@ bool EnsureMnnLoaded() {
     loadSym(g_mnn.error, "folia_mnn_error");
     if (!g_mnn.isa) {
         g_mnn.err = "missing folia_mnn_isa";
+        g_mnn.symbolsOk = false;
         return false;
     }
+    g_mnn.symbolsOk = true;
     OH_LOG_INFO(LOG_APP, "libmnn_napi.so loaded successfully, isa=%{public}s", g_mnn.isa() ? g_mnn.isa() : "unknown");
     return true;
 }
@@ -471,7 +480,9 @@ void EventLoop(MpvCtx* ctx) {
             o << "{\"event\":\"shutdown\"}";
             if (ctx->tsfn) {
                 auto* payload = new std::string(o.str());
-                napi_call_threadsafe_function(ctx->tsfn, payload, napi_tsfn_nonblocking);
+                if (napi_call_threadsafe_function(ctx->tsfn, payload, napi_tsfn_nonblocking) != napi_ok) {
+                    delete payload;
+                }
             }
             break;
         } else {
@@ -600,13 +611,23 @@ napi_value MpvInit(napi_env env, napi_callback_info info) {
                 rc = -1;
             } else {
                 if (g_mpv.request_log_messages) g_mpv.request_log_messages(ctx->handle, "warn");
-                rc = g_mpv.initialize(ctx->handle);
-                if (rc >= 0) {
-                    napi_value resName = nullptr;
-                    napi_create_string_utf8(env, "FoliaMpvEvent", NAPI_AUTO_LENGTH, &resName);
-                    napi_create_threadsafe_function(env, argv[1], nullptr, resName, 0, 1, nullptr, nullptr, nullptr, CallJsEvent, &ctx->tsfn);
-                    ctx->stop.store(false);
-                    ctx->worker = std::thread(EventLoop, ctx);
+                napi_valuetype cbType = napi_undefined;
+                napi_typeof(env, argv[1], &cbType);
+                if (cbType != napi_function) {
+                    rc = -1;
+                } else {
+                    rc = g_mpv.initialize(ctx->handle);
+                    if (rc >= 0) {
+                        napi_value resName = nullptr;
+                        napi_create_string_utf8(env, "FoliaMpvEvent", NAPI_AUTO_LENGTH, &resName);
+                        if (napi_create_threadsafe_function(env, argv[1], nullptr, resName, 0, 1, nullptr, nullptr, nullptr, CallJsEvent, &ctx->tsfn) != napi_ok) {
+                            ctx->tsfn = nullptr;
+                            rc = -1;
+                        } else {
+                            ctx->stop.store(false);
+                            ctx->worker = std::thread(EventLoop, ctx);
+                        }
+                    }
                 }
             }
         }
@@ -625,20 +646,24 @@ napi_value MpvCommand(napi_env env, napi_callback_info info) {
         MpvCtx* ctx = nullptr;
         napi_get_value_external(env, argv[0], reinterpret_cast<void**>(&ctx));
         if (ctx && ctx->handle) {
+            bool isArr = false;
+            napi_is_array(env, argv[1], &isArr);
             uint32_t len = 0;
-            napi_get_array_length(env, argv[1], &len);
-            std::vector<std::string> args;
-            std::vector<const char*> ptrs;
-            args.reserve(len);
-            ptrs.reserve(len + 1);
-            for (uint32_t i = 0; i < len; i++) {
-                napi_value elem = nullptr;
-                napi_get_element(env, argv[1], i, &elem);
-                args.push_back(GetString(env, elem));
-                ptrs.push_back(args.back().c_str());
+            if (isArr) napi_get_array_length(env, argv[1], &len);
+            if (isArr && len > 0) {
+                std::vector<std::string> args;
+                std::vector<const char*> ptrs;
+                args.reserve(len);
+                ptrs.reserve(len + 1);
+                for (uint32_t i = 0; i < len; i++) {
+                    napi_value elem = nullptr;
+                    napi_get_element(env, argv[1], i, &elem);
+                    args.push_back(GetString(env, elem));
+                    ptrs.push_back(args.back().c_str());
+                }
+                ptrs.push_back(nullptr);
+                rc = g_mpv.command_async(ctx->handle, 0, ptrs.data());
             }
-            ptrs.push_back(nullptr);
-            rc = g_mpv.command_async(ctx->handle, 0, ptrs.data());
         }
     }
     napi_value res = nullptr;

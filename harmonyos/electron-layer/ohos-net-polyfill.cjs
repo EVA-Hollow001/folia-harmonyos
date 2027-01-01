@@ -114,31 +114,56 @@ function nodeHttpFetch(urlStr, opts, redirectsLeft) {
     }
 
     let settled = false;
+    let resRef = null;
     const settleResolve = (v) => { if (!settled) { settled = true; resolve(v); } };
     const settleReject = (e) => { if (!settled) { settled = true; reject(e); } };
+    const cleanupAbort = () => {
+      if (signal && typeof signal.removeEventListener === 'function') {
+        try { signal.removeEventListener('abort', onAbort); } catch (_) {}
+      }
+    };
 
     const req = mod.request(parsed, { method, headers: reqHeaders }, (res) => {
+      resRef = res;
+      res.once('close', cleanupAbort);
       const status = res.statusCode || 0;
       const loc = res.headers && res.headers.location;
       const redirectMode = (opts && opts.redirect) || 'follow';
       if (loc && [301, 302, 303, 307, 308].includes(status) && redirectMode === 'follow' && redirectsLeft > 0) {
+        cleanupAbort();
         res.resume();
-        const nextUrl = new URL(loc, parsed).href;
-        const nextParsed = new URL(nextUrl);
+        let nextUrl;
+        let nextParsed;
+        try {
+          nextUrl = new URL(loc, parsed).href;
+          nextParsed = new URL(nextUrl);
+        } catch (e) {
+          settleReject(e);
+          return;
+        }
         const nextOpts = { ...opts };
+        let nextHeaders = { ...reqHeaders };
         if (nextParsed.origin !== parsed.origin) {
           const cleanHeaders = {};
-          for (const [hk, hv] of Object.entries(reqHeaders)) {
+          for (const [hk, hv] of Object.entries(nextHeaders)) {
             const lk = hk.toLowerCase();
             if (lk === 'cookie' || lk === 'authorization' || lk === 'proxy-authorization') continue;
             cleanHeaders[hk] = hv;
           }
-          nextOpts.headers = cleanHeaders;
+          nextHeaders = cleanHeaders;
         }
         if (status === 303 || ((status === 301 || status === 302) && method === 'POST')) {
           nextOpts.method = 'GET';
           delete nextOpts.body;
+          const cleanHeaders = {};
+          for (const [hk, hv] of Object.entries(nextHeaders)) {
+            const lk = hk.toLowerCase();
+            if (lk === 'content-length' || lk === 'content-type') continue;
+            cleanHeaders[hk] = hv;
+          }
+          nextHeaders = cleanHeaders;
         }
+        nextOpts.headers = nextHeaders;
         nodeHttpFetch(nextUrl, nextOpts, redirectsLeft - 1).then(settleResolve, settleReject);
         return;
       }
@@ -155,7 +180,11 @@ function nodeHttpFetch(urlStr, opts, redirectsLeft) {
           res.on('error', (err) => decompressor.destroy(err));
           res.pipe(decompressor);
           bodyStream = decompressor;
+        } else {
+          res.on('error', () => {});
         }
+      } else {
+        res.on('error', () => {});
       }
 
       let bodyUsed = false;
@@ -208,14 +237,13 @@ function nodeHttpFetch(urlStr, opts, redirectsLeft) {
     const onAbort = () => {
       const err = new Error('The operation was aborted.');
       err.name = 'AbortError';
+      try { if (resRef) resRef.destroy(err); } catch (_) {}
       req.destroy(err);
       settleReject(err);
     };
     if (signal && typeof signal.addEventListener === 'function') {
       signal.addEventListener('abort', onAbort, { once: true });
-      req.once('close', () => {
-        try { signal.removeEventListener('abort', onAbort); } catch (_) {}
-      });
+      req.once('error', cleanupAbort);
     }
 
     req.on('error', (err) => settleReject(err));
@@ -272,11 +300,12 @@ function install() {
 
     const urlStr = typeof target === 'string' ? target : (target && target.url ? String(target.url) : String(target));
     const fallbackOpts = { ...opts };
-    if (!fallbackOpts.headers && input && typeof input === 'object' && input.headers) {
-      fallbackOpts.headers = input.headers;
-    }
-    if (!fallbackOpts.method && input && typeof input === 'object' && input.method) {
-      fallbackOpts.method = input.method;
+    if (input && typeof input === 'object') {
+      if (!fallbackOpts.headers && input.headers) fallbackOpts.headers = input.headers;
+      if (!fallbackOpts.method && input.method) fallbackOpts.method = input.method;
+      if (!fallbackOpts.redirect && input.redirect) fallbackOpts.redirect = input.redirect;
+      if (!fallbackOpts.signal && input.signal) fallbackOpts.signal = input.signal;
+      if (fallbackOpts.body === undefined && input.body !== undefined) fallbackOpts.body = input.body;
     }
     return await nodeHttpFetch(urlStr, fallbackOpts, 10);
   };

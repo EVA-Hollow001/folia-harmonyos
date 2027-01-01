@@ -40,11 +40,13 @@ function mainWindow() {
 }
 
 function sendJson(res, status, obj) {
+  if (!res || res.writableEnded || res.destroyed) return;
   const body = JSON.stringify(obj);
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Headers': 'Content-Type, X-Folia-Sync-Pin, X-Folia-Sync-Gzip',
+    'Access-Control-Expose-Headers': 'X-Folia-Sync-Gzip',
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
   });
   res.end(body);
@@ -76,6 +78,10 @@ function readBodyBuffer(req) {
       chunks.push(c);
     });
     req.on('end', () => finish(null, Buffer.concat(chunks)));
+    req.on('aborted', () => finish(new Error('request aborted')));
+    req.on('close', () => {
+      if (!req.complete) finish(new Error('connection closed'));
+    });
     req.on('error', (err) => finish(err));
   });
 }
@@ -171,7 +177,7 @@ function setPin(pin) {
 
 function start() {
   if (server) return getInfo();
-  server = http.createServer(async (req, res) => {
+  const handleRequest = async (req, res) => {
     if (req.method === 'OPTIONS') {
       sendJson(res, 200, { ok: true });
       return;
@@ -236,6 +242,7 @@ function start() {
             'X-Folia-Sync-Gzip': '1',
             'Access-Control-Allow-Origin': '*',
             'Access-Control-Allow-Headers': 'Content-Type, X-Folia-Sync-Pin, X-Folia-Sync-Gzip',
+            'Access-Control-Expose-Headers': 'X-Folia-Sync-Gzip',
           });
           res.end(gz);
         } else {
@@ -267,9 +274,17 @@ function start() {
       return;
     }
     sendJson(res, 404, { ok: false, error: 'not found' });
+  };
+  server = http.createServer((req, res) => {
+    handleRequest(req, res).catch((err) => {
+      sendJson(res, 500, { ok: false, error: String((err && err.message) || err) });
+    });
   });
   server.on('error', (err) => {
     console.warn('[ohos-lan-sync] listen err: ' + String((err && err.message) || err));
+    if (server && !server.listening) {
+      server = null;
+    }
   });
   try {
     server.listen(PORT, '0.0.0.0', () => {

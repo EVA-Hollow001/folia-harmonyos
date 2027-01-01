@@ -111,12 +111,19 @@ export default class EntryAbility extends UIAbility {
             const cutoutArea = mainWin.getWindowAvoidArea(window.AvoidAreaType.TYPE_CUTOUT);
             const navArea = mainWin.getWindowAvoidArea(window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR);
             const sysArea = mainWin.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM);
+            const winRect = mainWin.getWindowProperties().windowRect;
             const cutoutTopPx = cutoutArea.topRect.height > 0 ? (cutoutArea.topRect.top + cutoutArea.topRect.height) : 0;
             const topPx = Math.max(cutoutTopPx, sysArea.topRect.height);
-            const bottomPx = Math.max(navArea.bottomRect.height, sysArea.bottomRect.height);
+            const cutoutBottomPx = (cutoutArea.bottomRect.height > 0 && winRect.height > 0)
+              ? Math.max(cutoutArea.bottomRect.height, winRect.height - cutoutArea.bottomRect.top)
+              : cutoutArea.bottomRect.height;
+            const bottomPx = Math.max(navArea.bottomRect.height, sysArea.bottomRect.height, cutoutBottomPx);
             const cutoutLeftPx = cutoutArea.leftRect.width > 0 ? (cutoutArea.leftRect.left + cutoutArea.leftRect.width) : 0;
             const leftPx = Math.max(cutoutLeftPx, sysArea.leftRect.width);
-            const rightPx = Math.max(cutoutArea.rightRect.width, sysArea.rightRect.width);
+            const cutoutRightPx = (cutoutArea.rightRect.width > 0 && winRect.width > 0)
+              ? Math.max(cutoutArea.rightRect.width, winRect.width - cutoutArea.rightRect.left)
+              : cutoutArea.rightRect.width;
+            const rightPx = Math.max(cutoutRightPx, sysArea.rightRect.width);
             const uiCtx = mainWin.getUIContext();
             const topVp = Math.round(uiCtx.px2vp(topPx));
             const bottomVp = Math.round(uiCtx.px2vp(bottomPx));
@@ -171,6 +178,7 @@ export default class EntryAbility extends UIAbility {
       this.winSizeCb = null;
       this.mainWin = null;
     }
+    AppStorage.delete('foliaMainWindow');
   }
 
   onDestroy(): void {

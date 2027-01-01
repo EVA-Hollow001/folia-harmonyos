@@ -51,6 +51,8 @@ export type WallToolsEntry =
         keyStep?: number;
         /** 右侧数值与 aria-valuetext。 */
         formatValue: (value: number) => string;
+        disabled?: boolean;
+        hint?: string;
         onPreview?: (value: number) => void;
         onCommit: (value: number) => void;
     }
@@ -105,7 +107,7 @@ function WallToolsSliderRow({ entry }: { entry: Extract<WallToolsEntry, { kind: 
     };
 
     const handleKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>) => {
-        if (event.altKey || event.ctrlKey || event.metaKey) return;
+        if (entry.disabled || event.altKey || event.ctrlKey || event.metaKey) return;
         const deltas: Record<string, number> = {
             ArrowUp: step, ArrowRight: step, ArrowDown: -step, ArrowLeft: -step, PageUp: step * 2, PageDown: -step * 2,
         };
@@ -121,7 +123,7 @@ function WallToolsSliderRow({ entry }: { entry: Extract<WallToolsEntry, { kind: 
         entry.onCommit(next);
     };
 
-    return (
+    const sliderRow = (
         <div role="group" aria-label={entry.label} className="lattice-tools-slider" data-wall-tools-slider={entry.id}>
             {entry.iconAction ? (
                 <button
@@ -143,10 +145,12 @@ function WallToolsSliderRow({ entry }: { entry: Extract<WallToolsEntry, { kind: 
                 max={1}
                 step={0.01}
                 value={shown}
+                disabled={entry.disabled}
                 aria-label={entry.label}
                 aria-valuetext={entry.formatValue(shown)}
-                style={{ '--wall-tools-slider-fill': `${Math.round(shown * 100)}%` } as CSSProperties}
+                style={{ '--wall-tools-slider-fill': `${Math.round(shown * 100)}%`, opacity: entry.disabled ? 0.45 : undefined } as CSSProperties}
                 onChange={event => {
+                    if (entry.disabled) return;
                     const next = clamp01(Number(event.currentTarget.value));
                     draftRef.current = next;
                     setDraft(next);
@@ -158,9 +162,10 @@ function WallToolsSliderRow({ entry }: { entry: Extract<WallToolsEntry, { kind: 
                 onKeyUp={commitDraft}
                 onBlur={commitDraft}
             />
-            <span className="lattice-tools-slider-value" aria-hidden="true">{entry.formatValue(shown)}</span>
+            <span className={`lattice-tools-slider-value${entry.disabled ? ' opacity-40' : ''}`} aria-hidden="true">{entry.formatValue(shown)}</span>
         </div>
     );
+    return entry.hint ? <Tooltip text={entry.hint} className="lattice-tools-hint">{sliderRow}</Tooltip> : sliderRow;
 }
 
 /** 顶部一排纯图标快捷格（menu 里的一个 group，按钮仍是 menuitem）。 */

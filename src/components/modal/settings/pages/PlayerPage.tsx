@@ -270,17 +270,17 @@ const PlayerPage: React.FC = () => {
                 <Row option={O.autoHide} note={t('options.autoHidePlayerChromeDesc')}>
                     <Toggle checked={chrome.autoHide} onChange={chrome.setAutoHide} />
                 </Row>
+                <Reveal when={chrome.autoHide}>
+                    <Row sub option={O.autoHideCursor} note={t('options.autoHideCursorWithPlayerChromeDesc')}>
+                        <Toggle checked={chrome.autoHideCursor} onChange={chrome.setAutoHideCursor} />
+                    </Row>
+                </Reveal>
                 <Row
                     option={O.autoHideHomeBar}
                     hint={t('options.autoHideHomeProgressBarDesc')}
                 >
                     <Toggle checked={chrome.autoHideHomeBar} onChange={chrome.setAutoHideHomeBar} />
                 </Row>
-                <Reveal when={chrome.autoHide}>
-                    <Row sub option={O.autoHideCursor} note={t('options.autoHideCursorWithPlayerChromeDesc')}>
-                        <Toggle checked={chrome.autoHideCursor} onChange={chrome.setAutoHideCursor} />
-                    </Row>
-                </Reveal>
                 <Row option={O.idleCursorHide} note={t('options.hideCursorWhenIdleDesc')}>
                     <Toggle checked={chrome.hideCursorWhenIdle} onChange={chrome.setHideCursorWhenIdle} />
                 </Row>

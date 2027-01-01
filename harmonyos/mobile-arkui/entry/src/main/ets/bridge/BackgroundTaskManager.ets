@@ -5,21 +5,26 @@ import { BusinessError } from '@kit.BasicServicesKit';
 export class BackgroundTaskManager {
   private context: common.UIAbilityContext | null = null;
   private running: boolean = false;
-  private startingPromise: Promise<boolean> | null = null;
-  private opGen: number = 0;
-  private lastStopGen: number = 0;
+  private desiredRunning: boolean = false;
+  private opChain: Promise<void> = Promise.resolve();
 
   init(context: common.UIAbilityContext): void {
     this.context = context;
   }
 
-  async startAudioPlayback(): Promise<boolean> {
-    if (this.running) return true;
-    if (this.startingPromise) return await this.startingPromise;
-    if (!this.context) return false;
-    const ctx = this.context;
-    const myGen = ++this.opGen;
-    this.startingPromise = (async (): Promise<boolean> => {
+  startAudioPlayback(): Promise<boolean> {
+    this.desiredRunning = true;
+    let started = false;
+    const task = this.opChain.then(async (): Promise<void> => {
+      if (!this.desiredRunning || !this.context) {
+        started = false;
+        return;
+      }
+      if (this.running) {
+        started = true;
+        return;
+      }
+      const ctx = this.context;
       try {
         const info: wantAgent.WantAgentInfo = {
           wants: [
@@ -33,50 +38,56 @@ export class BackgroundTaskManager {
           wantAgentFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG],
         };
         const agent: WantAgent = await wantAgent.getWantAgent(info);
-        if (this.opGen !== myGen) return false;
+        if (!this.desiredRunning) {
+          started = false;
+          return;
+        }
         await backgroundTaskManager.startBackgroundRunning(
           ctx,
           backgroundTaskManager.BackgroundMode.AUDIO_PLAYBACK,
           agent
         );
-        if (this.opGen !== myGen) {
-          if (this.lastStopGen === this.opGen) {
-            try {
-              await backgroundTaskManager.stopBackgroundRunning(ctx);
-            } catch {
-              // ignore
-            }
+        if (!this.desiredRunning) {
+          try {
+            await backgroundTaskManager.stopBackgroundRunning(ctx);
+          } catch {
+            // ignore
           }
-          return false;
+          this.running = false;
+          started = false;
+          return;
         }
         this.running = true;
-        return true;
+        started = true;
       } catch (err) {
         const e = err as BusinessError;
         console.warn(`[FoliaBG] startBackgroundRunning failed: ${e?.code} ${e?.message}`);
-        return false;
-      } finally {
-        if (this.opGen === myGen) {
-          this.startingPromise = null;
-        }
+        started = false;
       }
-    })();
-    return await this.startingPromise;
+    });
+    this.opChain = task.catch(() => {});
+    return task.then(() => started);
   }
 
-  async stopAudioPlayback(): Promise<void> {
-    const stopGen = ++this.opGen;
-    this.lastStopGen = stopGen;
-    this.startingPromise = null;
-    const wasRunning = this.running;
-    this.running = false;
-    if (!wasRunning || !this.context) return;
-    try {
-      await backgroundTaskManager.stopBackgroundRunning(this.context);
-    } catch (err) {
-      const e = err as BusinessError;
-      console.warn(`[FoliaBG] stopBackgroundRunning failed: ${e?.code} ${e?.message}`);
-    }
+  stopAudioPlayback(): Promise<void> {
+    this.desiredRunning = false;
+    const task = this.opChain.then(async (): Promise<void> => {
+      if (this.desiredRunning) return;
+      if (!this.running || !this.context) {
+        this.running = false;
+        return;
+      }
+      const ctx = this.context;
+      this.running = false;
+      try {
+        await backgroundTaskManager.stopBackgroundRunning(ctx);
+      } catch (err) {
+        const e = err as BusinessError;
+        console.warn(`[FoliaBG] stopBackgroundRunning failed: ${e?.code} ${e?.message}`);
+      }
+    });
+    this.opChain = task.catch(() => {});
+    return task;
   }
 
   isRunning(): boolean {

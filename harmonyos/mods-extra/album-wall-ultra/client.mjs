@@ -452,12 +452,13 @@ function sortAlbums(list, mode) {
 
 const CSS = `
 .awu-root{
+  --awu-top-safe:0px;
   position:relative;width:100%;height:100%;min-width:280px;min-height:240px;overflow:hidden;
   background:var(--bg-color,#070709);color:var(--text-primary,#f4f2ee);
   font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","Segoe UI","PingFang SC","HarmonyOS Sans SC","Microsoft YaHei",sans-serif;
   -webkit-user-select:none;user-select:none;isolation:isolate;outline:none;
 }
-.awu-root.awu-fs{position:fixed;inset:0;width:100vw;height:100vh;z-index:2147483000;}
+.awu-root.awu-fs{--awu-top-safe:var(--safe-area-top,0px);position:fixed;inset:0;width:100vw;height:100vh;z-index:2147483000;}
 .awu-ambience{
   position:absolute;inset:-16%;pointer-events:none;z-index:0;
   background:radial-gradient(54% 50% at 50% 46%, rgba(var(--ar,96),var(--ag,114),var(--ab,140),0.28) 0%, rgba(var(--ar,96),var(--ag,114),var(--ab,140),0.06) 46%, transparent 74%);
@@ -465,14 +466,14 @@ const CSS = `
 }
 .awu-vignette{
   position:absolute;inset:0;pointer-events:none;z-index:1;
-  background:radial-gradient(circle at 50% 44%, transparent 38%, rgba(0,0,0,0.42) 100%);
+  background:radial-gradient(circle at 50% 44%, transparent 38%, color-mix(in srgb,var(--bg-color,#070709) 34%,transparent) 100%);
 }
 
 /* Minimal Editorial Top Bar (accessible on both tablet and phone) */
 .awu-topbar{
   position:absolute;left:0;right:0;top:0;z-index:12;
   display:flex;align-items:center;justify-content:space-between;gap:10px;
-  padding:calc(14px + var(--safe-area-top,0px)) 18px 8px;
+  padding:calc(14px + var(--awu-top-safe,0px)) 18px 8px;
   pointer-events:none;
 }
 .awu-brand{display:flex;align-items:center;gap:8px;min-width:0;pointer-events:auto;}
@@ -514,6 +515,7 @@ const CSS = `
   display:flex;align-items:center;justify-content:center;
   perspective:1000px;perspective-origin:50% 48%;
   touch-action:pan-y;cursor:grab;overflow:hidden;
+  transition:bottom .26s cubic-bezier(.32,.72,0,1);
 }
 .awu-stage-cf.is-dragging{cursor:grabbing;}
 .awu-track-3d{
@@ -528,12 +530,12 @@ const CSS = `
 }
 .awu-stage-cf.is-dragging .awu-card{cursor:grabbing;}
 .awu-card-face{
-  position:relative;width:100%;height:100%;border-radius:12px;background:#0a0a0d;
-  box-shadow:0 26px 56px rgba(0,0,0,0.52),0 8px 20px rgba(0,0,0,0.34);
+  position:relative;width:100%;height:100%;border-radius:12px;background:var(--bg-color,#0a0a0d);
+  box-shadow:0 26px 56px rgba(0,0,0,0.46),0 8px 20px rgba(0,0,0,0.28);
 }
 .awu-card-border{
   position:absolute;inset:0;border-radius:12px;
-  border:1px solid rgba(255,255,255,0.14);z-index:3;pointer-events:none;
+  border:1px solid color-mix(in srgb,var(--text-primary,#fff) 16%,transparent);z-index:3;pointer-events:none;
 }
 .awu-card-inner{
   position:relative;width:100%;height:100%;overflow:hidden;border-radius:12px;
@@ -551,20 +553,15 @@ const CSS = `
   margin-top:2px;pointer-events:none;overflow:hidden;
   transform-origin:top center;transform:rotateX(12deg) translateZ(0);
   will-change:transform;
+  -webkit-mask-image:linear-gradient(to bottom, rgba(0,0,0,0.48) 0%, rgba(0,0,0,0.16) 48%, transparent 100%);
+  mask-image:linear-gradient(to bottom, rgba(0,0,0,0.48) 0%, rgba(0,0,0,0.16) 48%, transparent 100%);
 }
 .awu-card-refl-inner{
   width:100%;height:100%;transform:scaleY(-1);border-radius:12px;overflow:hidden;
-  background:#0a0a0d;opacity:0.46;
+  background:transparent;
 }
 .awu-card-refl-inner img{
   width:100%;height:100%;object-fit:cover;display:block;pointer-events:none;
-}
-.awu-card-refl-fade{
-  position:absolute;inset:0;pointer-events:none;
-  background:linear-gradient(to top,
-    var(--bg-color,#070709) 0%,
-    color-mix(in srgb,var(--bg-color,#070709) 76%,transparent) 42%,
-    transparent 100%);
 }
 
 /* Side nudge arrows */
@@ -580,7 +577,7 @@ const CSS = `
 
 /* Search & Settings Popovers */
 .awu-search-bar{
-  position:absolute;top:calc(56px + var(--safe-area-top,0px));right:18px;z-index:16;
+  position:absolute;top:calc(56px + var(--awu-top-safe,0px));right:18px;z-index:16;
   display:none;align-items:center;gap:8px;padding:6px 12px;border-radius:999px;width:min(300px,calc(100vw - 36px));
   border:1px solid color-mix(in srgb,var(--text-primary,#fff) 20%,transparent);
   background:color-mix(in srgb,var(--bg-color,#09090b) 84%,transparent);
@@ -593,7 +590,7 @@ const CSS = `
 .awu-search-bar input::placeholder{opacity:0.45;}
 
 .awu-popover{
-  position:absolute;top:calc(56px + var(--safe-area-top,0px));right:18px;z-index:16;
+  position:absolute;top:calc(56px + var(--awu-top-safe,0px));right:18px;z-index:16;
   display:none;flex-direction:column;gap:14px;width:min(312px,calc(100vw - 32px));max-height:70vh;overflow-y:auto;
   padding:16px;border-radius:18px;
   border:1px solid color-mix(in srgb,var(--text-primary,#fff) 16%,transparent);
@@ -680,7 +677,7 @@ const CSS = `
 .awu-empty-actions{margin-top:14px;display:flex;flex-wrap:wrap;justify-content:center;gap:8px;}
 
 .awu-toast{
-  position:absolute;left:50%;top:calc(58px + var(--safe-area-top,0px));transform:translateX(-50%) translateY(-6px);
+  position:absolute;left:50%;top:calc(58px + var(--awu-top-safe,0px));transform:translateX(-50%) translateY(-6px);
   z-index:30;padding:6px 14px;border-radius:999px;font-size:11.5px;letter-spacing:0.03em;
   background:color-mix(in srgb,var(--bg-color,#09090b) 88%,transparent);
   border:1px solid color-mix(in srgb,var(--text-primary,#fff) 18%,transparent);
@@ -697,7 +694,7 @@ const CSS = `
 .awu-page.awu-open{display:flex;}
 .awu-page-inner{
   display:flex;width:100%;height:100%;min-height:0;box-sizing:border-box;gap:28px;
-  padding:calc(22px + var(--safe-area-top,0px)) 28px calc(20px + var(--folia-home-bar-clearance,0px) + var(--safe-area-bottom,0px));
+  padding:calc(22px + var(--awu-top-safe,0px)) 28px calc(20px + var(--folia-home-bar-clearance,0px) + var(--safe-area-bottom,0px));
 }
 .awu-root.awu-fs .awu-page-inner{padding-bottom:calc(24px + var(--safe-area-bottom,0px));}
 .awu-page-stage{
@@ -718,18 +715,21 @@ const CSS = `
   transition:transform .6s cubic-bezier(.22,.7,.24,1);
 }
 .awu-v-sleeve img{width:100%;height:100%;object-fit:cover;display:block;}
+.awu-v-disc-carrier{
+  position:absolute;right:0;top:50%;width:68%;aspect-ratio:1/1;margin-top:-34%;z-index:1;
+  transform:translateX(-28%);opacity:0.4;
+  transition:transform .75s cubic-bezier(.22,.7,.24,1),opacity .45s ease;
+}
+.awu-vinyl-wrap.out .awu-v-disc-carrier{transform:translateX(0);opacity:1;}
 .awu-v-disc{
-  position:absolute;right:0;top:50%;width:68%;aspect-ratio:1/1;margin-top:-34%;z-index:1;border-radius:50%;
+  position:relative;width:100%;height:100%;border-radius:50%;
   background:radial-gradient(circle at 50% 50%,
     rgba(var(--vr,120),var(--vg,130),var(--vb,150),0.95) 0 18%,
     #111216 19% 100%);
   box-shadow:0 22px 48px rgba(0,0,0,0.58),inset 0 0 0 1px rgba(255,255,255,0.2);
-  transform:translateX(-28%);opacity:0.4;
-  transition:transform .75s cubic-bezier(.22,.7,.24,1),opacity .45s ease;
   animation:awu-spin 18s linear infinite;
 }
-.awu-vinyl-wrap.out .awu-v-disc{transform:translateX(0);opacity:1;}
-.awu-vinyl-wrap.paused .awu-v-disc{animation-play-state:paused;}
+.awu-vinyl-wrap.paused .awu-v-disc,.awu-vinyl-wrap:not(.out) .awu-v-disc{animation-play-state:paused;}
 .awu-v-disc::before{
   content:'';position:absolute;inset:0;border-radius:50%;
   background:repeating-radial-gradient(circle at center,rgba(255,255,255,0.06) 0 1px,rgba(0,0,0,0.08) 1px 3px,transparent 3px 6px);
@@ -743,8 +743,7 @@ const CSS = `
   position:absolute;left:50%;top:50%;width:12px;height:12px;border-radius:50%;transform:translate(-50%,-50%);
   background:#09090c;box-shadow:0 0 0 2px rgba(255,255,255,0.55);z-index:3;
 }
-@keyframes awu-spin{from{transform:translateX(0) rotate(0deg)}to{transform:translateX(0) rotate(360deg)}}
-.awu-vinyl-wrap:not(.out) .awu-v-disc{animation:none;}
+@keyframes awu-spin{from{transform:rotate(0deg)}to{transform:rotate(360deg)}}
 
 .awu-p-info{width:100%;text-align:left;}
 .awu-p-name{font-size:clamp(20px,2.6vw,28px);font-weight:750;line-height:1.22;letter-spacing:-0.01em;}
@@ -783,14 +782,17 @@ const CSS = `
   .awu-sources{max-width:60vw;}
   .awu-seg{padding:6px 9px;font-size:11px;}
   .awu-arrow{display:none;}
-  .awu-topbar{padding:calc(10px + var(--safe-area-top,0px)) 12px 6px;gap:6px;}
+  .awu-topbar{padding:calc(10px + var(--awu-top-safe,0px)) 12px 6px;gap:6px;}
   .awu-ico{height:30px;min-width:30px;padding:0 7px;}
   .awu-dock{width:calc(100vw - 24px);}
-  .awu-page-inner{flex-direction:column;padding:calc(12px + var(--safe-area-top,0px)) 16px calc(20px + var(--folia-home-bar-clearance,0px) + var(--safe-area-bottom,0px));gap:12px;}
+  .awu-page-inner{flex-direction:column;overflow-y:auto;padding:calc(12px + var(--awu-top-safe,0px)) 16px calc(20px + var(--folia-home-bar-clearance,0px) + var(--safe-area-bottom,0px));gap:12px;}
   .awu-page-stage{width:100%;flex:none;gap:10px;}
   .awu-vinyl-wrap{width:168px;align-self:center;}
   .awu-p-name{font-size:18px;}
   .awu-page-list{padding-left:0;border-left:0;border-top:1px solid color-mix(in srgb,var(--text-primary,#fff) 10%,transparent);padding-top:10px;}
+}
+@media (max-height:540px){
+  .awu-page-inner{overflow-y:auto;}
 }
 `;
 
@@ -948,7 +950,7 @@ function mountCoverFlow(folium, container) {
           <button class="awu-back" id="awu-back">← 返回 Cover Flow</button>
           <div class="awu-vinyl-wrap" id="awu-vinyl-wrap">
             <div class="awu-v-sleeve"><img id="awu-v-img" alt="" /></div>
-            <div class="awu-v-disc"><div class="awu-v-spindle"></div></div>
+            <div class="awu-v-disc-carrier"><div class="awu-v-disc"><div class="awu-v-spindle"></div></div></div>
           </div>
           <div class="awu-p-info">
             <div class="awu-p-name" id="awu-p-name"></div>
@@ -1023,7 +1025,7 @@ function mountCoverFlow(folium, container) {
     const cw = Math.max(260, root.clientWidth || 360);
     const ch = Math.max(280, root.clientHeight || 520);
     const isFs = root.classList.contains('awu-fs');
-    const safeTop = readCssPx('--safe-area-top');
+    const safeTop = isFs ? readCssPx('--safe-area-top') : 0;
     const safeBottom = readCssPx('--safe-area-bottom');
     const clearancePx = isFs ? 0 : readCssPx('--folia-home-bar-clearance');
     const topReserve = (cw <= 720 ? 48 : 54) + safeTop;
@@ -1182,7 +1184,7 @@ function mountCoverFlow(folium, container) {
     el.dataset.idx = String(idx);
 
     const ph = makePlaceholderCover(album.title, album.artist);
-    const reflFilterStyle = useSvgRipple ? `filter:url(#${rippleId});mix-blend-mode:screen;opacity:0.55;` : 'opacity:0.38;';
+    const reflFilterStyle = useSvgRipple ? `filter:url(#${rippleId});` : '';
 
     el.innerHTML = `
       <div class="awu-card-face">
@@ -1196,7 +1198,6 @@ function mountCoverFlow(folium, container) {
         <div class="awu-card-refl-inner" style="${reflFilterStyle}">
           <img alt="" draggable="false" />
         </div>
-        <div class="awu-card-refl-fade"></div>
       </div>
     `;
     const img = el.querySelector('.awu-card-inner img');
@@ -1385,24 +1386,41 @@ function mountCoverFlow(folium, container) {
   }
 
   // Pointer drag + velocity projection + click-to-snap / click-center-to-open
+  // Defer setPointerCapture until horizontal drag slop is crossed so pointerup retains clicked card target.
   let ptrId = null;
+  let ptrActive = false;
+  let downCardIdx = -1;
   let startX = 0, startY = 0, lastX = 0, lastMoveTs = 0, vxPx = 0;
 
   stageEl.addEventListener('pointerdown', (e) => {
     popoverEl.classList.remove('awu-open');
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
     if (ptrId !== null) return;
     ptrId = e.pointerId;
-    dragging = true;
+    ptrActive = true;
+    dragging = false;
+    const hitCard = e.target && e.target.closest ? e.target.closest('.awu-card') : null;
+    downCardIdx = hitCard ? Number(hitCard.dataset.idx) : -1;
+    if (!Number.isInteger(downCardIdx)) downCardIdx = -1;
     startX = lastX = e.clientX;
     startY = e.clientY;
     lastMoveTs = performance.now();
     vxPx = 0;
-    stageEl.classList.add('is-dragging');
-    try { stageEl.setPointerCapture(e.pointerId); } catch {}
   });
 
   stageEl.addEventListener('pointermove', (e) => {
-    if (!dragging || e.pointerId !== ptrId || !albums.length) return;
+    if (!ptrActive || e.pointerId !== ptrId || !albums.length) return;
+    const dxTotal = e.clientX - startX;
+    const dyTotal = e.clientY - startY;
+    if (!dragging) {
+      if (Math.abs(dxTotal) > 6 && Math.abs(dxTotal) >= Math.abs(dyTotal) * 0.75) {
+        dragging = true;
+        stageEl.classList.add('is-dragging');
+        try { stageEl.setPointerCapture(e.pointerId); } catch {}
+      } else {
+        return;
+      }
+    }
     const dx = e.clientX - lastX;
     const now = performance.now();
     const dtMs = Math.max(4, now - lastMoveTs);
@@ -1417,22 +1435,35 @@ function mountCoverFlow(folium, container) {
   });
 
   const endDrag = (e) => {
-    if (!dragging || e.pointerId !== ptrId) return;
+    if (!ptrActive || e.pointerId !== ptrId) return;
+    const wasDragging = dragging;
+    const savedCardIdx = downCardIdx;
+    ptrActive = false;
     dragging = false;
     ptrId = null;
+    downCardIdx = -1;
     stageEl.classList.remove('is-dragging');
     try { stageEl.releasePointerCapture(e.pointerId); } catch {}
     if (!albums.length) return;
 
+    if (e.type === 'pointercancel') {
+      jumpToIndex(activeIndex, 0);
+      return;
+    }
+
     const moved = Math.hypot(e.clientX - startX, e.clientY - startY);
-    if (moved < 9) {
-      const cardEl = e.target && e.target.closest ? e.target.closest('.awu-card') : null;
-      if (cardEl) {
-        const hitIdx = Number(cardEl.dataset.idx);
-        if (Number.isInteger(hitIdx)) {
-          if (hitIdx === activeIndex) openDetail(hitIdx);
-          else jumpToIndex(hitIdx, 120);
+    if (!wasDragging || moved < 9) {
+      let hitIdx = savedCardIdx;
+      if (hitIdx < 0 && e.target && e.target.closest) {
+        const cardEl = e.target.closest('.awu-card');
+        if (cardEl) {
+          const parsed = Number(cardEl.dataset.idx);
+          if (Number.isInteger(parsed)) hitIdx = parsed;
         }
+      }
+      if (hitIdx >= 0 && hitIdx < albums.length) {
+        if (hitIdx === activeIndex) openDetail(hitIdx);
+        else jumpToIndex(hitIdx, 120);
       }
       return;
     }
@@ -1544,7 +1575,19 @@ function mountCoverFlow(folium, container) {
     vinylWrapEl.style.setProperty('--vr', String(dom.r));
     vinylWrapEl.style.setProperty('--vg', String(dom.g));
     vinylWrapEl.style.setProperty('--vb', String(dom.b));
-    vImgEl.src = (a.cover && COVER_URL_RE.test(a.cover)) ? a.cover : makePlaceholderCover(a.title, a.artist);
+    const ph = makePlaceholderCover(a.title, a.artist);
+    vImgEl.onerror = () => {
+      if (vImgEl.src !== ph) vImgEl.src = ph;
+    };
+    vImgEl.src = (a.cover && COVER_URL_RE.test(a.cover)) ? a.cover : ph;
+    if (!a.cover || !COVER_URL_RE.test(a.cover)) {
+      resolveAlbumCoverUrl(folium, a).then((u) => {
+        if (!disposed && detailIdx === idx && u) {
+          a.cover = u;
+          vImgEl.src = u;
+        }
+      }).catch(() => {});
+    }
     pNameEl.textContent = a.title || '未知专辑';
     pMetaEl.textContent = [a.artist, a.year > 0 ? String(a.year) : '', sourceLabelMap[a.source] || a.source].filter(Boolean).join('  ·  ');
     pStatusEl.textContent = '';
@@ -1620,6 +1663,9 @@ function mountCoverFlow(folium, container) {
     row.addEventListener('click', () => {
       const k = row.dataset.toggle;
       prefs[k] = !prefs[k];
+      if (k === 'enableAudio' && !prefs.enableAudio) {
+        tickAudio.dispose();
+      }
       savePrefs(prefs);
       syncUiControls();
       measure();
@@ -1653,16 +1699,19 @@ function mountCoverFlow(folium, container) {
     jumpToIndex(next, 240);
     showToast(`漫游至《${albums[next].title}》`);
   });
+  const searchBtnEl = $('#awu-btn-search');
   $('#awu-btn-cfg').addEventListener('click', (e) => {
     e.stopPropagation();
     searchBarEl.classList.remove('awu-open');
+    if (searchBtnEl) searchBtnEl.classList.remove('on');
     popoverEl.classList.toggle('awu-open');
   });
-  $('#awu-btn-search').addEventListener('click', (e) => {
+  searchBtnEl.addEventListener('click', (e) => {
     e.stopPropagation();
     popoverEl.classList.remove('awu-open');
-    searchBarEl.classList.toggle('awu-open');
-    if (searchBarEl.classList.contains('awu-open')) setTimeout(() => searchInputEl.focus(), 40);
+    const isOpen = searchBarEl.classList.toggle('awu-open');
+    searchBtnEl.classList.toggle('on', isOpen);
+    if (isOpen) setTimeout(() => searchInputEl.focus(), 40);
   });
   searchInputEl.addEventListener('input', () => {
     searchQuery = searchInputEl.value || '';
@@ -1672,6 +1721,7 @@ function mountCoverFlow(folium, container) {
     searchInputEl.value = '';
     searchQuery = '';
     searchBarEl.classList.remove('awu-open');
+    if (searchBtnEl) searchBtnEl.classList.remove('on');
     applyFilterAndSort('');
   });
 
@@ -1679,24 +1729,35 @@ function mountCoverFlow(folium, container) {
     const fs = !root.classList.contains('awu-fs');
     root.classList.toggle('awu-fs', fs);
     $('#awu-btn-fs').classList.toggle('on', fs);
+    document.documentElement.dataset.foliaModFullscreen = fs ? '1' : '0';
+    window.dispatchEvent(new CustomEvent('folia:home-bar-state'));
     measure();
   }
   $('#awu-btn-fs').addEventListener('click', toggleFullscreen);
 
-  // Window-scoped keyboard navigation guarded cleanly against inputs, dialogs, and hidden tabs
+  // Window-scoped keyboard navigation guarded cleanly against ShadowDOM inputs, dialogs, and hidden tabs
   const onKeyDown = (e) => {
     if (disposed || !root.isConnected || root.getClientRects().length === 0) return;
-    const tgt = e.target;
+    const tgt = (typeof e.composedPath === 'function' ? e.composedPath()[0] : null) || e.target;
     const isTyping = tgt && (tgt.tagName === 'INPUT' || tgt.tagName === 'TEXTAREA' || tgt.tagName === 'SELECT' || tgt.isContentEditable);
     if (e.key === 'Escape') {
+      if (e.defaultPrevented || document.querySelector('[role="dialog"], [data-folia-keyboard-window="true"]:not([data-folium-home-page])')) {
+        return;
+      }
       if (popoverEl.classList.contains('awu-open')) { popoverEl.classList.remove('awu-open'); e.preventDefault(); e.stopPropagation(); return; }
-      if (searchBarEl.classList.contains('awu-open')) { searchBarEl.classList.remove('awu-open'); e.preventDefault(); e.stopPropagation(); return; }
+      if (searchBarEl.classList.contains('awu-open')) {
+        searchBarEl.classList.remove('awu-open');
+        if (searchBtnEl) searchBtnEl.classList.remove('on');
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
       if (detailIdx >= 0) { closeDetail(); e.preventDefault(); e.stopPropagation(); return; }
       if (root.classList.contains('awu-fs')) { toggleFullscreen(); e.preventDefault(); e.stopPropagation(); return; }
       return;
     }
     if (isTyping) return;
-    if (document.querySelector('[role="dialog"]')) return;
+    if (document.querySelector('[role="dialog"], [data-folia-keyboard-window="true"]:not([data-folium-home-page])')) return;
     if (e.key === 'F3') { e.preventDefault(); toggleFullscreen(); return; }
     if (detailIdx >= 0 || !albums.length) return;
     if (e.key === 'ArrowLeft') { jumpToIndex(activeIndex - 1, 120, 'left'); e.preventDefault(); }
@@ -1707,13 +1768,20 @@ function mountCoverFlow(folium, container) {
   cleanups.push(() => window.removeEventListener('keydown', onKeyDown));
 
   // Subscribe to queue & playback state events + lightweight fallback queue poll
+  let queueDebounceTimer = 0;
+  cleanups.push(() => clearTimeout(queueDebounceTimer));
   try {
     const u1 = folium.events && folium.events.on && folium.events.on('playback.stateChanged', () => {
       if (detailIdx >= 0) { syncVinylState(); renderTracks(); }
     });
     if (typeof u1 === 'function') cleanups.push(u1);
     const u2 = folium.events && folium.events.on && folium.events.on('playback.queueChanged', () => {
-      if (prefs.source === 'queue') loadSource(true);
+      if (prefs.source === 'queue') {
+        clearTimeout(queueDebounceTimer);
+        queueDebounceTimer = setTimeout(() => {
+          if (!disposed && prefs.source === 'queue') loadSource(true);
+        }, 150);
+      }
     });
     if (typeof u2 === 'function') cleanups.push(u2);
   } catch {}
@@ -1743,6 +1811,8 @@ function mountCoverFlow(folium, container) {
     cancelAnimationFrame(rafId);
     clearTimeout(toastTimer);
     for (const fn of cleanups) { try { fn(); } catch {} }
+    delete document.documentElement.dataset.foliaModFullscreen;
+    window.dispatchEvent(new CustomEvent('folia:home-bar-state'));
     tickAudio.dispose();
     clearCards();
     root.remove();

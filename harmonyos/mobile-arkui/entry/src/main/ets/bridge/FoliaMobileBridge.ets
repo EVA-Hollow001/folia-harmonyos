@@ -163,9 +163,10 @@ export class FoliaMobileBridge {
   private onCastAnchorChange: (rect: CastAnchorRect) => void;
   private onDebugLog: ((line: string) => void) | null = null;
   private bgStopTimer: number = -1;
+  private destroyed: boolean = false;
   private initPromise: Promise<void>;
   private httpBlobs: Map<string, HttpBlobEntry> = new Map<string, HttpBlobEntry>();
-  private uploadBlobs: Map<string, string> = new Map<string, string>();
+  private uploadBlobs: Map<string, HttpBlobEntry> = new Map<string, HttpBlobEntry>();
 
   constructor(
     context: common.UIAbilityContext,
@@ -186,6 +187,14 @@ export class FoliaMobileBridge {
     this.usbDac.startAutoAttach();
     this.hifiProxy = new MobileHifiHttpProxy(this.onDebugLog ?? undefined);
     this.hifi = new MobileHifiService(emitFn, this.onDebugLog ?? undefined, this.usbDac);
+    this.usbDac.setOnDirectModeChanged((enabled: boolean) => {
+      if (!enabled) {
+        this.hifi.handleDirectModeDisabled();
+      }
+    });
+    this.hifi.setOnPlaybackIdle(() => {
+      this.scheduleBgStopIfIdle();
+    });
     this.mnn.init(context);
     this.mods.init(context);
     this.media.init(context);
@@ -204,11 +213,12 @@ export class FoliaMobileBridge {
   }
 
   emitEvent(eventName: string, dataJson: string): void {
+    if (this.destroyed) return;
     const safeName = JSON.stringify(eventName);
     const safeData = this.sanitizeInlineJson(dataJson);
     const script = `if (window.__foliaNativeEvent) { window.__foliaNativeEvent(${safeName}, ${safeData}); }`;
     try {
-      this.webController.runJavaScript(script);
+      void this.webController.runJavaScript(script).catch(() => {});
     } catch {
       // ignore if page not ready
     }
@@ -222,21 +232,23 @@ export class FoliaMobileBridge {
   }
 
   private scheduleBgStopIfIdle(): void {
+    if (this.destroyed) return;
     this.cancelBgStopTimer();
     this.bgStopTimer = setTimeout(() => {
       this.bgStopTimer = -1;
-      if (!this.hifi.isPlaying()) {
+      if (!this.destroyed && !this.hifi.isPlaying()) {
         void this.bgTask.stopAudioPlayback();
       }
     }, 15000);
   }
 
   private resolveCall(callId: string, res: BridgeResult): void {
+    if (this.destroyed) return;
     const safeId = JSON.stringify(callId);
     const safePayload = this.sanitizeInlineJson(JSON.stringify(res));
     const script = `if (window.__foliaNativeResolve) { window.__foliaNativeResolve(${safeId}, ${safePayload}); }`;
     try {
-      this.webController.runJavaScript(script);
+      void this.webController.runJavaScript(script).catch(() => {});
     } catch {
       // ignore
     }
@@ -271,6 +283,20 @@ export class FoliaMobileBridge {
       }
       this.httpBlobs.delete(k);
     }
+    const expiredUploads: string[] = [];
+    this.uploadBlobs.forEach((entry: HttpBlobEntry, key: string) => {
+      if (now - entry.createdAt > HTTP_BLOB_TTL_MS) {
+        expiredUploads.push(key);
+      }
+    });
+    for (let i = 0; i < expiredUploads.length; i++) {
+      const k = expiredUploads[i];
+      const entry = this.uploadBlobs.get(k);
+      if (entry) {
+        try { fs.unlinkSync(entry.path); } catch { /* ignore */ }
+      }
+      this.uploadBlobs.delete(k);
+    }
   }
 
   readHttpBlob(token: string): ArrayBuffer | null {
@@ -285,13 +311,13 @@ export class FoliaMobileBridge {
       f = fs.openSync(entry.path, fs.OpenMode.READ_ONLY);
       const buf = new ArrayBuffer(st.size);
       const outBytes = new Uint8Array(buf);
+      const chunkBuf = new ArrayBuffer(Math.min(st.size, 262144));
       let totalRead = 0;
       while (totalRead < st.size) {
-        const remain = st.size - totalRead;
-        const chunk = new ArrayBuffer(remain);
-        const n = fs.readSync(f.fd, chunk, { offset: 0, length: remain });
+        const toRead = Math.min(st.size - totalRead, 262144);
+        const n = fs.readSync(f.fd, chunkBuf, { offset: totalRead, length: toRead });
         if (n <= 0) break;
-        outBytes.set(new Uint8Array(chunk, 0, n), totalRead);
+        outBytes.set(new Uint8Array(chunkBuf, 0, n), totalRead);
         totalRead += n;
       }
       return totalRead < st.size ? buf.slice(0, totalRead) : buf;
@@ -327,6 +353,7 @@ export class FoliaMobileBridge {
   private async dispatch(callId: string, action: string, payloadJson: string): Promise<void> {
     try {
       if (action === 'stageUploadChunk') {
+        this.pruneExpiredHttpBlobs();
         const p = JSON.parse(payloadJson) as StageUploadChunkPayload;
         const safeId = typeof p.uploadId === 'string' && /^[a-zA-Z0-9_-]+$/.test(p.uploadId) ? p.uploadId : '';
         if (!safeId) {
@@ -345,7 +372,7 @@ export class FoliaMobileBridge {
           if (bytes.byteLength > 0) {
             fs.writeSync(f.fd, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
           }
-          this.uploadBlobs.set(safeId, destPath);
+          this.uploadBlobs.set(safeId, { path: destPath, createdAt: Date.now() });
           const okRes: Record<string, Object> = { 'ok': true, 'uploadId': safeId };
           this.resolveCall(callId, { ok: true, data: okRes as Object });
         } finally {
@@ -359,7 +386,8 @@ export class FoliaMobileBridge {
         this.pruneExpiredHttpBlobs();
         const req = JSON.parse(payloadJson) as BridgeHttpFetchReq;
         if (req.bodyBlobId && this.uploadBlobs.has(req.bodyBlobId)) {
-          req.bodyFilePath = this.uploadBlobs.get(req.bodyBlobId);
+          const upEntry = this.uploadBlobs.get(req.bodyBlobId);
+          req.bodyFilePath = upEntry ? upEntry.path : undefined;
           this.uploadBlobs.delete(req.bodyBlobId);
         }
         if (req.streamToBlob === true || req.responseType === 'base64') {
@@ -873,13 +901,14 @@ export class FoliaMobileBridge {
   }
 
   async destroy(): Promise<void> {
+    this.destroyed = true;
     this.cancelBgStopTimer();
     this.httpBlobs.forEach((entry: HttpBlobEntry) => {
       try { fs.unlinkSync(entry.path); } catch { /* ignore */ }
     });
     this.httpBlobs.clear();
-    this.uploadBlobs.forEach((fpath: string) => {
-      try { fs.unlinkSync(fpath); } catch { /* ignore */ }
+    this.uploadBlobs.forEach((entry: HttpBlobEntry) => {
+      try { fs.unlinkSync(entry.path); } catch { /* ignore */ }
     });
     this.uploadBlobs.clear();
     this.ws.destroy();

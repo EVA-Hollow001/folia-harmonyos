@@ -244,7 +244,7 @@ export const createFoliumPlaybackService = (mod: ModRuntimeInfo, context: Folium
     return Object.freeze({
         getState: () => {
             if (context === 'main' && !hostActions) {
-                return { song: null, state: 'stopped', position: 0, duration: 0, liked: false, canLike: false };
+                return { song: null, state: 'stopped' as const, position: 0, duration: 0, liked: false, canLike: false };
             }
             return requireActions('playback', context).getPlaybackState();
         },

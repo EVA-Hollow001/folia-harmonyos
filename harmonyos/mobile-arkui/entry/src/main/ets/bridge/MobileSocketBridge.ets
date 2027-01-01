@@ -35,6 +35,7 @@ export class MobileSocketBridge {
     const id = req.id;
 
     ws.on('open', (err: BusinessError, value: Object) => {
+      if (this.sockets.get(id) !== ws) return;
       if (err) {
         this.emit('ws:error', JSON.stringify({ id, message: err.message ?? String(err.code) }));
         return;
@@ -42,6 +43,7 @@ export class MobileSocketBridge {
       this.emit('ws:open', JSON.stringify({ id, info: value }));
     });
     ws.on('message', (err: BusinessError, value: string | ArrayBuffer) => {
+      if (this.sockets.get(id) !== ws) return;
       if (err) {
         this.emit('ws:error', JSON.stringify({ id, message: err.message ?? String(err.code) }));
         return;
@@ -51,14 +53,14 @@ export class MobileSocketBridge {
       }
     });
     ws.on('close', (err: BusinessError, value: webSocket.CloseResult) => {
-      if (this.sockets.get(id) === ws) {
-        this.sockets.delete(id);
-      }
+      if (this.sockets.get(id) !== ws) return;
+      this.sockets.delete(id);
       const code = value ? value.code : 1006;
       const reason = value ? value.reason : (err?.message ?? '');
       this.emit('ws:close', JSON.stringify({ id, code, reason }));
     });
     ws.on('error', (err: BusinessError) => {
+      if (this.sockets.get(id) !== ws) return;
       this.emit('ws:error', JSON.stringify({ id, message: err?.message ?? String(err?.code ?? 'ws error') }));
     });
 
@@ -71,8 +73,10 @@ export class MobileSocketBridge {
       return ok;
     } catch (err) {
       const e = err as BusinessError;
-      this.sockets.delete(id);
-      this.emit('ws:error', JSON.stringify({ id, message: e?.message ?? String(err) }));
+      if (this.sockets.get(id) === ws) {
+        this.sockets.delete(id);
+        this.emit('ws:error', JSON.stringify({ id, message: e?.message ?? String(err) }));
+      }
       return false;
     }
   }
@@ -93,6 +97,10 @@ export class MobileSocketBridge {
     const ws = this.sockets.get(req.id);
     if (!ws) return true;
     this.sockets.delete(req.id);
+    try { ws.off('open'); } catch { /* ignore */ }
+    try { ws.off('message'); } catch { /* ignore */ }
+    try { ws.off('close'); } catch { /* ignore */ }
+    try { ws.off('error'); } catch { /* ignore */ }
     try {
       const closeOpts: webSocket.WebSocketCloseOptions = {
         code: req.code ?? 1000,

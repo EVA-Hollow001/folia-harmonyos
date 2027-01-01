@@ -2,8 +2,10 @@
 // HarmonyOS NAPI bridge for transparent video export (QuickTime Animation "rle " 32-bit ARGB .mov).
 // Zero FFmpeg struct ABI coupling; dynamically probes libffmpeg.so for version string when available.
 
+#define _FILE_OFFSET_BITS 64
 #include <napi/native_api.h>
 #include <dlfcn.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,7 +24,7 @@ typedef struct MovSession {
     uint64_t mdat_start;
     uint64_t mdat_size;
     uint32_t *sample_sizes;
-    uint32_t *chunk_offsets;
+    uint64_t *chunk_offsets;
     uint32_t frame_count;
     uint32_t frame_cap;
     int closed;
@@ -46,6 +48,13 @@ static int fwrite_be32(FILE *fp, uint32_t v) {
     uint8_t b[4];
     write_be32(b, v);
     return fwrite(b, 1, 4, fp) == 4;
+}
+
+static int fwrite_be64(FILE *fp, uint64_t v) {
+    uint8_t b[8];
+    write_be32(b, (uint32_t)((v >> 32) & 0xffffffffu));
+    write_be32(b + 4, (uint32_t)(v & 0xffffffffu));
+    return fwrite(b, 1, 8, fp) == 8;
 }
 
 static int fwrite_be16(FILE *fp, uint16_t v) {
@@ -87,6 +96,7 @@ static const char *probe_ffmpeg_version(char *out, size_t out_sz) {
                 snprintf(g_ver_cache, sizeof(g_ver_cache), "%s-ohos", v);
             }
         }
+        dlclose(h);
     }
     snprintf(out, out_sz, "%s", g_ver_cache);
     return out;
@@ -165,19 +175,21 @@ static uint8_t *encode_qtrle_argb_frame(const uint8_t *bgra, uint32_t w, uint32_
     return dst;
 }
 
-static uint32_t atom_begin(FILE *fp, const char tag[4], long *size_pos) {
-    *size_pos = ftell(fp);
-    fwrite_be32(fp, 0);
-    fwrite_tag(fp, tag);
-    return 1;
+static int atom_begin(FILE *fp, const char tag[4], off_t *size_pos) {
+    *size_pos = ftello(fp);
+    if (*size_pos < 0) return 0;
+    return fwrite_be32(fp, 0) && fwrite_tag(fp, tag);
 }
 
-static void atom_end(FILE *fp, long size_pos) {
-    long end = ftell(fp);
-    uint32_t sz = (uint32_t)(end - size_pos);
-    fseek(fp, size_pos, SEEK_SET);
-    fwrite_be32(fp, sz);
-    fseek(fp, end, SEEK_SET);
+static int atom_end(FILE *fp, off_t size_pos) {
+    off_t end = ftello(fp);
+    if (end < size_pos) return 0;
+    uint64_t sz = (uint64_t)(end - size_pos);
+    if (sz > UINT32_MAX) return 0;
+    if (fseeko(fp, size_pos, SEEK_SET) != 0) return 0;
+    if (!fwrite_be32(fp, (uint32_t)sz)) return 0;
+    if (fseeko(fp, end, SEEK_SET) != 0) return 0;
+    return 1;
 }
 
 static int write_moov(MovSession *s) {
@@ -185,11 +197,11 @@ static int write_moov(MovSession *s) {
     const uint32_t timescale = s->fps > 0 ? s->fps : 30;
     const uint32_t duration = s->frame_count; // 1 tick per frame
 
-    long moov_pos;
-    atom_begin(fp, "moov", &moov_pos);
+    off_t moov_pos;
+    if (!atom_begin(fp, "moov", &moov_pos)) return 0;
 
     // mvhd (version 0, 108 bytes total)
-    long mvhd_pos;
+    off_t mvhd_pos;
     atom_begin(fp, "mvhd", &mvhd_pos);
     fwrite_be32(fp, 0); // version/flags
     fwrite_be32(fp, 0); // creation time
@@ -207,11 +219,11 @@ static int write_moov(MovSession *s) {
     atom_end(fp, mvhd_pos);
 
     // trak
-    long trak_pos;
+    off_t trak_pos;
     atom_begin(fp, "trak", &trak_pos);
 
     // tkhd (version 0)
-    long tkhd_pos;
+    off_t tkhd_pos;
     atom_begin(fp, "tkhd", &tkhd_pos);
     fwrite_be32(fp, 0x0000000f); // enabled | in movie | in preview
     fwrite_be32(fp, 0);
@@ -230,11 +242,11 @@ static int write_moov(MovSession *s) {
     atom_end(fp, tkhd_pos);
 
     // mdia
-    long mdia_pos;
+    off_t mdia_pos;
     atom_begin(fp, "mdia", &mdia_pos);
 
     // mdhd
-    long mdhd_pos;
+    off_t mdhd_pos;
     atom_begin(fp, "mdhd", &mdhd_pos);
     fwrite_be32(fp, 0);
     fwrite_be32(fp, 0);
@@ -246,7 +258,7 @@ static int write_moov(MovSession *s) {
     atom_end(fp, mdhd_pos);
 
     // hdlr (QuickTime mhlr/vide)
-    long hdlr_pos;
+    off_t hdlr_pos;
     atom_begin(fp, "hdlr", &hdlr_pos);
     fwrite_be32(fp, 0);
     fwrite_tag(fp, "mhlr");
@@ -259,18 +271,18 @@ static int write_moov(MovSession *s) {
     atom_end(fp, hdlr_pos);
 
     // minf
-    long minf_pos;
+    off_t minf_pos;
     atom_begin(fp, "minf", &minf_pos);
 
     // vmhd
-    long vmhd_pos;
+    off_t vmhd_pos;
     atom_begin(fp, "vmhd", &vmhd_pos);
     fwrite_be32(fp, 1); // flags=1
     fwrite_zeros(fp, 8);
     atom_end(fp, vmhd_pos);
 
     // dinf -> dref -> url
-    long dinf_pos, dref_pos;
+    off_t dinf_pos, dref_pos;
     atom_begin(fp, "dinf", &dinf_pos);
     atom_begin(fp, "dref", &dref_pos);
     fwrite_be32(fp, 0);
@@ -282,11 +294,11 @@ static int write_moov(MovSession *s) {
     atom_end(fp, dinf_pos);
 
     // stbl
-    long stbl_pos;
+    off_t stbl_pos;
     atom_begin(fp, "stbl", &stbl_pos);
 
     // stsd -> "rle " sample entry (QuickTime Animation 32-bit ARGB)
-    long stsd_pos, rle_pos;
+    off_t stsd_pos, rle_pos;
     atom_begin(fp, "stsd", &stsd_pos);
     fwrite_be32(fp, 0);
     fwrite_be32(fp, 1);
@@ -316,7 +328,7 @@ static int write_moov(MovSession *s) {
     atom_end(fp, stsd_pos);
 
     // stts
-    long stts_pos;
+    off_t stts_pos;
     atom_begin(fp, "stts", &stts_pos);
     fwrite_be32(fp, 0);
     fwrite_be32(fp, 1);
@@ -325,7 +337,7 @@ static int write_moov(MovSession *s) {
     atom_end(fp, stts_pos);
 
     // stsc (1 sample per chunk)
-    long stsc_pos;
+    off_t stsc_pos;
     atom_begin(fp, "stsc", &stsc_pos);
     fwrite_be32(fp, 0);
     fwrite_be32(fp, 1);
@@ -335,7 +347,7 @@ static int write_moov(MovSession *s) {
     atom_end(fp, stsc_pos);
 
     // stsz
-    long stsz_pos;
+    off_t stsz_pos;
     atom_begin(fp, "stsz", &stsz_pos);
     fwrite_be32(fp, 0);
     fwrite_be32(fp, 0);
@@ -345,13 +357,18 @@ static int write_moov(MovSession *s) {
     }
     atom_end(fp, stsz_pos);
 
-    // stco
-    long stco_pos;
-    atom_begin(fp, "stco", &stco_pos);
+    // stco or co64 (auto-upgrade to 64-bit chunk offsets when > 4GB)
+    int use_co64 = 0;
+    for (uint32_t i = 0; i < s->frame_count; i++) {
+        if (s->chunk_offsets[i] > UINT32_MAX) { use_co64 = 1; break; }
+    }
+    off_t stco_pos;
+    atom_begin(fp, use_co64 ? "co64" : "stco", &stco_pos);
     fwrite_be32(fp, 0);
     fwrite_be32(fp, s->frame_count);
     for (uint32_t i = 0; i < s->frame_count; i++) {
-        fwrite_be32(fp, s->chunk_offsets[i]);
+        if (use_co64) fwrite_be64(fp, s->chunk_offsets[i]);
+        else fwrite_be32(fp, (uint32_t)s->chunk_offsets[i]);
     }
     atom_end(fp, stco_pos);
 
@@ -359,8 +376,8 @@ static int write_moov(MovSession *s) {
     atom_end(fp, minf_pos);
     atom_end(fp, mdia_pos);
     atom_end(fp, trak_pos);
-    atom_end(fp, moov_pos);
-    return 1;
+    if (!atom_end(fp, moov_pos)) return 0;
+    return !ferror(fp);
 }
 
 static void free_session(MovSession *s) {
@@ -369,6 +386,9 @@ static void free_session(MovSession *s) {
     free(s->sample_sizes);
     free(s->chunk_offsets);
     free(s);
+    free(g_row_argb);
+    g_row_argb = NULL;
+    g_row_cap = 0;
 }
 
 static napi_value js_probe(napi_env env, napi_callback_info info) {
@@ -396,20 +416,28 @@ static napi_value js_open(napi_env env, napi_callback_info info) {
         napi_throw_error(env, NULL, "open(outputPath, width, height, fps) requires 4 args");
         return NULL;
     }
-    char out_path[1024];
     size_t path_len = 0;
-    napi_get_value_string_utf8(env, argv[0], out_path, sizeof(out_path), &path_len);
+    if (napi_get_value_string_utf8(env, argv[0], NULL, 0, &path_len) != napi_ok || path_len == 0) {
+        napi_value ret; napi_get_boolean(env, false, &ret); return ret;
+    }
+    char *out_path = (char *)malloc(path_len + 1);
+    if (!out_path) {
+        napi_value ret; napi_get_boolean(env, false, &ret); return ret;
+    }
+    napi_get_value_string_utf8(env, argv[0], out_path, path_len + 1, &path_len);
     uint32_t w = 0, h = 0, fps = 30;
     napi_get_value_uint32(env, argv[1], &w);
     napi_get_value_uint32(env, argv[2], &h);
     napi_get_value_uint32(env, argv[3], &fps);
 
     if (w == 0 || h == 0 || w > 16384 || h > 16384) {
+        free(out_path);
         napi_value ret; napi_get_boolean(env, false, &ret); return ret;
     }
 
     if (g_session) { free_session(g_session); g_session = NULL; }
     FILE *fp = fopen(out_path, "wb");
+    free(out_path);
     if (!fp) {
         napi_value ret; napi_get_boolean(env, false, &ret); return ret;
     }
@@ -424,17 +452,22 @@ static napi_value js_open(napi_env env, napi_callback_info info) {
     s->fps = fps > 0 ? fps : 30;
 
     // ftyp qt
-    fwrite_be32(fp, 20);
-    fwrite_tag(fp, "ftyp");
-    fwrite_tag(fp, "qt  ");
-    fwrite_be32(fp, 0x20050300);
-    fwrite_tag(fp, "qt  ");
+    int ok = fwrite_be32(fp, 20)
+        && fwrite_tag(fp, "ftyp")
+        && fwrite_tag(fp, "qt  ")
+        && fwrite_be32(fp, 0x20050300)
+        && fwrite_tag(fp, "qt  ");
 
-    // mdat placeholder (header = 8 bytes)
-    s->mdat_start = (uint64_t)ftell(fp);
-    fwrite_be32(fp, 8);
-    fwrite_tag(fp, "mdat");
-    s->mdat_size = 8;
+    // Reserve 16-byte extended mdat header so files > 4GB never corrupt offsets/size
+    off_t mpos = ftello(fp);
+    if (mpos < 0) ok = 0;
+    s->mdat_start = (uint64_t)(mpos >= 0 ? mpos : 0);
+    ok = ok && fwrite_be32(fp, 1) && fwrite_tag(fp, "mdat") && fwrite_be64(fp, 16);
+    s->mdat_size = 16;
+    if (!ok || ferror(fp)) {
+        free_session(s);
+        napi_value ret; napi_get_boolean(env, false, &ret); return ret;
+    }
 
     g_session = s;
     napi_value ret; napi_get_boolean(env, true, &ret); return ret;
@@ -449,38 +482,41 @@ static napi_value js_write_frame(napi_env env, napi_callback_info info) {
     }
     void *buf = NULL;
     size_t len = 0;
-    napi_get_buffer_info(env, argv[0], &buf, &len);
+    if (napi_get_buffer_info(env, argv[0], &buf, &len) != napi_ok) {
+        napi_value ret; napi_get_boolean(env, false, &ret); return ret;
+    }
     MovSession *s = g_session;
     if (!buf || len < (size_t)s->width * s->height * 4) {
         napi_value ret; napi_get_boolean(env, false, &ret); return ret;
+    }
+    if (s->frame_count >= s->frame_cap) {
+        if (s->frame_cap > UINT32_MAX / 2) {
+            napi_value ret; napi_get_boolean(env, false, &ret); return ret;
+        }
+        uint32_t nc = s->frame_cap ? s->frame_cap * 2 : 128;
+        uint32_t *tmp_sizes = (uint32_t *)realloc(s->sample_sizes, (size_t)nc * sizeof(uint32_t));
+        uint64_t *tmp_offsets = tmp_sizes ? (uint64_t *)realloc(s->chunk_offsets, (size_t)nc * sizeof(uint64_t)) : NULL;
+        if (tmp_sizes) s->sample_sizes = tmp_sizes;
+        if (tmp_offsets) s->chunk_offsets = tmp_offsets;
+        if (!tmp_sizes || !tmp_offsets) {
+            napi_value ret; napi_get_boolean(env, false, &ret); return ret;
+        }
+        s->frame_cap = nc;
     }
     uint32_t sample_len = 0;
     uint8_t *sample = encode_qtrle_argb_frame((const uint8_t *)buf, s->width, s->height, &sample_len);
     if (!sample) {
         napi_value ret; napi_get_boolean(env, false, &ret); return ret;
     }
-    long offset = ftell(s->fp);
-    if (fwrite(sample, 1, sample_len, s->fp) != sample_len) {
+    off_t offset = ftello(s->fp);
+    if (offset < 0 || fwrite(sample, 1, sample_len, s->fp) != sample_len) {
         free(sample);
         napi_value ret; napi_get_boolean(env, false, &ret); return ret;
     }
     free(sample);
 
-    if (s->frame_count >= s->frame_cap) {
-        uint32_t nc = s->frame_cap ? s->frame_cap * 2 : 128;
-        uint32_t *tmp_sizes = (uint32_t *)realloc(s->sample_sizes, nc * sizeof(uint32_t));
-        uint32_t *tmp_offsets = tmp_sizes ? (uint32_t *)realloc(s->chunk_offsets, nc * sizeof(uint32_t)) : NULL;
-        if (!tmp_sizes || !tmp_offsets) {
-            if (tmp_sizes) s->sample_sizes = tmp_sizes;
-            if (tmp_offsets) s->chunk_offsets = tmp_offsets;
-            napi_value ret; napi_get_boolean(env, false, &ret); return ret;
-        }
-        s->sample_sizes = tmp_sizes;
-        s->chunk_offsets = tmp_offsets;
-        s->frame_cap = nc;
-    }
     s->sample_sizes[s->frame_count] = sample_len;
-    s->chunk_offsets[s->frame_count] = (uint32_t)offset;
+    s->chunk_offsets[s->frame_count] = (uint64_t)offset;
     s->frame_count++;
     s->mdat_size += sample_len;
 
@@ -492,15 +528,21 @@ static napi_value js_close(napi_env env, napi_callback_info info) {
     MovSession *s = g_session;
     g_session = NULL;
     if (!s || !s->fp) {
+        free_session(s);
         napi_value ret; napi_get_boolean(env, false, &ret); return ret;
     }
-    long cur = ftell(s->fp);
-    fseek(s->fp, (long)s->mdat_start, SEEK_SET);
-    fwrite_be32(s->fp, (uint32_t)s->mdat_size);
-    fseek(s->fp, cur, SEEK_SET);
-    write_moov(s);
+    int ok = 1;
+    off_t cur = ftello(s->fp);
+    if (cur < 0 || fseeko(s->fp, (off_t)s->mdat_start, SEEK_SET) != 0) ok = 0;
+    ok = ok && fwrite_be32(s->fp, 1) && fwrite_tag(s->fp, "mdat") && fwrite_be64(s->fp, s->mdat_size);
+    if (ok && fseeko(s->fp, cur, SEEK_SET) != 0) ok = 0;
+    if (ok && !write_moov(s)) ok = 0;
+    if (fflush(s->fp) != 0 || ferror(s->fp)) ok = 0;
+    FILE *fp_close = s->fp;
+    s->fp = NULL;
+    if (fclose(fp_close) != 0) ok = 0;
     free_session(s);
-    napi_value ret; napi_get_boolean(env, true, &ret); return ret;
+    napi_value ret; napi_get_boolean(env, ok != 0, &ret); return ret;
 }
 
 static napi_value init(napi_env env, napi_value exports) {

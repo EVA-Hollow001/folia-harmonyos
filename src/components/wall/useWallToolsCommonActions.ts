@@ -2,8 +2,10 @@ import { useSyncExternalStore } from 'react';
 import { Disc3, ListMusic, Settings, Shuffle, Sparkles, Volume1, Volume2, VolumeX } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useAudioSettingsStore } from '../../stores/useAudioSettingsStore';
+import { useHifiSettingsStore } from '../../stores/useHifiSettingsStore';
 import { useLatticeSettingsStore } from '../../stores/useLatticeSettingsStore';
 import { usePlaybackStore } from '../../stores/usePlaybackStore';
+import { useUsbHwVolumeStore } from '../../stores/useUsbHwVolumeStore';
 import type { WallToolsEntry, WallToolsQuickAction } from './WallToolsRows';
 import { useWallToolsHost, type WallToolsHostSnapshot } from './wallToolsHost';
 
@@ -50,6 +52,10 @@ export const useWallToolsCommonActions = ({ queueIslandId }: { queueIslandId: st
     const hasCurrentSong = usePlaybackStore(state => state.currentSong !== null);
     const volume = useAudioSettingsStore(state => state.volume);
     const isMuted = useAudioSettingsStore(state => state.isMuted);
+    const isHifiRoute = usePlaybackStore(state => state.playbackRoute === 'hifi');
+    const hifiSoftwareVolume = useHifiSettingsStore(state => state.softwareVolume);
+    const usbHwActive = useUsbHwVolumeStore(state => state.active);
+    const isVolumeFixed = isHifiRoute && !hifiSoftwareVolume && !usbHwActive;
     const queueIslandOpen = useLatticeSettingsStore(state => state.wallToolsQueueIslandOpen);
 
     const themeBusy = snapshot.themeGeneration === 'busy';
@@ -116,7 +122,9 @@ export const useWallToolsCommonActions = ({ queueIslandId }: { queueIslandId: st
         kind: 'slider',
         id: 'volume',
         label: t('ui.volume'),
-        value: isMuted ? 0 : volume,
+        value: isVolumeFixed ? (isMuted ? 0 : 1) : (isMuted ? 0 : volume),
+        disabled: isVolumeFixed,
+        hint: isVolumeFixed ? t('hifi.player.volumeFixed') : undefined,
         icon: Volume2,
         iconFor: volumeIcon,
         iconAction: {
@@ -126,10 +134,12 @@ export const useWallToolsCommonActions = ({ queueIslandId }: { queueIslandId: st
         },
         formatValue: value => (isMuted ? t('wallTools.muted') : `${Math.round(value * 100)}%`),
         onPreview: value => {
+            if (isVolumeFixed) return;
             unmuteForVolumeChange();
             host?.previewVolume(value);
         },
         onCommit: value => {
+            if (isVolumeFixed) return;
             unmuteForVolumeChange();
             useAudioSettingsStore.getState().handleSetVolume(value);
         },

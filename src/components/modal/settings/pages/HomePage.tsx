@@ -90,15 +90,39 @@ const HomePage: React.FC = () => {
     const [splashCfg, setSplashCfg] = React.useState<SplashCustomization>(() => readSplashCustomization());
     const fileInputRef = React.useRef<HTMLInputElement | null>(null);
     const splashCfgRef = React.useRef<SplashCustomization>(splashCfg);
+    const splashSaveTimerRef = React.useRef<number | undefined>(undefined);
     splashCfgRef.current = splashCfg;
+    React.useEffect(() => () => {
+        if (splashSaveTimerRef.current !== undefined) {
+            window.clearTimeout(splashSaveTimerRef.current);
+            splashSaveTimerRef.current = undefined;
+            writeSplashCustomization(splashCfgRef.current);
+        }
+    }, []);
     const updateSplash = React.useCallback((patch: Partial<SplashCustomization>): boolean => {
         const next = { ...splashCfgRef.current, ...patch };
+        if (splashSaveTimerRef.current !== undefined) {
+            window.clearTimeout(splashSaveTimerRef.current);
+            splashSaveTimerRef.current = undefined;
+        }
         const saved = writeSplashCustomization(next);
         if (saved) {
             splashCfgRef.current = next;
             setSplashCfg(next);
         }
         return saved;
+    }, []);
+    const previewSplashOpacity = React.useCallback((bgOpacity: number) => {
+        const next = { ...splashCfgRef.current, bgOpacity };
+        splashCfgRef.current = next;
+        setSplashCfg(next);
+        if (splashSaveTimerRef.current !== undefined) {
+            window.clearTimeout(splashSaveTimerRef.current);
+        }
+        splashSaveTimerRef.current = window.setTimeout(() => {
+            splashSaveTimerRef.current = undefined;
+            writeSplashCustomization(splashCfgRef.current);
+        }, 150);
     }, []);
     const handlePickSplashBg = React.useCallback(async (e: React.ChangeEvent<HTMLInputElement>) => {
         const file = e.target.files?.[0];
@@ -287,23 +311,25 @@ const HomePage: React.FC = () => {
                                         </Button>
                                     )}
                                 </div>
-                                <div className="flex items-center justify-between gap-3">
+                                <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
                                     <span className="text-xs text-[color:var(--st-t2)] shrink-0">背景透明度</span>
-                                    <div className="flex-1 max-w-[220px]">
+                                    <div className="flex-1 min-w-[120px] max-w-[220px]">
                                         <Slider
                                             value={splashCfg.bgOpacity}
                                             min={0}
                                             max={1}
                                             step={0.05}
-                                            onChange={(v) => updateSplash({ bgOpacity: v })}
+                                            onChange={previewSplashOpacity}
                                             format={percent}
                                         />
                                     </div>
-                                    <span className="text-xs text-[color:var(--st-t2)] shrink-0 ml-2">显示 F 拼块</span>
-                                    <Toggle
-                                        checked={splashCfg.showLogoBlocks}
-                                        onChange={(v) => updateSplash({ showLogoBlocks: v })}
-                                    />
+                                    <div className="flex items-center gap-2 shrink-0 ml-auto">
+                                        <span className="text-xs text-[color:var(--st-t2)]">显示 F 拼块</span>
+                                        <Toggle
+                                            checked={splashCfg.showLogoBlocks}
+                                            onChange={(v) => updateSplash({ showLogoBlocks: v })}
+                                        />
+                                    </div>
                                 </div>
                             </div>
                         </Reveal>

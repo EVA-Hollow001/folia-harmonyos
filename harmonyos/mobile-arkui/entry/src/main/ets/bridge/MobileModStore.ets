@@ -234,7 +234,11 @@ export class MobileModStore {
       if (!id || id.indexOf('/') >= 0 || id.indexOf('..') >= 0) continue;
       builtinIdSet.add(id);
       this.removeDirRecursive(`${this.modsDir}/${id}`);
-      if (b.defaultEnabled !== undefined) {
+      if (DESKTOP_ONLY_OFF_MODS.indexOf(id) >= 0) {
+        nextEnabled[id] = false;
+      } else if (reg.enabled[id] !== undefined) {
+        nextEnabled[id] = reg.enabled[id] !== false;
+      } else if (b.defaultEnabled !== undefined) {
         nextEnabled[id] = b.defaultEnabled === true;
       } else {
         nextEnabled[id] = MOBILE_DEFAULT_OFF_MODS.indexOf(id) < 0;
@@ -247,16 +251,20 @@ export class MobileModStore {
     for (let i = 0; i < prevKeys.length; i++) {
       const k = prevKeys[i];
       if (!builtinIdSet.has(k) && OBSOLETE_REMOVED_MODS.indexOf(k) < 0) {
-        nextEnabled[k] = reg.enabled[k];
+        nextEnabled[k] = DESKTOP_ONLY_OFF_MODS.indexOf(k) >= 0 ? false : reg.enabled[k];
       }
     }
     this.writeRegistry({ enabled: nextEnabled, uninstalled: reg.uninstalled ?? [] });
+    let vf: fs.File | null = null;
     try {
-      const f = fs.openSync(versionFile, fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.WRITE_ONLY);
-      fs.writeSync(f.fd, idx.bundleVersion);
-      fs.closeSync(f);
+      vf = fs.openSync(versionFile, fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.WRITE_ONLY);
+      fs.writeSync(vf.fd, idx.bundleVersion);
     } catch {
       // ignore
+    } finally {
+      if (vf) {
+        try { fs.closeSync(vf); } catch { /* ignore */ }
+      }
     }
     this.clearFileCache();
   }
@@ -386,13 +394,22 @@ export class MobileModStore {
 
   private writeRegistry(reg: StoredRegistry): void {
     const p = `${this.modsDir}/${REGISTRY_FILE}`;
+    const tmp = `${p}.tmp`;
+    let f: fs.File | null = null;
     try {
-      const f = fs.openSync(p, fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.WRITE_ONLY);
+      f = fs.openSync(tmp, fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.WRITE_ONLY);
       fs.writeSync(f.fd, JSON.stringify(reg, null, 2));
       fs.closeSync(f);
+      f = null;
+      fs.renameSync(tmp, p);
     } catch (err) {
       const e = err as BusinessError;
       console.warn(`[FoliaMods] writeRegistry err: ${e?.message ?? ''}`);
+      try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+    } finally {
+      if (f) {
+        try { fs.closeSync(f); } catch { /* ignore */ }
+      }
     }
   }
 
@@ -471,7 +488,7 @@ export class MobileModStore {
             author: m.author ?? null,
             description: pickLocaleText(m.description, '') || null,
             enabled,
-            clientUrl: clientFile ? `https://folia.local/mobile-mods/${m.id}/${clientFile}` : null,
+            clientUrl: clientFile ? `https://folia.local/mobile-mods/${m.id}/${clientFile}?v=${encodeURIComponent(m.version || '1')}` : null,
             permissions: normalizePermissions(m.permissions),
             hasMain,
             status: !clientFile ? 'error' : (enabled ? 'loaded' : 'disabled'),
@@ -659,9 +676,12 @@ export class MobileModStore {
         const badId: MobileModInstallResult = { ok: false, error: 'mod.json 中的 id 不合法' };
         return badId;
       }
-      if (!manifest.client && manifest.main) {
+      if (!manifest.client) {
         this.removeDirRecursive(tmpOut);
-        const nodeOnly: MobileModInstallResult = { ok: false, error: '该模组依赖桌面 Node 后端，手机端仅支持纯前端模组' };
+        const nodeOnly: MobileModInstallResult = {
+          ok: false,
+          error: manifest.main ? '该模组依赖桌面 Node 后端，手机端仅支持纯前端模组' : '该模组缺少移动端入口文件（mod.json client）',
+        };
         return nodeOnly;
       }
 
@@ -749,9 +769,11 @@ export class MobileModStore {
           // ignore malformed manifest
         }
       }
+      const effectiveEnabled = DESKTOP_ONLY_OFF_MODS.indexOf(mod.id) >= 0 ? false : (mod.enabled !== false);
       if (MOBILE_PROTECTED_BUILTIN_MODS.indexOf(mod.id) >= 0) {
-        // Keep mobile-patched built-in files intact; only sync enabled switch
-        reg.enabled[mod.id] = mod.enabled !== false;
+        // Keep mobile-patched built-in files intact; only sync enabled switch and restore visibility
+        reg.enabled[mod.id] = effectiveEnabled;
+        reg.uninstalled = removeFromList(reg.uninstalled ?? [], mod.id);
         imported += 1;
         continue;
       }
@@ -786,7 +808,7 @@ export class MobileModStore {
           }
         }
       }
-      reg.enabled[mod.id] = mod.enabled !== false;
+      reg.enabled[mod.id] = effectiveEnabled;
       reg.uninstalled = removeFromList(reg.uninstalled ?? [], mod.id);
       imported += 1;
     }
@@ -872,9 +894,15 @@ export class MobileModStore {
     let tmpOut = '';
     try {
       tmpZip = `${this.context.cacheDir}/mod_url_${Date.now()}.zip`;
-      const f = fs.openSync(tmpZip, fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.WRITE_ONLY);
-      fs.writeSync(f.fd, zipBytes.buffer.slice(zipBytes.byteOffset, zipBytes.byteOffset + zipBytes.byteLength));
-      fs.closeSync(f);
+      let zf: fs.File | null = null;
+      try {
+        zf = fs.openSync(tmpZip, fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.WRITE_ONLY);
+        fs.writeSync(zf.fd, zipBytes.buffer.slice(zipBytes.byteOffset, zipBytes.byteOffset + zipBytes.byteLength));
+      } finally {
+        if (zf) {
+          try { fs.closeSync(zf); } catch { /* ignore */ }
+        }
+      }
 
       tmpOut = `${this.context.cacheDir}/mod_extract_${Date.now()}`;
       this.ensureDir(tmpOut);

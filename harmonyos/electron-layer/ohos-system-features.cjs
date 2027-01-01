@@ -13,9 +13,11 @@ let staticCache = null;
 let staticCacheAt = 0;
 let lastCastPickerAt = 0;
 
+let atomicTmpSeq = 0;
+
 function writeFileAtomic(fs, path, filePath, data, enc) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
+  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${++atomicTmpSeq}`;
   try {
     if (enc) fs.writeFileSync(tmpPath, data, enc);
     else fs.writeFileSync(tmpPath, data);
@@ -361,7 +363,8 @@ async function handleAction(action, payload) {
       if (!hw || !hw.ok) {
         console.warn('[ohos-usb-dac] setHardwareVolume(' + pct + ', muted=' + muted + ') -> ' + JSON.stringify(hw));
         if (typeof global.__ohosHifiSetLiveVolume === 'function') {
-          return { ok: true, via: 'mpv-live', hw, mpv: global.__ohosHifiSetLiveVolume(pct, muted) };
+          const mpvRes = global.__ohosHifiSetLiveVolume(pct, muted);
+          return { ok: Boolean(mpvRes && mpvRes.ok), via: 'mpv-live', hw, mpv: mpvRes };
         }
       }
       return hw;
@@ -386,7 +389,7 @@ async function handleAction(action, payload) {
       const controller = typeof AbortController === 'function' ? new AbortController() : null;
       const timer = controller ? setTimeout(() => { try { controller.abort(); } catch (_) {} }, timeoutMs) : null;
       try {
-        const fetchOpts = { method, headers, body, redirect };
+        const fetchOpts = { method, headers, body, redirect, credentials: 'omit' };
         if (controller) fetchOpts.signal = controller.signal;
         const resp = await net.fetch(url, fetchOpts);
         const outHeaders = {};
@@ -451,7 +454,8 @@ async function handleAction(action, payload) {
               const rel = sub ? `${sub}/${f}` : f;
               const full = path.join(rootDir, rel);
               let st = null;
-              try { st = fs.statSync(full); } catch (_) { continue; }
+              try { st = fs.lstatSync(full); } catch (_) { continue; }
+              if (st.isSymbolicLink()) continue;
               if (st.isDirectory()) {
                 walkData(rel);
               } else if (st.size > MAX_SINGLE_FILE) {
@@ -495,7 +499,8 @@ async function handleAction(action, payload) {
                 const rel = sub ? `${sub}/${f}` : f;
                 const full = path.join(dir, rel);
                 let st = null;
-                try { st = fs.statSync(full); } catch (_) { continue; }
+                try { st = fs.lstatSync(full); } catch (_) { continue; }
+                if (st.isSymbolicLink()) continue;
                 if (st.isDirectory()) {
                   walkMod(rel);
                 } else {
@@ -624,11 +629,20 @@ async function handleAction(action, payload) {
       for (const mod of pkgs) {
         if (!mod || !mod.id || !/^[a-z0-9][a-z0-9-]*$/i.test(mod.id) || !mod.files || typeof mod.files !== 'object') continue;
         const target = path.join(modsDir, mod.id);
-        fs.mkdirSync(target, { recursive: true });
-        for (const [rel, content] of Object.entries(mod.files)) {
-          const safeFull = resolveSafeChildPath(path, target, rel);
-          if (!safeFull) continue;
-          try { writeEntry(safeFull, content); } catch (_) {}
+        const tmpDir = path.join(modsDir, `.sync_tmp_${mod.id}_${Date.now()}_${++atomicTmpSeq}`);
+        try {
+          fs.mkdirSync(tmpDir, { recursive: true });
+          for (const [rel, content] of Object.entries(mod.files)) {
+            const safeFull = resolveSafeChildPath(path, tmpDir, rel);
+            if (!safeFull) continue;
+            writeEntry(safeFull, content);
+          }
+          fs.rmSync(target, { recursive: true, force: true });
+          fs.renameSync(tmpDir, target);
+        } catch (err) {
+          try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) {}
+          console.warn('[ohos-sys-features] importFullSyncData mod failed:', mod.id, String(err));
+          continue;
         }
         let digest = '';
         if (typeof computeDigest === 'function') {
@@ -759,16 +773,20 @@ async function handleAction(action, payload) {
               for (const f of fs.readdirSync(fullDir)) {
                 const rel = sub ? `${sub}/${f}` : f;
                 const full = path.join(dir, rel);
-                const st = fs.statSync(full);
+                let st = null;
+                try { st = fs.lstatSync(full); } catch (_) { continue; }
+                if (st.isSymbolicLink()) continue;
                 if (st.isDirectory()) {
                   if (f !== 'node_modules' && !f.startsWith('.')) walk(rel);
                 } else if (st.size <= 4 * 1024 * 1024) {
-                  const ext = path.extname(f).toLowerCase();
-                  if (['.json', '.mjs', '.js', '.css', '.md', '.txt', '.svg'].includes(ext)) {
-                    files[rel] = fs.readFileSync(full, 'utf8');
-                  } else if (['.png', '.jpg', '.jpeg', '.webp', '.gif', '.ico', '.woff', '.woff2', '.ttf', '.otf', '.wasm', '.mp3', '.ogg', '.wav'].includes(ext)) {
-                    files[rel] = 'b64:' + fs.readFileSync(full).toString('base64');
-                  }
+                  try {
+                    const ext = path.extname(f).toLowerCase();
+                    if (['.json', '.mjs', '.js', '.css', '.md', '.txt', '.svg'].includes(ext)) {
+                      files[rel] = fs.readFileSync(full, 'utf8');
+                    } else if (['.png', '.jpg', '.jpeg', '.webp', '.gif', '.ico', '.woff', '.woff2', '.ttf', '.otf', '.wasm', '.mp3', '.ogg', '.wav'].includes(ext)) {
+                      files[rel] = 'b64:' + fs.readFileSync(full).toString('base64');
+                    }
+                  } catch (_) {}
                 }
               }
             };
@@ -797,15 +815,24 @@ async function handleAction(action, payload) {
       for (const mod of mods) {
         if (!mod || !mod.id || !/^[a-z0-9][a-z0-9-]*$/i.test(mod.id) || !mod.files || typeof mod.files !== 'object') continue;
         const target = path.join(modsDir, mod.id);
-        fs.mkdirSync(target, { recursive: true });
-        for (const [rel, content] of Object.entries(mod.files)) {
-          const safeFull = resolveSafeChildPath(path, target, rel);
-          if (!safeFull) continue;
-          if (typeof content === 'string' && content.startsWith('b64:')) {
-            writeFileAtomic(fs, path, safeFull, Buffer.from(content.slice(4).replace(/\s+/g, ''), 'base64'));
-          } else {
-            writeFileAtomic(fs, path, safeFull, String(content), 'utf8');
+        const tmpDir = path.join(modsDir, `.sync_tmp_${mod.id}_${Date.now()}_${++atomicTmpSeq}`);
+        try {
+          fs.mkdirSync(tmpDir, { recursive: true });
+          for (const [rel, content] of Object.entries(mod.files)) {
+            const safeFull = resolveSafeChildPath(path, tmpDir, rel);
+            if (!safeFull) continue;
+            if (typeof content === 'string' && content.startsWith('b64:')) {
+              writeFileAtomic(fs, path, safeFull, Buffer.from(content.slice(4).replace(/\s+/g, ''), 'base64'));
+            } else {
+              writeFileAtomic(fs, path, safeFull, String(content), 'utf8');
+            }
           }
+          fs.rmSync(target, { recursive: true, force: true });
+          fs.renameSync(tmpDir, target);
+        } catch (err) {
+          try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) {}
+          console.warn('[ohos-sys-features] importPureModsBundle mod failed:', mod.id, String(err));
+          continue;
         }
         let digest = '';
         if (typeof computeDigest === 'function') {
@@ -847,8 +874,10 @@ function install() {
   loadNativeKit();
   setTimeout(() => {
     try {
+      if (powerSaveMode !== 'normal') return;
+      const targetHz = Math.min(120, Math.max(60, (global.__ohosDisplayHz && global.__ohosDisplayHz.hz) || 120));
       callJson('reportPerfScene', 8, 1, 3);
-      callJson('setExpectedFps', 60, 120, 120);
+      callJson('setExpectedFps', 60, targetHz, targetHz);
       callJson('reportNetworkQoe', 2, 0);
     } catch (_) {}
   }, 3000);

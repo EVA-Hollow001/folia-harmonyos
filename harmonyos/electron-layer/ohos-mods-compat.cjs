@@ -13,6 +13,7 @@ const SILENT_RETURN = { ok: false, error: 'enable-declined' };
 const log = (...a) => console.info('[ohos-mods]', ...a);
 
 let ourHandler = null;
+let pickerInFlight = false;
 
 function findMainWindow() {
   const wins = BrowserWindow.getAllWindows().filter(w => w && !w.isDestroyed());
@@ -28,6 +29,10 @@ function findMainWindow() {
 }
 
 async function ohosOpenModsDir() {
+  if (pickerInFlight) {
+    return SILENT_RETURN;
+  }
+  pickerInFlight = true;
   try {
     const dir = `${app.getPath('userData')}/mods`;
     try { fs.mkdirSync(dir, { recursive: true }); } catch (e) {}
@@ -48,18 +53,33 @@ async function ohosOpenModsDir() {
       noLink: true,
     };
     const res = win ? await dialog.showMessageBox(win, opts) : await dialog.showMessageBox(opts);
-    if (res.response === 0 && win && !win.isDestroyed()) {
+    if (res.response === 0 && win && !win.isDestroyed() && win.webContents && !win.webContents.isDestroyed()) {
       try {
-        await win.webContents.executeJavaScript(
+        const r = await win.webContents.executeJavaScript(
           '(async function(){ try { if (window.electron && window.electron.mods && window.electron.mods.installModFromPickedZip) { return await window.electron.mods.installModFromPickedZip(); } } catch(e) { return { ok:false, error:String(e) }; } return null; })()',
           true
         );
+        if (r && r.ok === false && r.error && r.error !== 'cancelled') {
+          log('installModFromPickedZip returned error: ' + String(r.error));
+          const errOpts = {
+            type: 'error',
+            title: '模组安装失败',
+            message: '安装模组包失败',
+            detail: String(r.error),
+            buttons: ['确定'],
+            noLink: true,
+          };
+          if (!win.isDestroyed()) await dialog.showMessageBox(win, errOpts);
+          else await dialog.showMessageBox(errOpts);
+        }
       } catch (e) {
         log('installModFromPickedZip exec err: ' + String(e));
       }
     }
   } catch (e) {
     log('ohosOpenModsDir err: ' + String((e && e.message) || e));
+  } finally {
+    pickerInFlight = false;
   }
   return SILENT_RETURN;
 }

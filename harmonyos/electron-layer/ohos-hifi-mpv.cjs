@@ -295,6 +295,7 @@ function nodeHttpFetchOnce(url, init) {
         return;
       }
       res.on('close', cleanupSignal);
+      res.on('error', cleanupSignal);
       let body = Readable.toWeb(res);
       if (status === 204 || status === 205 || status === 304) {
         res.resume();
@@ -372,7 +373,12 @@ async function netFetchWithRetry(url, init) {
   const { net } = require('electron');
   let lastErr = null;
   for (let attempt = 0; attempt < 3; attempt++) {
-    if (init && init.signal && init.signal.aborted) throw new Error('aborted');
+    if (init && init.signal && init.signal.aborted) {
+      const err = new Error('The operation was aborted');
+      err.name = 'AbortError';
+      err.code = 'ABORT_ERR';
+      throw err;
+    }
     try {
       return await net.fetch(url, {
         method: (init && init.method) || 'GET',
@@ -396,7 +402,12 @@ async function robustFetchFn(url, init) {
   const maxAttempts = 4;
   let lastErr = null;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    if (signal && signal.aborted) throw new Error('aborted');
+    if (signal && signal.aborted) {
+      const err = new Error('The operation was aborted');
+      err.name = 'AbortError';
+      err.code = 'ABORT_ERR';
+      throw err;
+    }
     try {
       const t0 = Date.now();
       const r = await nodeHttpFetchWithRedirects(url, init);
@@ -493,6 +504,7 @@ function ohosSpawnMpv(cmd, args, opts) {
   let directCachedMpvVol = 100;
   let cachedHttpHeadersJson = '';
   let directInitialPaused = false;
+  let directPendingSeekSec = -1;
 
   const parseMpvHttpHeadersToJson = (val) => {
     if (val === null || val === undefined) return '';
@@ -517,7 +529,7 @@ function ohosSpawnMpv(cmd, args, opts) {
     if (directStartTimer) { clearTimeout(directStartTimer); directStartTimer = null; }
   };
 
-  const cleanupDirect = () => {
+  const cleanupDirect = (opts) => {
     stopDirectTimers();
     const wasActive = directActive || directStarting;
     directActive = false;
@@ -525,7 +537,10 @@ function ohosSpawnMpv(cmd, args, opts) {
     directPendingCmd = null;
     directPendingUrl = '';
     directStartedSent = false;
-    directCachedLoop = false;
+    directPendingSeekSec = -1;
+    if (opts && opts.resetLoop === true) {
+      directCachedLoop = false;
+    }
     if (wasActive && global.__ohosUsbDacApi && typeof global.__ohosUsbDacApi.directStop === 'function') {
       try { global.__ohosUsbDacApi.directStop(); } catch (_) {}
     }
@@ -534,7 +549,9 @@ function ohosSpawnMpv(cmd, args, opts) {
   const onDirectModeChanged = (enabled) => {
     if (!enabled && (directActive || directStarting)) {
       log('direct mode disabled, stopping direct USB stream');
+      const endedId = directEntryId;
       cleanupDirect();
+      socket.pushFromMpv(JSON.stringify({ event: 'end-file', reason: 'stop', playlist_entry_id: endedId }));
     }
   };
   global.__ohosHifiOnDirectModeChanged = onDirectModeChanged;
@@ -542,7 +559,7 @@ function ohosSpawnMpv(cmd, args, opts) {
   const cleanupMpv = () => {
     if (destroyed) return;
     destroyed = true;
-    cleanupDirect();
+    cleanupDirect({ resetLoop: true });
     if (global.__ohosHifiOnDirectModeChanged === onDirectModeChanged) {
       delete global.__ohosHifiOnDirectModeChanged;
     }
@@ -601,11 +618,22 @@ function ohosSpawnMpv(cmd, args, opts) {
       const savedUrl = directPendingUrl;
       log('USB UAC2 direct fallback -> ohaudio: ' + reason);
       cleanupDirect();
-      if (!destroyed && handle && bridgeApi && savedCmd) {
-        const strArgs = savedCmd.map(toArgStr);
-        const rc = bridgeApi.cmd(handle, strArgs, 0);
-        if (rc < 0) log('fallback ohaudio loadfile rc=' + rc + ' url=' + savedUrl.slice(0, 120));
-      }
+      const usbDacNow = global.__ohosUsbDacApi;
+      const runFallback = async () => {
+        if (usbDacNow && typeof usbDacNow.getDirectStatus === 'function') {
+          for (let waited = 0; waited < 250; waited += 25) {
+            const st = usbDacNow.getDirectStatus();
+            if (!st || (!st.asClaimed && !st.acClaimed)) break;
+            await new Promise((r) => setTimeout(r, 25));
+          }
+        }
+        if (!destroyed && handle && bridgeApi && savedCmd) {
+          const strArgs = savedCmd.map(toArgStr);
+          const rc = bridgeApi.cmd(handle, strArgs, 0);
+          if (rc < 0) log('fallback ohaudio loadfile rc=' + rc + ' url=' + savedUrl.slice(0, 120));
+        }
+      };
+      void runFallback();
     };
 
     const startDirectPolling = (usbDac, myEntryId, devLabel) => {
@@ -733,6 +761,13 @@ function ohosSpawnMpv(cmd, args, opts) {
               try { usbDac.directSetPaused(true); } catch (_) {}
               directLastPaused = true;
             }
+            if (directCachedLoop) {
+              try { usbDac.directSetLoop(true); } catch (_) {}
+            }
+            if (directPendingSeekSec >= 0) {
+              try { usbDac.directSeek(directPendingSeekSec); } catch (_) {}
+              directPendingSeekSec = -1;
+            }
             startDirectPolling(usbDac, myEntryId, devLabel);
           }, 80);
           return;
@@ -764,7 +799,11 @@ function ohosSpawnMpv(cmd, args, opts) {
             sec = curPos + rawDelta;
           }
           sec = Math.max(0, sec);
-          usbDac.directSeek(sec);
+          if (directStarting && !directStartedSent) {
+            directPendingSeekSec = sec;
+          } else {
+            usbDac.directSeek(sec);
+          }
           directLastTimePos = sec;
           reply('success');
           pushProp('time-pos', sec);
@@ -776,7 +815,11 @@ function ohosSpawnMpv(cmd, args, opts) {
           const val = cmdArr[2];
           if (prop === 'pause') {
             const p = val === true || val === 'yes' || val === 1;
-            usbDac.directSetPaused(p);
+            if (directStarting && !directStartedSent) {
+              directInitialPaused = p;
+            } else {
+              usbDac.directSetPaused(p);
+            }
             directLastPaused = p;
             pushProp('pause', p);
             reply('success');
@@ -807,11 +850,14 @@ function ohosSpawnMpv(cmd, args, opts) {
           if (prop === 'mute') {
             const muted = val === true || val === 'yes' || val === 1;
             directCachedMuted = muted;
-            const lastPct = (typeof usbDac.getLastHwVolPct === 'function' && usbDac.getLastHwVolPct() >= 0)
-              ? usbDac.getLastHwVolPct()
-              : directCachedVol;
-            directCachedVol = lastPct;
-            usbDac.setHardwareVolume(lastPct, muted);
+            const lastPct = typeof usbDac.getLastHwVolPct === 'function' ? usbDac.getLastHwVolPct() : -1;
+            if (lastPct >= 0) {
+              directCachedVol = lastPct;
+              usbDac.setHardwareVolume(lastPct, muted);
+            } else if (typeof usbDac.syncCurrentAppVolumeToHw === 'function') {
+              usbDac.syncCurrentAppVolumeToHw(muted);
+            }
+            pushProp('mute', muted);
             reply('success');
             return;
           }
@@ -824,6 +870,7 @@ function ohosSpawnMpv(cmd, args, opts) {
           if (prop === 'time-pos') { reply('success', Number(ds.timePos || 0)); return; }
           if (prop === 'duration') { reply('success', Number(ds.duration || 0)); return; }
           if (prop === 'pause') { reply('success', Boolean(ds.paused)); return; }
+          if (prop === 'mute') { reply('success', Boolean(directCachedMuted)); return; }
           if (prop === 'paused-for-cache') { reply('success', false); return; }
           if (prop === 'loop-file') { reply('success', directCachedLoop ? 'inf' : 'no'); return; }
           if (prop === 'eof-reached') { reply('success', Boolean(ds.eofReached)); return; }
@@ -864,7 +911,7 @@ function ohosSpawnMpv(cmd, args, opts) {
         if (typeof bridgeApi.requestLog === 'function') bridgeApi.requestLog(handle, String(cmdArr[1] || 'warn'));
         reply('success');
       } else if (c0 === 'quit') {
-        cleanupDirect();
+        cleanupDirect({ resetLoop: true });
         reply('success');
         setImmediate(() => doStop(0, null));
       } else {
@@ -1029,7 +1076,8 @@ function install() {
             },
             configure: async (cfg) => {
               const safeCfg = Object.assign({}, cfg || {});
-              applyOhosDeviceAndExclusive(safeCfg.audioDevice || 'auto', safeCfg.exclusive, { forceDevice: true });
+              const usbDirectWillHandle = Boolean(global.__ohosUsbDac && typeof global.__ohosUsbDac.isDirectReady === 'function' && global.__ohosUsbDac.isDirectReady());
+              applyOhosDeviceAndExclusive(safeCfg.audioDevice || 'auto', usbDirectWillHandle ? false : safeCfg.exclusive, { forceDevice: true });
               if (selectedOhosExclusive && global.__ohosUsbDac && typeof global.__ohosUsbDac.isDirectEnabled === 'function' && global.__ohosUsbDac.isDirectEnabled()) {
                 try { global.__ohosUsbDac.ensureOpen(); } catch (_) {}
               }
@@ -1037,9 +1085,10 @@ function install() {
               return origConfigure ? await origConfigure(safeCfg) : undefined;
             },
             load: (req, loadOpts) => {
-              applyOhosDeviceAndExclusive(selectedOhosDevice, selectedOhosExclusive, {
+              const usbDirectWillHandle = Boolean(global.__ohosUsbDac && typeof global.__ohosUsbDac.isDirectReady === 'function' && global.__ohosUsbDac.isDirectReady());
+              applyOhosDeviceAndExclusive(selectedOhosDevice, usbDirectWillHandle ? false : selectedOhosExclusive, {
                 forceDevice: selectedOhosDevice !== 'auto',
-                forceExclusive: selectedOhosExclusive,
+                forceExclusive: !usbDirectWillHandle && selectedOhosExclusive,
               });
               if (selectedOhosExclusive && global.__ohosUsbDac && typeof global.__ohosUsbDac.isDirectEnabled === 'function' && global.__ohosUsbDac.isDirectEnabled()) {
                 try { global.__ohosUsbDac.ensureOpen(); } catch (_) {}
@@ -1047,7 +1096,8 @@ function install() {
               return origLoad ? origLoad(req, loadOpts) : Promise.resolve({ ok: false, errorCode: 'LOAD_FAILED' });
             },
             play: async () => {
-              if (selectedOhosExclusive) {
+              const usbDirectWillHandle = Boolean(global.__ohosUsbDac && typeof global.__ohosUsbDac.isDirectReady === 'function' && global.__ohosUsbDac.isDirectReady());
+              if (selectedOhosExclusive && !usbDirectWillHandle) {
                 applyOhosDeviceAndExclusive(undefined, true, { forceExclusive: true });
               }
               return origPlay ? await origPlay() : undefined;

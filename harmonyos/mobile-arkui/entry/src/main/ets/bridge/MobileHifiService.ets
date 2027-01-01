@@ -73,8 +73,13 @@ export class MobileHifiService {
   private emit: (event: string, dataJson: string) => void;
   private onDebugLog: ((line: string) => void) | null = null;
   private usbDac: MobileUsbDacService | null = null;
+  private onPlaybackIdle: (() => void) | null = null;
   private directActive: boolean = false;
   private directPollTimer: number = -1;
+  private lastDirectStatus: string = '';
+  private lastDirectPaused: boolean = true;
+  private lastDirectDur: number = 0;
+  private lastDirectRate: number = 0;
   private seq: number = 0;
   private clockSeq: number = 0;
   private lastClockTickAt: number = 0;
@@ -121,6 +126,24 @@ export class MobileHifiService {
     this.usbDac = usbDac ?? null;
   }
 
+  setOnPlaybackIdle(cb: (() => void) | null): void {
+    this.onPlaybackIdle = cb;
+  }
+
+  handleDirectModeDisabled(): void {
+    if (!this.directActive) return;
+    this.directActive = false;
+    this.stopDirectPoll();
+    if (this.state.status === 'playing' || this.state.status === 'loading' || this.state.status === 'paused') {
+      this.state.status = 'idle';
+      this.state.paused = true;
+      this.pushState();
+      if (this.onPlaybackIdle) {
+        try { this.onPlaybackIdle(); } catch { /* ignore */ }
+      }
+    }
+  }
+
   private stopDirectPoll(): void {
     if (this.directPollTimer >= 0) {
       clearInterval(this.directPollTimer);
@@ -130,6 +153,10 @@ export class MobileHifiService {
 
   private startDirectPoll(): void {
     this.stopDirectPoll();
+    this.lastDirectStatus = '';
+    this.lastDirectPaused = this.state.paused;
+    this.lastDirectDur = 0;
+    this.lastDirectRate = 0;
     this.directPollTimer = setInterval(() => {
       if (!this.directActive || !this.usbDac) {
         this.stopDirectPoll();
@@ -143,6 +170,7 @@ export class MobileHifiService {
         this.directActive = false;
         this.stopDirectPoll();
         this.state.status = 'error';
+        this.state.paused = true;
         this.state.errorCode = 'LOAD_FAILED';
         this.pushState();
         this.emit('hifi:error', JSON.stringify({
@@ -151,20 +179,47 @@ export class MobileHifiService {
           detail: errText,
           fatal: false,
         }));
+        if (this.onPlaybackIdle) {
+          try { this.onPlaybackIdle(); } catch { /* ignore */ }
+        }
+        return;
+      }
+      if (st.state === 'stopped' || st.state === 'idle') {
+        this.directActive = false;
+        this.stopDirectPoll();
+        if (this.state.status !== 'idle' && this.state.status !== 'ended' && this.state.status !== 'error') {
+          this.state.status = 'idle';
+          this.state.paused = true;
+          this.pushState();
+          if (this.onPlaybackIdle) {
+            try { this.onPlaybackIdle(); } catch { /* ignore */ }
+          }
+        }
         return;
       }
       if (st.duration > 0) this.state.durationSec = st.duration;
       this.state.positionSec = st.timePos;
       this.state.paused = st.paused;
       if (st.eofReached) {
+        this.directActive = false;
         this.state.status = 'ended';
         this.state.paused = true;
         this.pushState();
         this.stopDirectPoll();
+        if (this.onPlaybackIdle) {
+          try { this.onPlaybackIdle(); } catch { /* ignore */ }
+        }
         return;
       }
       if (st.state === 'playing') {
-        this.state.status = st.paused ? 'paused' : 'playing';
+        const nextStatus: 'paused' | 'playing' = st.paused ? 'paused' : 'playing';
+        const nextDur = st.duration > 0 ? st.duration : (this.state.durationSec ?? 0);
+        const nextRate = st.lockedSampleRate > 0 ? st.lockedSampleRate : 0;
+        const stateChanged = nextStatus !== this.lastDirectStatus
+          || st.paused !== this.lastDirectPaused
+          || Math.abs(nextDur - this.lastDirectDur) > 0.25
+          || nextRate !== this.lastDirectRate;
+        this.state.status = nextStatus;
         this.state.currentAo = 'usb-direct';
         if (st.lockedSampleRate > 0) {
           this.state.audioParams = {
@@ -179,6 +234,13 @@ export class MobileHifiService {
             channels: 'stereo',
             format: st.outFormat || `s${st.outBits || 16}`,
           };
+        }
+        if (stateChanged) {
+          this.lastDirectStatus = nextStatus;
+          this.lastDirectPaused = st.paused;
+          this.lastDirectDur = nextDur;
+          this.lastDirectRate = nextRate;
+          this.pushState();
         }
         this.pushClock('tick');
       }
@@ -320,6 +382,9 @@ export class MobileHifiService {
           this.state.status = 'ended';
           this.state.paused = true;
           this.pushState();
+          if (this.onPlaybackIdle) {
+            try { this.onPlaybackIdle(); } catch { /* ignore */ }
+          }
         } else if (name === 'audio-params' && data && typeof data === 'object') {
           this.state.audioParams = this.parseAudioParams(data);
           this.pushState();
@@ -346,6 +411,7 @@ export class MobileHifiService {
         }
         if (reason === 4 || errCode < 0) {
           this.state.status = 'error';
+          this.state.paused = true;
           this.state.errorCode = 'LOAD_FAILED';
           this.pushState();
           this.emit('hifi:error', JSON.stringify({
@@ -354,6 +420,9 @@ export class MobileHifiService {
             detail: `mpv end-file reason=${reason} error=${errCode}`,
             fatal: true,
           }));
+          if (this.onPlaybackIdle) {
+            try { this.onPlaybackIdle(); } catch { /* ignore */ }
+          }
         }
       } else if (type === 'log-message') {
         const lv = String(ev['level'] ?? '');

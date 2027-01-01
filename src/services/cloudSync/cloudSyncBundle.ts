@@ -74,6 +74,18 @@ export interface ImportCloudSyncResult {
 }
 
 const SECRET_KEY_RE = /(api_?key|token|cookie|password|secret|credential)/i;
+const SECRET_STORAGE_KEYS = new Set([
+    'folia_mobile_ai_settings_v1',
+    'folia_mobile_qq_cred_v2',
+    'folia_mobile_fnmusic_config_v1',
+    'navidrome_config',
+    'folia_sync_config_v1',
+]);
+const isSecretStorageKey = (key: string): boolean => (
+    SECRET_KEY_RE.test(key)
+    || SECRET_STORAGE_KEYS.has(key)
+    || key.startsWith('folia_mod_secrets_')
+);
 const PRESERVE_ALWAYS_KEYS = new Set([
     'folia_mobile_suite_migrated_v1',
     'folia_mobile_suite_restore_bravais_v2',
@@ -189,7 +201,7 @@ export async function exportCloudSyncSnapshot(opts?: ExportCloudSyncOptions): Pr
         const k = localStorage.key(i);
         if (!k) continue;
         if (k.startsWith('folia_cloud_sync_cfg')) continue;
-        if (!includeSecrets && SECRET_KEY_RE.test(k)) continue;
+        if (!includeSecrets && isSecretStorageKey(k)) continue;
         const v = localStorage.getItem(k);
         if (typeof v === 'string') storage[k] = v;
     }
@@ -326,7 +338,7 @@ export async function importCloudSyncSnapshot(
         for (const k of existingKeys) {
             if (k.startsWith('folia_cloud_sync_cfg')) continue;
             if (PRESERVE_ALWAYS_KEYS.has(k)) continue;
-            if (!snap.includeSecrets && SECRET_KEY_RE.test(k)) continue;
+            if (!snap.includeSecrets && isSecretStorageKey(k)) continue;
             try {
                 localStorage.removeItem(k);
             } catch {

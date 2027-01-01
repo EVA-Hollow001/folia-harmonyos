@@ -93,7 +93,7 @@ const tryClickWindowCloseButton = (win: Element): boolean => {
 const pressEscape = (): boolean => {
     const top = topKeyboardWindow();
     const focused = document.activeElement ?? document.body;
-    if (!top) {
+    if (!top && useAppViewStore.getState().view === 'home') {
         const modPage = document.querySelector(MOD_HOME_PAGE_SELECTOR);
         if (modPage) {
             // 优先退出全屏（文档全屏或莱茵生命/专辑墙全屏态）
@@ -103,23 +103,52 @@ const pressEscape = (): boolean => {
             }
             const entryHost = modPage.querySelector<HTMLElement>('[data-folium-entry]');
             const shadow = entryHost?.shadowRoot;
+            const shadowActive = shadow?.activeElement as Element | null | undefined;
             const shadowTarget = shadow
-                ? ((shadow.activeElement as Element | null) ?? shadow.firstElementChild)
+                ? (shadowActive ?? shadow.firstElementChild)
                 : entryHost;
             if (document.documentElement.classList.contains('ohos-rhinelab-fs')) {
                 dispatchEscapeEvent(shadowTarget ?? document.body);
                 return true;
             }
+            const hasOpenAwLayer = (sr: ShadowRoot | null | undefined): boolean => Boolean(
+                sr && Array.from(sr.querySelectorAll<HTMLElement>('.aw-page, .awu-page.awu-open, .awu-popover.awu-open, .awu-search-bar.awu-open'))
+                    .some(el => getComputedStyle(el).display !== 'none'),
+            );
             const hadAwFs = Boolean(shadow?.querySelector('.aw-root.aw-fs, .awu-root.awu-fs'));
-            const hadAwDetail = Boolean(shadow && Array.from(shadow.querySelectorAll<HTMLElement>('.aw-page, .awu-page.awu-open, .awu-popover.awu-open')).some(el => getComputedStyle(el).display !== 'none'));
+            const hadAwDetail = hasOpenAwLayer(shadow);
             const hadShadowDialog = hasOpenShadowDialog(shadow);
             if (shadowTarget) {
                 const res = dispatchEscapeEvent(shadowTarget);
                 const stillHasAwFs = Boolean(shadow?.querySelector('.aw-root.aw-fs, .awu-root.awu-fs'));
+                const stillHasAwDetail = hasOpenAwLayer(shadow);
                 const stillHasShadowDialog = hasOpenShadowDialog(shadow);
-                // 仅当模组实际消费（preventDefault）或关闭了自身子层时视为已处理，绝不让外层 stopPropagation 锁死返回
-                if (res.defaultPrevented || hadAwDetail || (hadAwFs && !stillHasAwFs) || (hadShadowDialog && !stillHasShadowDialog)) {
+                // 仅当模组实际消费（preventDefault）或真正关闭了自身子层时视为已处理，绝不让未关闭的层锁死返回
+                if (
+                    res.defaultPrevented
+                    || (hadAwDetail && !stillHasAwDetail)
+                    || (hadAwFs && !stillHasAwFs)
+                    || (hadShadowDialog && !stillHasShadowDialog)
+                ) {
                     return true;
+                }
+                if (isTextEntryEl(shadowActive ?? null)) {
+                    (shadowActive as HTMLElement).blur();
+                    const retryTarget = shadow?.firstElementChild ?? entryHost;
+                    if (retryTarget) {
+                        const retryRes = dispatchEscapeEvent(retryTarget);
+                        const afterDetail = hasOpenAwLayer(shadow);
+                        const afterFs = Boolean(shadow?.querySelector('.aw-root.aw-fs, .awu-root.awu-fs'));
+                        const afterDialog = hasOpenShadowDialog(shadow);
+                        if (
+                            retryRes.defaultPrevented
+                            || (hadAwDetail && !afterDetail)
+                            || (hadAwFs && !afterFs)
+                            || (hadShadowDialog && !afterDialog)
+                        ) {
+                            return true;
+                        }
+                    }
                 }
             }
             return false;

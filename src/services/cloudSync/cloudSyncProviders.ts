@@ -315,10 +315,12 @@ function buildObsUrl(cfg: CloudSyncConfig, overridePath?: string): { url: string
         .split('/')
         .map(encodeURIComponent)
         .join('/');
-    const isStandardObsHost = /\.myhuaweicloud\.com$/i.test(u.host) && !u.host.toLowerCase().startsWith(`${bucket.toLowerCase()}.`);
+    const hostHasBucketPrefix = bucket.length > 0 && u.host.toLowerCase().startsWith(`${bucket.toLowerCase()}.`);
+    const isStandardObsHost = /\.myhuaweicloud\.com$/i.test(u.host) && !hostHasBucketPrefix;
+    const useVirtualHosted = isStandardObsHost || hostHasBucketPrefix;
     const host = isStandardObsHost ? `${bucket}.${u.host}` : u.host;
     return {
-        url: isStandardObsHost ? `${u.protocol}//${host}/${encodedPath}` : `${u.protocol}//${host}/${bucket}/${encodedPath}`,
+        url: useVirtualHosted ? `${u.protocol}//${host}/${encodedPath}` : `${u.protocol}//${host}/${bucket}/${encodedPath}`,
         canonicalResource: `/${bucket}/${encodedPath}`,
     };
 }
@@ -340,8 +342,9 @@ async function s3SignedRequest(
         .split('/')
         .map(seg => encodeURIComponent(seg).replace(/[!'()*]/g, c => `%${c.charCodeAt(0).toString(16).toUpperCase()}`))
         .join('/');
-    const usePathStyle = cfg.s3ForcePathStyle || /^\d+\.\d+\.\d+\.\d+$/.test(u.hostname) || u.hostname === 'localhost';
-    const host = usePathStyle ? u.host : `${bucket}.${u.host}`;
+    const hostHasBucketPrefix = bucket.length > 0 && u.hostname.toLowerCase().startsWith(`${bucket.toLowerCase()}.`);
+    const usePathStyle = !hostHasBucketPrefix && (cfg.s3ForcePathStyle || /^\d+\.\d+\.\d+\.\d+$/.test(u.hostname) || u.hostname === 'localhost');
+    const host = (usePathStyle || hostHasBucketPrefix) ? u.host : `${bucket}.${u.host}`;
     const canonicalUri = usePathStyle ? `/${bucket}/${cleanKey}` : `/${cleanKey}`;
     const url = `${u.protocol}//${host}${canonicalUri}`;
     const region = (cfg.s3Region || 'auto').trim();
@@ -398,101 +401,107 @@ async function ensureWebDavDirs(baseUrl: string, remotePath: string, headers: Re
 }
 
 export async function testCloudSyncConnection(cfg: CloudSyncConfig): Promise<{ ok: boolean; message: string }> {
-    if (cfg.provider === 'webdav') {
-        if (!cfg.webdavUrl.trim()) return { ok: false, message: '请填写 WebDAV 地址' };
-        const headers: Record<string, string> = { Depth: '0' };
-        if (cfg.webdavUser) headers.Authorization = basicAuthHeader(cfg.webdavUser, cfg.webdavPass);
-        let res = await cloudHttp(cfg.webdavUrl.trim(), { method: 'PROPFIND', headers, timeoutMs: 15000 });
-        if (!(res.status === 207 || res.ok)) {
-            res = await cloudHttp(cfg.webdavUrl.trim(), { method: 'OPTIONS', headers: cfg.webdavUser ? { Authorization: basicAuthHeader(cfg.webdavUser, cfg.webdavPass) } : {}, timeoutMs: 15000 });
-        }
-        if (res.status === 207 || res.ok) return { ok: true, message: `WebDAV 连接成功 (HTTP ${res.status})` };
-        return { ok: false, message: `WebDAV 连接失败: HTTP ${res.status} ${res.error || ''}`.trim() };
-    }
-
-    if (cfg.provider === 'huaweicloud-obs') {
-        if (!cfg.obsBucket || !cfg.obsAccessKey || !cfg.obsSecretKey) return { ok: false, message: '请填写 Bucket 与 AK/SK' };
-        const { url, canonicalResource } = buildObsUrl(cfg);
-        const date = new Date().toUTCString();
-        const sig = await hmacSha1Base64(cfg.obsSecretKey, `HEAD\n\n\n${date}\n${canonicalResource}`);
-        const res = await cloudHttp(url, {
-            method: 'HEAD',
-            headers: { Date: date, Authorization: `OBS ${cfg.obsAccessKey}:${sig}` },
-            timeoutMs: 15000,
-        });
-        if (res.ok || res.status === 404) return { ok: true, message: `华为云 OBS 鉴权成功 (HTTP ${res.status})` };
-        return { ok: false, message: `华为云 OBS 连接失败: HTTP ${res.status} ${res.error || ''}`.trim() };
-    }
-
-    if (cfg.provider === 's3') {
-        if (!cfg.s3Endpoint || !cfg.s3Bucket || !cfg.s3AccessKey || !cfg.s3SecretKey) {
-            return { ok: false, message: '请填写 S3 Endpoint、Bucket、AK 与 SK' };
-        }
-        const res = await s3SignedRequest(cfg, 'HEAD', cfg.remotePath);
-        if (res.ok || res.status === 404) return { ok: true, message: `S3 兼容存储鉴权成功 (HTTP ${res.status})` };
-        return { ok: false, message: `S3 连接失败: HTTP ${res.status} ${res.error || ''}`.trim() };
-    }
-
-    if (cfg.provider === 'baidu') {
-        if (!cfg.baiduAccessToken.trim()) return { ok: false, message: '请填写百度网盘 AccessToken' };
-        const res = await cloudHttp(`https://pan.baidu.com/rest/2.0/xpan/nas?method=uinfo&access_token=${encodeURIComponent(cfg.baiduAccessToken.trim())}`, { method: 'GET', timeoutMs: 15000 });
-        if (res.ok && res.body.includes('baidu_name')) {
-            try {
-                const info = JSON.parse(res.body) as { baidu_name?: string; netdisk_name?: string };
-                return { ok: true, message: `百度网盘连接成功：${info.netdisk_name || info.baidu_name || '已授权'}` };
-            } catch {
-                return { ok: true, message: '百度网盘授权有效' };
+    try {
+        if (cfg.provider === 'webdav') {
+            if (!cfg.webdavUrl.trim()) return { ok: false, message: '请填写 WebDAV 地址' };
+            const headers: Record<string, string> = { Depth: '0' };
+            if (cfg.webdavUser) headers.Authorization = basicAuthHeader(cfg.webdavUser, cfg.webdavPass);
+            let res = await cloudHttp(cfg.webdavUrl.trim(), { method: 'PROPFIND', headers, timeoutMs: 15000 });
+            if (!(res.status === 207 || res.ok)) {
+                res = await cloudHttp(cfg.webdavUrl.trim(), { method: 'OPTIONS', headers: cfg.webdavUser ? { Authorization: basicAuthHeader(cfg.webdavUser, cfg.webdavPass) } : {}, timeoutMs: 15000 });
             }
+            if (res.status === 207 || res.ok) return { ok: true, message: `WebDAV 连接成功 (HTTP ${res.status})` };
+            return { ok: false, message: `WebDAV 连接失败: HTTP ${res.status} ${res.error || ''}`.trim() };
         }
-        return { ok: false, message: `百度网盘校验失败: HTTP ${res.status} ${res.error || ''}`.trim() };
-    }
 
-    if (cfg.provider === 'quark') {
-        if (!cfg.quarkCookie.trim()) return { ok: false, message: '请填写夸克网盘 Cookie' };
-        const res = await cloudHttp('https://drive-pc.quark.cn/1/clouddrive/member?pr=ucpro&fr=pc', {
-            method: 'GET',
-            headers: { Cookie: cfg.quarkCookie.trim(), 'User-Agent': 'Mozilla/5.0', Referer: 'https://pan.quark.cn/' },
-            timeoutMs: 15000,
-        });
-        if (res.ok && res.body.includes('"code":0')) return { ok: true, message: '夸克网盘 Cookie 有效，支持完整分片同步' };
-        return { ok: false, message: `夸克网盘校验失败 (HTTP ${res.status})，请检查 Cookie 是否过期` };
-    }
-
-    if (cfg.provider === 'pan115') {
-        if (cfg.pan115Token.trim()) {
-            const res = await cloudHttp('https://proapi.115.com/open/user/info', {
-                method: 'GET',
-                headers: { Authorization: `Bearer ${cfg.pan115Token.trim()}` },
+        if (cfg.provider === 'huaweicloud-obs') {
+            const obsAk = cfg.obsAccessKey.trim();
+            const obsSk = cfg.obsSecretKey.trim();
+            if (!cfg.obsBucket.trim() || !obsAk || !obsSk) return { ok: false, message: '请填写 Bucket 与 AK/SK' };
+            const { url, canonicalResource } = buildObsUrl(cfg);
+            const date = new Date().toUTCString();
+            const sig = await hmacSha1Base64(obsSk, `HEAD\n\n\n${date}\n${canonicalResource}`);
+            const res = await cloudHttp(url, {
+                method: 'HEAD',
+                headers: { Date: date, Authorization: `OBS ${obsAk}:${sig}` },
                 timeoutMs: 15000,
             });
-            if (res.ok && res.body.includes('"state":true')) {
+            if (res.ok || res.status === 404) return { ok: true, message: `华为云 OBS 鉴权成功 (HTTP ${res.status})` };
+            return { ok: false, message: `华为云 OBS 连接失败: HTTP ${res.status} ${res.error || ''}`.trim() };
+        }
+
+        if (cfg.provider === 's3') {
+            if (!cfg.s3Endpoint.trim() || !cfg.s3Bucket.trim() || !cfg.s3AccessKey.trim() || !cfg.s3SecretKey.trim()) {
+                return { ok: false, message: '请填写 S3 Endpoint、Bucket、AK 与 SK' };
+            }
+            const res = await s3SignedRequest(cfg, 'HEAD', cfg.remotePath);
+            if (res.ok || res.status === 404) return { ok: true, message: `S3 兼容存储鉴权成功 (HTTP ${res.status})` };
+            return { ok: false, message: `S3 连接失败: HTTP ${res.status} ${res.error || ''}`.trim() };
+        }
+
+        if (cfg.provider === 'baidu') {
+            if (!cfg.baiduAccessToken.trim()) return { ok: false, message: '请填写百度网盘 AccessToken' };
+            const res = await cloudHttp(`https://pan.baidu.com/rest/2.0/xpan/nas?method=uinfo&access_token=${encodeURIComponent(cfg.baiduAccessToken.trim())}`, { method: 'GET', timeoutMs: 15000 });
+            if (res.ok && res.body.includes('baidu_name')) {
                 try {
-                    const j = JSON.parse(res.body) as { data?: { user_name?: string } };
-                    return { ok: true, message: `115 开放平台连接成功：${j.data?.user_name || '已授权'}` };
+                    const info = JSON.parse(res.body) as { baidu_name?: string; netdisk_name?: string };
+                    return { ok: true, message: `百度网盘连接成功：${info.netdisk_name || info.baidu_name || '已授权'}` };
                 } catch {
-                    return { ok: true, message: '115 开放平台 Token 有效' };
+                    return { ok: true, message: '百度网盘授权有效' };
                 }
             }
-            return { ok: false, message: `115 Token 校验失败: HTTP ${res.status}` };
+            return { ok: false, message: `百度网盘校验失败: HTTP ${res.status} ${res.error || ''}`.trim() };
         }
-        if (cfg.pan115Cookie.trim()) {
-            const res = await cloudHttp('https://my.115.com/?ct=guide&ac=status', {
+
+        if (cfg.provider === 'quark') {
+            if (!cfg.quarkCookie.trim()) return { ok: false, message: '请填写夸克网盘 Cookie' };
+            const res = await cloudHttp('https://drive-pc.quark.cn/1/clouddrive/member?pr=ucpro&fr=pc', {
                 method: 'GET',
-                headers: { Cookie: cfg.pan115Cookie.trim(), 'User-Agent': 'Mozilla/5.0' },
+                headers: { Cookie: cfg.quarkCookie.trim(), 'User-Agent': 'Mozilla/5.0', Referer: 'https://pan.quark.cn/' },
                 timeoutMs: 15000,
             });
-            if (res.ok) return { ok: true, message: '115 Cookie 有效（完整上传/下载请填开放平台 Token，或切到 Alist/OpenList WebDAV）' };
-            return { ok: false, message: `115 Cookie 校验失败: HTTP ${res.status}` };
+            if (res.ok && res.body.includes('"code":0')) return { ok: true, message: '夸克网盘 Cookie 有效，支持完整分片同步' };
+            return { ok: false, message: `夸克网盘校验失败 (HTTP ${res.status})，请检查 Cookie 是否过期` };
         }
-        return { ok: false, message: '请填写 115 开放平台 Token 或 Cookie' };
-    }
 
-    // LAN
-    const host = cfg.lanHost.trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '');
-    if (!host) return { ok: false, message: '请先填写局域网平板 IP 与端口（例如 192.168.1.10:18923）' };
-    const res = await cloudHttp(`http://${host}/folia-sync/ping`, { method: 'GET', timeoutMs: 8000 });
-    if (res.ok && res.body.includes('"Folia"')) return { ok: true, message: `局域网平板直连成功 (${host})` };
-    return { ok: false, message: `连接平板失败 (${host}): ${res.error || `HTTP ${res.status}`}` };
+        if (cfg.provider === 'pan115') {
+            if (cfg.pan115Token.trim()) {
+                const res = await cloudHttp('https://proapi.115.com/open/user/info', {
+                    method: 'GET',
+                    headers: { Authorization: `Bearer ${cfg.pan115Token.trim()}` },
+                    timeoutMs: 15000,
+                });
+                if (res.ok && res.body.includes('"state":true')) {
+                    try {
+                        const j = JSON.parse(res.body) as { data?: { user_name?: string } };
+                        return { ok: true, message: `115 开放平台连接成功：${j.data?.user_name || '已授权'}` };
+                    } catch {
+                        return { ok: true, message: '115 开放平台 Token 有效' };
+                    }
+                }
+                return { ok: false, message: `115 Token 校验失败: HTTP ${res.status}` };
+            }
+            if (cfg.pan115Cookie.trim()) {
+                const res = await cloudHttp('https://my.115.com/?ct=guide&ac=status', {
+                    method: 'GET',
+                    headers: { Cookie: cfg.pan115Cookie.trim(), 'User-Agent': 'Mozilla/5.0' },
+                    timeoutMs: 15000,
+                });
+                if (res.ok) return { ok: true, message: '115 Cookie 有效（完整上传/下载请填开放平台 Token，或切到 Alist/OpenList WebDAV）' };
+                return { ok: false, message: `115 Cookie 校验失败: HTTP ${res.status}` };
+            }
+            return { ok: false, message: '请填写 115 开放平台 Token 或 Cookie' };
+        }
+
+        // LAN
+        const host = cfg.lanHost.trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+        if (!host) return { ok: false, message: '请先填写局域网平板 IP 与端口（例如 192.168.1.10:18923）' };
+        const res = await cloudHttp(`http://${host}/folia-sync/ping`, { method: 'GET', timeoutMs: 8000 });
+        if (res.ok && res.body.includes('"Folia"')) return { ok: true, message: `局域网平板直连成功 (${host})` };
+        return { ok: false, message: `连接平板失败 (${host}): ${res.error || `HTTP ${res.status}`}` };
+    } catch (err) {
+        return { ok: false, message: `连接检测异常：${err instanceof Error ? err.message : String(err)}` };
+    }
 }
 
 // ---- 百度网盘真实分片上传 / 下载 ----
@@ -897,10 +906,12 @@ export async function uploadCloudSync(
         }
         const date = new Date().toUTCString();
         const ct = 'application/gzip';
-        const sig = await hmacSha1Base64(cfg.obsSecretKey, `PUT\n\n${ct}\n${date}\n${obsTarget.canonicalResource}`);
+        const obsAk = cfg.obsAccessKey.trim();
+        const obsSk = cfg.obsSecretKey.trim();
+        const sig = await hmacSha1Base64(obsSk, `PUT\n\n${ct}\n${date}\n${obsTarget.canonicalResource}`);
         const res = await cloudHttp(obsTarget.url, {
             method: 'PUT',
-            headers: { Date: date, 'Content-Type': ct, Authorization: `OBS ${cfg.obsAccessKey}:${sig}` },
+            headers: { Date: date, 'Content-Type': ct, Authorization: `OBS ${obsAk}:${sig}` },
             bodyBase64: bytesToBase64(gzBytes),
             timeoutMs: 180000,
         });
@@ -1009,17 +1020,19 @@ export async function downloadCloudSync(
             return { ok: false, message: `OBS 地址格式无效：${err instanceof Error ? err.message : String(err)}` };
         }
         const date = new Date().toUTCString();
-        const sig = await hmacSha1Base64(cfg.obsSecretKey, `GET\n\n\n${date}\n${obsTarget.canonicalResource}`);
+        const obsAk = cfg.obsAccessKey.trim();
+        const obsSk = cfg.obsSecretKey.trim();
+        const sig = await hmacSha1Base64(obsSk, `GET\n\n\n${date}\n${obsTarget.canonicalResource}`);
         let res = await cloudHttp(obsTarget.url, {
             method: 'GET',
-            headers: { Date: date, Authorization: `OBS ${cfg.obsAccessKey}:${sig}` },
+            headers: { Date: date, Authorization: `OBS ${obsAk}:${sig}` },
             responseType: 'base64',
             timeoutMs: 180000,
         });
         if (res.status === 404 && cfg.remotePath.endsWith('.gz')) {
             const leg = buildObsUrl(cfg, '/FoliaSync/folia-sync.json');
-            const sig2 = await hmacSha1Base64(cfg.obsSecretKey, `GET\n\n\n${date}\n${leg.canonicalResource}`);
-            res = await cloudHttp(leg.url, { method: 'GET', headers: { Date: date, Authorization: `OBS ${cfg.obsAccessKey}:${sig2}` }, responseType: 'base64', timeoutMs: 180000 });
+            const sig2 = await hmacSha1Base64(obsSk, `GET\n\n\n${date}\n${leg.canonicalResource}`);
+            res = await cloudHttp(leg.url, { method: 'GET', headers: { Date: date, Authorization: `OBS ${obsAk}:${sig2}` }, responseType: 'base64', timeoutMs: 180000 });
         }
         if (!res.ok) return { ok: false, message: `华为云 OBS 拉取失败: HTTP ${res.status} ${res.error || ''}`.trim() };
         const obsBytes = extractResponseBytes(res);

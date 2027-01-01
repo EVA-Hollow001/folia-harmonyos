@@ -136,28 +136,71 @@ export function useHifiPlaybackBridge({
         };
         void pollUsb();
         const timer = window.setInterval(() => { void pollUsb(); }, 3000);
+        const mobileOn = (window as unknown as {
+            foliaMobile?: { on?: (name: string, fn: (data?: unknown) => void) => () => void };
+        }).foliaMobile?.on;
+        const offAc = typeof mobileOn === 'function'
+            ? mobileOn('usb:acChanged', () => { void pollUsb(); })
+            : undefined;
         return () => {
             cancelled = true;
             window.clearInterval(timer);
+            if (typeof offAc === 'function') offAc();
         };
     }, []);
 
     // 鸿蒙 USB 独占与在线 Web Audio 路由共存：
     // 在线音源（QQ/LX/B站/网易云等）走 playbackRoute === 'web' (ohaudio)。若此时仍占着 AC 接口，
-    // 内核驱动无法挂载 W2-ACG 会导致声音从扬声器外放；播放 Web 曲目期间临时释放 AC，切回 HiFi 或停止后重新接管。
+    // 内核驱动无法挂载 W2-ACG 会导致声音从扬声器外放；播放/暂停 Web 曲目期间保持释放 AC（避免暂停/继续抖动），
+    // 切回 HiFi 或停止后重新接管。
     const acYieldedForWebRef = useRef(false);
     useEffect(() => {
         if (!isOhosUsbDacHost() || !usbDirectModeEnabled) {
             acYieldedForWebRef.current = false;
             return;
         }
-        const isWebPlaying = playbackRoute === 'web' && playerState === PlayerState.PLAYING;
-        if (isWebPlaying && !acYieldedForWebRef.current) {
+        const isWebSessionActive = playbackRoute === 'web'
+            && (playerState === PlayerState.PLAYING || playerState === PlayerState.PAUSED);
+        if (isWebSessionActive && !acYieldedForWebRef.current) {
             acYieldedForWebRef.current = true;
-            void invokeOhosUsbDac('usbDacClaimAudioControl', { claim: false, forWeb: true });
-        } else if (!isWebPlaying && acYieldedForWebRef.current) {
+            useUsbHwVolumeStore.getState().setUsbHwStatus({ active: false, acClaimed: false });
+            void invokeOhosUsbDac<{ ok?: boolean; acClaimed?: boolean }>('usbDacClaimAudioControl', { claim: false, forWeb: true })
+                .then((res) => {
+                    if (res) {
+                        useUsbHwVolumeStore.getState().setUsbHwStatus({
+                            active: false,
+                            acClaimed: Boolean(res.acClaimed),
+                        });
+                    }
+                });
+        } else if (!isWebSessionActive && acYieldedForWebRef.current) {
             acYieldedForWebRef.current = false;
-            void invokeOhosUsbDac('usbDacClaimAudioControl', { claim: true, forWeb: false });
+            void invokeOhosUsbDac<{ ok?: boolean; acClaimed?: boolean }>('usbDacClaimAudioControl', { claim: true, forWeb: false })
+                .then((res) => {
+                    if (res?.acClaimed) {
+                        void invokeOhosUsbDac<{
+                            status?: {
+                                open?: boolean;
+                                acClaimed?: boolean;
+                                hasFeatureUnit?: boolean;
+                                directModeEnabled?: boolean;
+                                deviceName?: string;
+                                volCurDb?: number;
+                                volCurRc?: number;
+                            };
+                        }>('usbDacList').then((listRes) => {
+                            const st = listRes?.status;
+                            if (!st) return;
+                            useUsbHwVolumeStore.getState().setUsbHwStatus({
+                                active: Boolean(st.open && st.acClaimed && st.hasFeatureUnit),
+                                acClaimed: Boolean(st.acClaimed),
+                                directModeEnabled: Boolean(st.directModeEnabled),
+                                deviceName: String(st.deviceName || ''),
+                                volCurDb: typeof st.volCurRc === 'number' && st.volCurRc >= 0 && typeof st.volCurDb === 'number' ? st.volCurDb : null,
+                            });
+                        });
+                    }
+                });
         }
     }, [playbackRoute, playerState, usbDirectModeEnabled]);
 
@@ -166,7 +209,7 @@ export function useHifiPlaybackBridge({
     const usbHwLastActiveRef = useRef(false);
     const usbHwLastMutedRef = useRef(isMuted);
     useEffect(() => {
-        if (!usbHwActive) {
+        if (!usbHwActive || playbackRoute !== 'hifi') {
             usbHwLastActiveRef.current = false;
             usbHwLastMutedRef.current = isMuted;
             return;
@@ -182,7 +225,7 @@ export function useHifiPlaybackBridge({
             void syncUsbHardwareVolumeNow(volume, isMuted);
         }, 40);
         return () => window.clearTimeout(t);
-    }, [isMuted, usbHwActive, volume]);
+    }, [isMuted, playbackRoute, usbHwActive, volume]);
 
     // 推送回调里用的最新版本；渲染期不写 ref，放进 effect。
     const latestRef = useRef({ handleNextTrack, playSong, t, loopFile });

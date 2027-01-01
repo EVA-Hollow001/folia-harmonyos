@@ -98,15 +98,19 @@ struct Index {
 
   private appendDebugLog(line: string): void {
     if (!this.debugLogPath || this.debugLogBytes > 256 * 1024) return;
+    let f: fs.File | null = null;
     try {
       const ts = new Date().toISOString().substring(11, 23);
       const entry = `[${ts}] ${line}\n`;
-      const f = fs.openSync(this.debugLogPath, fs.OpenMode.CREATE | fs.OpenMode.APPEND | fs.OpenMode.WRITE_ONLY);
+      f = fs.openSync(this.debugLogPath, fs.OpenMode.CREATE | fs.OpenMode.APPEND | fs.OpenMode.WRITE_ONLY);
       fs.writeSync(f.fd, entry);
-      fs.closeSync(f);
       this.debugLogBytes += entry.length;
     } catch {
       // ignore logging error
+    } finally {
+      if (f) {
+        try { fs.closeSync(f); } catch { /* ignore */ }
+      }
     }
   }
 
@@ -231,6 +235,9 @@ struct Index {
       this.appendDebugLog(`[FoliaLanSync] error: ${String(err)}`);
     } finally {
       this.lanSyncRunning = false;
+      if (this.pendingLanSyncUrl && this.webReady) {
+        void this.triggerPendingLanSync();
+      }
     }
   }
 
@@ -331,15 +338,34 @@ struct Index {
     return resp;
   }
 
+  private buildErrorResponse(code: number, reason: string, extraHeaders?: Array<Header>): WebResourceResponse {
+    const errResp = new WebResourceResponse();
+    errResp.setResponseData('');
+    errResp.setResponseMimeType('text/plain');
+    errResp.setResponseEncoding('utf-8');
+    errResp.setResponseCode(code);
+    errResp.setReasonMessage(reason);
+    const hdrs: Array<Header> = [
+      { headerKey: 'Content-Length', headerValue: '0' },
+      { headerKey: 'Access-Control-Allow-Origin', headerValue: '*' },
+    ];
+    if (extraHeaders) {
+      for (let i = 0; i < extraHeaders.length; i++) hdrs.push(extraHeaders[i]);
+    }
+    errResp.setResponseHeader(hdrs);
+    return errResp;
+  }
+
   private handleMobileMediaRequest(url: string, headers: Array<Header>): WebResourceResponse | null {
     if (!this.bridge) return null;
     const rawId = url.substring(MOBILE_MEDIA_PREFIX.length).split('?')[0].split('#')[0];
     const entry = this.bridge.media.getEntry(rawId);
-    if (!entry) return null;
+    if (!entry) return this.buildErrorResponse(404, 'Not Found');
 
     let start = 0;
     let end = entry.size > 0 ? entry.size - 1 : 0;
     let hasRange = false;
+    let invalidRange = false;
     for (let i = 0; i < headers.length; i++) {
       const h: Header = headers[i];
       if (h.headerKey.toLowerCase() === 'range' && h.headerValue.startsWith('bytes=')) {
@@ -348,21 +374,32 @@ struct Index {
         const startStr = (segs[0] ?? '').trim();
         const endStr = segs.length > 1 ? segs[1].trim() : '';
         hasRange = true;
-        if (entry.size <= 0) return null;
+        if (entry.size <= 0) {
+          invalidRange = true;
+          break;
+        }
         if (startStr.length === 0 && endStr.length > 0) {
           const suffix = parseInt(endStr, 10);
-          if (isNaN(suffix) || suffix <= 0) return null;
+          if (isNaN(suffix) || suffix <= 0) {
+            invalidRange = true;
+            break;
+          }
           start = Math.max(0, entry.size - suffix);
           end = entry.size - 1;
         } else {
           const parsedStart = parseInt(startStr, 10);
-          if (isNaN(parsedStart) || parsedStart < 0 || parsedStart >= entry.size) return null;
+          if (isNaN(parsedStart) || parsedStart < 0 || parsedStart >= entry.size) {
+            invalidRange = true;
+            break;
+          }
           start = parsedStart;
           if (endStr.length > 0) {
             const parsedEnd = parseInt(endStr, 10);
-            if (!isNaN(parsedEnd) && parsedEnd >= start) {
-              end = Math.min(parsedEnd, entry.size - 1);
+            if (isNaN(parsedEnd) || parsedEnd < start) {
+              invalidRange = true;
+              break;
             }
+            end = Math.min(parsedEnd, entry.size - 1);
           } else {
             end = Math.min(start + 2 * 1024 * 1024 - 1, entry.size - 1);
           }
@@ -371,8 +408,15 @@ struct Index {
       }
     }
 
+    if (invalidRange) {
+      return this.buildErrorResponse(416, 'Range Not Satisfiable', [
+        { headerKey: 'Accept-Ranges', headerValue: 'bytes' },
+        { headerKey: 'Content-Range', headerValue: `bytes */${entry.size}` },
+      ]);
+    }
+
     const buf = this.bridge.media.readRange(rawId, start, end);
-    if (!buf) return null;
+    if (!buf) return this.buildErrorResponse(404, 'Not Found');
     const resp = new WebResourceResponse();
     resp.setResponseData(buf);
     resp.setResponseMimeType(entry.mimeType);
@@ -413,7 +457,7 @@ struct Index {
         ]);
         return resp;
       }
-      return null;
+      return this.buildErrorResponse(404, 'Not Found');
     }
     if (url.startsWith(MOBILE_MODS_PREFIX) && this.bridge) {
       const rest = url.substring(MOBILE_MODS_PREFIX.length).split('?')[0].split('#')[0];
@@ -499,24 +543,26 @@ struct Index {
     }
   }
 
-  private isHighRiskPublicAuthHost(rawUrl: string): boolean {
+  private isTrustedLocalOrPrivateHost(rawUrl: string): boolean {
     if (!rawUrl) return false;
     const m = /^https?:\/\/([^/:?#]+)/i.exec(rawUrl.trim());
     if (!m) return false;
     const host = m[1].toLowerCase().replace(/^\[|\]$/g, '');
-    const suffixes: string[] = [
-      'qq.com', 'weixin.qq.com', 'bilibili.com', 'bilivideo.com',
-      'google.com', 'googleapis.com', 'youtube.com', 'youtu.be',
-      'github.com', 'githubusercontent.com', 'baidu.com', 'baidupcs.com',
-      'quark.cn', '115.com', 'myhuaweicloud.com', 'music.163.com',
-      '126.net', 'kugou.com', 'kuwo.cn', 'spotify.com', 'apple.com',
-    ];
-    for (let i = 0; i < suffixes.length; i++) {
-      const s = suffixes[i];
-      if (host === s || host.endsWith('.' + s)) {
-        return true;
-      }
-    }
+    if (host === 'localhost' || host === '::1' || host === 'folia.local') return true;
+    if (host === 'eva-01.cn' || host.endsWith('.eva-01.cn')) return true;
+    if (host.endsWith('.local') || host.endsWith('.lan') || host.endsWith('.home')) return true;
+    const ip = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+    if (!ip) return false;
+    const a = parseInt(ip[1], 10);
+    const b = parseInt(ip[2], 10);
+    const c = parseInt(ip[3], 10);
+    const d = parseInt(ip[4], 10);
+    if (a > 255 || b > 255 || c > 255 || d > 255) return false;
+    if (a === 127 || a === 10) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
     return false;
   }
 
@@ -577,10 +623,14 @@ struct Index {
                   }
                   if (name === 'backPress') {
                     if (arr && arr.length > 0) {
+                      var handled = false;
                       arr.forEach(function(fn) {
-                        try { fn(data); } catch (e) {}
+                        try {
+                          var ret = fn(data);
+                          if (ret !== false) handled = true;
+                        } catch (e) {}
                       });
-                      return;
+                      if (handled) return;
                     }
                     window.foliaMobile.moveToBackground();
                     return;
@@ -643,7 +693,8 @@ struct Index {
 
                 function mobileHttpFetch(req) {
                   var payload = Object.assign({}, req || {});
-                  var bodyB64 = (typeof payload.bodyBase64 === 'string') ? payload.bodyBase64 : '';
+                  var bodyB64 = (typeof payload.bodyBase64 === 'string') ? payload.bodyBase64.replace(/\\s+/g, '') : '';
+                  payload.bodyBase64 = bodyB64;
                   var stagePromise = Promise.resolve();
                   if (bodyB64.length > 512 * 1024) {
                     var uploadId = 'up_' + Date.now() + '_' + (++seq);
@@ -1011,6 +1062,12 @@ struct Index {
                       var method = (init && init.method)
                         ? String(init.method).toUpperCase()
                         : ((input && typeof input === 'object' && input.method) ? String(input.method).toUpperCase() : 'GET');
+                      var signal = (init && init.signal) || (input && typeof input === 'object' ? input.signal : null);
+                      if (signal && signal.aborted) {
+                        var abortErr = new Error('The operation was aborted.');
+                        abortErr.name = 'AbortError';
+                        return Promise.reject(abortErr);
+                      }
                       var serialized = serializeFetchBody(init);
                       var reqObj = {
                         url: target,
@@ -1021,9 +1078,9 @@ struct Index {
                       };
                       if (serialized.bodyBase64) reqObj.bodyBase64 = serialized.bodyBase64;
                       return window.foliaMobile.httpFetch(reqObj).then(function(res) {
-                        if (!res || res.status === 0) return new Response('Relay network error', { status: 502 });
+                        if (!res || res.status < 200 || res.status > 599) return new Response('Relay network error', { status: 502 });
                         var status = res.status;
-                        var body = (status === 204 || status === 304)
+                        var body = (status === 204 || status === 205 || status === 304)
                           ? null
                           : (res.isBase64 ? decodeBase64ToBytes(res.body || '') : (res.body || ''));
                         return new Response(body, {
@@ -1046,6 +1103,8 @@ struct Index {
                       return origFetch(input, init);
                     }
                     return origFetch(input, init).catch(function(err) {
+                      var signal = (init && init.signal) || (input && typeof input === 'object' ? input.signal : null);
+                      if (signal && signal.aborted) throw err;
                       var method = (init && init.method)
                         ? String(init.method).toUpperCase()
                         : ((input && typeof input === 'object' && input.method) ? String(input.method).toUpperCase() : 'GET');
@@ -1060,9 +1119,9 @@ struct Index {
                       };
                       if (serialized.bodyBase64) reqObj.bodyBase64 = serialized.bodyBase64;
                       return window.foliaMobile.httpFetch(reqObj).then(function(res) {
-                        if (!res || res.status === 0) throw err;
+                        if (!res || res.status < 200 || res.status > 599) throw err;
                         var status = res.status;
-                        var body = (status === 204 || status === 304)
+                        var body = (status === 204 || status === 205 || status === 304)
                           ? null
                           : (res.isBase64 ? decodeBase64ToBytes(res.body || '') : (res.body || ''));
                         return new Response(body, {
@@ -1138,16 +1197,29 @@ struct Index {
                       if (!shell) return;
                       var bg = (modPage ? getComputedStyle(modPage).backgroundColor : '') || getComputedStyle(shell).getPropertyValue('--bg-color').trim() || getComputedStyle(shell).backgroundColor;
                       if (bg && bg !== 'rgba(0, 0, 0, 0)' && bg !== 'transparent' && bg !== lastSyncedBg) {
-                        lastSyncedBg = bg;
-                        document.documentElement.style.setProperty('--folia-root-bg', bg);
+                        var toHex = function(n) { var h = Math.max(0, Math.min(255, Math.round(Number(n)))).toString(16); return h.length === 1 ? '0' + h : h; };
                         var hexBg = bg;
-                        var mRgb = /^rgba?\\(\\s*(\\d+)\\s*,\\s*(\\d+)\\s*,\\s*(\\d+)/i.exec(bg);
+                        var mRgb = /^rgba?\\(\\s*(\\d+(?:\\.\\d+)?)\\s*[, ]\\s*(\\d+(?:\\.\\d+)?)\\s*[, ]\\s*(\\d+(?:\\.\\d+)?)(?:\\s*[,/]\\s*([0-9.]+%?))?\\s*\\)$/i.exec(bg);
+                        var mSrgb = /^color\\(\\s*srgb\\s+([0-9.]+)\\s+([0-9.]+)\\s+([0-9.]+)(?:\\s*\\/\\s*([0-9.]+%?))?\\s*\\)$/i.exec(bg);
                         if (mRgb) {
-                          var toHex = function(n) { var h = Math.max(0, Math.min(255, Number(n))).toString(16); return h.length === 1 ? '0' + h : h; };
+                          if (mRgb[4] !== undefined) {
+                            var aRgb = mRgb[4].endsWith('%') ? (parseFloat(mRgb[4]) / 100) : parseFloat(mRgb[4]);
+                            if (!isNaN(aRgb) && aRgb < 0.85) return;
+                          }
                           hexBg = '#' + toHex(mRgb[1]) + toHex(mRgb[2]) + toHex(mRgb[3]);
+                        } else if (mSrgb) {
+                          if (mSrgb[4] !== undefined) {
+                            var aSrgb = mSrgb[4].endsWith('%') ? (parseFloat(mSrgb[4]) / 100) : parseFloat(mSrgb[4]);
+                            if (!isNaN(aSrgb) && aSrgb < 0.85) return;
+                          }
+                          hexBg = '#' + toHex(parseFloat(mSrgb[1]) * 255) + toHex(parseFloat(mSrgb[2]) * 255) + toHex(parseFloat(mSrgb[3]) * 255);
                         }
-                        if (/^#[0-9a-fA-F]{3,8}$/.test(hexBg) && window.foliaMobile && typeof window.foliaMobile.setWindowGlassConfig === 'function') {
-                          window.foliaMobile.setWindowGlassConfig({ themeBg: hexBg }).catch(function() {});
+                        if (/^#[0-9a-fA-F]{3,8}$/.test(hexBg)) {
+                          lastSyncedBg = bg;
+                          document.documentElement.style.setProperty('--folia-root-bg', bg);
+                          if (window.foliaMobile && typeof window.foliaMobile.setWindowGlassConfig === 'function') {
+                            window.foliaMobile.setWindowGlassConfig({ themeBg: hexBg }).catch(function() {});
+                          }
                         }
                       }
                     } catch (e) {}
@@ -1207,13 +1279,17 @@ struct Index {
         })
         .onSslErrorEvent((event) => {
           if (event && event.handler) {
-            if (this.isHighRiskPublicAuthHost(event.url ?? '')) {
-              console.warn(`[FoliaSSL] rejected untrusted cert on public auth host: ${event.url ?? ''}`);
-              event.handler.handleCancel();
-            } else {
+            if (this.isTrustedLocalOrPrivateHost(event.url ?? '')) {
               event.handler.handleConfirm();
+            } else {
+              console.warn(`[FoliaSSL] rejected untrusted cert on external host: ${event.url ?? ''}`);
+              event.handler.handleCancel();
             }
           }
+        })
+        .onPageBegin(() => {
+          this.webReady = false;
+          this.castVisible = false;
         })
         .onPageEnd(() => {
           this.webReady = true;
@@ -1287,16 +1363,25 @@ struct Index {
         return true;
       }
       if (code === 22) {
-        this.bridge.usbDac.emitExternalKey('toggle-mute', 'arkui-key', code);
+        if (this.bridge.usbDac.isDirectAudioActive()) {
+          this.bridge.usbDac.emitExternalKey('toggle-mute', 'arkui-key', code);
+          return true;
+        }
         return false;
       }
-      if (code === 16 && this.bridge.usbDac.isOpen()) {
-        this.bridge.usbDac.emitExternalKey('volume-up', 'arkui-key', code);
-        return true;
+      if (code === 16) {
+        if (this.bridge.usbDac.isDirectAudioActive()) {
+          this.bridge.usbDac.emitExternalKey('volume-up', 'arkui-key', code);
+          return true;
+        }
+        return false;
       }
-      if (code === 17 && this.bridge.usbDac.isOpen()) {
-        this.bridge.usbDac.emitExternalKey('volume-down', 'arkui-key', code);
-        return true;
+      if (code === 17) {
+        if (this.bridge.usbDac.isDirectAudioActive()) {
+          this.bridge.usbDac.emitExternalKey('volume-down', 'arkui-key', code);
+          return true;
+        }
+        return false;
       }
       return false;
     })

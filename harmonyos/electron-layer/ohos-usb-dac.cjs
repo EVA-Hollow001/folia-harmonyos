@@ -93,6 +93,15 @@ function mainWindow() {
   return wins[0] || null;
 }
 
+function pickPreferredDevice(devices, predicate) {
+  const list = Array.isArray(devices) ? devices : [];
+  if (preferredDeviceName) {
+    const exact = list.find((d) => d && d.deviceName === preferredDeviceName && predicate(d));
+    if (exact) return exact;
+  }
+  return list.find((d) => d && predicate(d)) || null;
+}
+
 function dispatchHidAction(evt) {
   if (!evt || !evt.action) return { ok: false };
   const action = String(evt.action);
@@ -121,7 +130,7 @@ function dispatchHidAction(evt) {
       const isVolAction = (action === 'volume-up' || action === 'volume-down') && typeof res.volume === 'number';
       if (!isMuteAction && !isVolAction) return;
       const muted = Boolean(res.muted);
-      const pct = muted && isMuteAction ? 0 : Math.round((typeof res.volume === 'number' ? res.volume : 1) * 100);
+      const pct = Math.max(0, Math.min(100, Math.round((typeof res.volume === 'number' ? res.volume : 1) * 100)));
       let hwOk = false;
       const m = loadNative();
       if (m && typeof m.setHardwareVolume === 'function') {
@@ -131,10 +140,9 @@ function dispatchHidAction(evt) {
           hasFU = Boolean(st && st.hasFeatureUnit);
         }
         if (hasFU) {
-          const r = m.setHardwareVolume(pct, muted);
-          const parsed = parseJson(r, { ok: false });
+          const parsed = setHardwareVolume(pct, muted);
           hwOk = Boolean(parsed && parsed.ok);
-          if (hwOk) console.info('[ohos-usb-hid] syncHwVolume -> ' + r);
+          if (hwOk) console.info('[ohos-usb-hid] syncHwVolume -> ' + JSON.stringify(parsed));
         }
       }
       // 在 ohaudio 共享/系统音频模式下（acClaimed=false），实时把 W2 物理音量键同步至活跃 libmpv 输出响度
@@ -226,7 +234,7 @@ function claimAudioControl(claim, opts) {
   return res;
 }
 
-function syncCurrentAppVolumeToHw() {
+function syncCurrentAppVolumeToHw(overrideMuted) {
   try {
     const win = mainWindow();
     if (!win || !win.webContents || win.webContents.isDestroyed()) return;
@@ -239,8 +247,9 @@ function syncCurrentAppVolumeToHw() {
     })()`, true).then((v) => {
       if (v && typeof v.volume === 'number' && Number.isFinite(v.volume)) {
         const pct = Math.max(0, Math.min(100, Math.round(v.volume * 100)));
-        const r = setHardwareVolume(pct, Boolean(v.muted));
-        console.info('[ohos-usb-dac] syncCurrentAppVolumeToHw(' + pct + '%, muted=' + Boolean(v.muted) + ') -> ' + JSON.stringify(r));
+        const muted = typeof overrideMuted === 'boolean' ? overrideMuted : Boolean(v.muted);
+        const r = setHardwareVolume(pct, muted);
+        console.info('[ohos-usb-dac] syncCurrentAppVolumeToHw(' + pct + '%, muted=' + muted + ') -> ' + JSON.stringify(r));
       }
     }).catch(() => {});
   } catch (_) {}
@@ -277,9 +286,9 @@ function autoPromptIfNeeded() {
     for (const k of Array.from(autoPromptedDevices)) {
       if (!present.has(k)) autoPromptedDevices.delete(k);
     }
-    const permDev = devices.find((d) => d && d.hasPermission && (d.hasHid || directModeEnabled));
+    const permDev = pickPreferredDevice(devices, (d) => d.hasPermission && (d.hasHid || directModeEnabled));
     if (permDev) return false;
-    const unauthDev = devices.find((d) => d && !d.hasPermission && (d.hasHid || directModeEnabled));
+    const unauthDev = pickPreferredDevice(devices, (d) => !d.hasPermission && (d.hasHid || directModeEnabled));
     if (!unauthDev) return false;
     return autoPromptForDevice(unauthDev.deviceName, unauthDev.productName || '');
   } catch (e) {
@@ -322,11 +331,11 @@ function autoAttachAuthorizedHid() {
     }
     const cur = getStatus();
     // 优先挂载已获得系统授权且包含 HID 接口的 USB 声卡（或用户开启直通时已授权的任意 USB DAC）
-    const permDev = devices.find((d) => d && d.hasPermission && (d.hasHid || directModeEnabled));
+    const permDev = pickPreferredDevice(devices, (d) => d.hasPermission && (d.hasHid || directModeEnabled));
     if (!permDev) {
       lastAttachAttempt = { deviceName: '', at: 0, failCount: 0 };
       // 鸿蒙重装/重插后会重置 HasRight；检测到未授权声卡时自动拉起一次系统「允许访问此设备」弹窗
-      const unauthDev = devices.find((d) => d && !d.hasPermission && (d.hasHid || directModeEnabled));
+      const unauthDev = pickPreferredDevice(devices, (d) => !d.hasPermission && (d.hasHid || directModeEnabled));
       if (unauthDev) {
         autoPromptForDevice(unauthDev.deviceName, unauthDev.productName || '');
       }
@@ -350,8 +359,7 @@ function autoAttachAuthorizedHid() {
         console.info('[ohos-usb-hid] auto-attach retry backoff #' + lastAttachAttempt.failCount + ' for ' + permDev.deviceName + ': hidClaimed=' + Boolean(res && res.hidClaimed));
       }
     } else if (directModeEnabled && !acYieldedForWeb && cur.open && !cur.acClaimed) {
-      const cr = claimAudioControl(true);
-      if (cr && cr.acClaimed) syncCurrentAppVolumeToHw();
+      claimAudioControl(true);
     }
   } catch (e) {
     console.warn('[ohos-usb-hid] autoAttach err: ' + String(e));
@@ -475,11 +483,11 @@ function ensureOpen(deviceName) {
   const raw = m.openExclusiveDevice(String(target), (jsonStr) => {
     const evt = parseJson(jsonStr, null);
     if (evt) dispatchHidAction(evt);
-  }, Boolean(directModeEnabled));
+  }, Boolean(directModeEnabled && !acYieldedForWeb));
   const res = parseJson(raw, { ok: false });
   if (res && res.ok) {
     lastOpenInfo = (res.alreadyOpen && lastOpenInfo) ? Object.assign({}, lastOpenInfo, res) : res;
-    if (directModeEnabled && res.acClaimed) {
+    if (directModeEnabled && !acYieldedForWeb && res.acClaimed) {
       syncCurrentAppVolumeToHw();
     }
   }
@@ -600,6 +608,11 @@ async function setDirectEnabled(enabled, deviceName) {
     savePrefs();
     directStop();
     stopDirectStream();
+    for (let waited = 0; waited < 250; waited += 25) {
+      const ds = getDirectStatus();
+      if (!ds || (!ds.asClaimed && ds.state !== 'playing' && ds.state !== 'starting')) break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
     claimAudioControl(false);
     if (typeof global.__ohosHifiOnDirectModeChanged === 'function') {
       try { global.__ohosHifiOnDirectModeChanged(false); } catch (_) {}
@@ -616,10 +629,13 @@ async function setDirectEnabled(enabled, deviceName) {
   acYieldedForWeb = false;
   directModeEnabled = true;
   savePrefs();
-  const cr = claimAudioControl(true);
-  if (cr && cr.acClaimed) {
-    syncCurrentAppVolumeToHw();
+  const opened = ensureOpen(preferredDeviceName || perm.deviceName);
+  if (!opened || !opened.ok) {
+    directModeEnabled = false;
+    savePrefs();
+    return { ok: false, directModeEnabled: false, permission: perm, error: (opened && opened.error) || '打开 USB 声卡独占句柄失败' };
   }
+  const cr = claimAudioControl(true);
   if (typeof global.__ohosHifiOnDirectModeChanged === 'function') {
     try { global.__ohosHifiOnDirectModeChanged(true); } catch (_) {}
   }
@@ -664,6 +680,7 @@ const exportedApi = {
   getStatus,
   claimAudioControl,
   setHardwareVolume,
+  syncCurrentAppVolumeToHw,
   getLastHwVolPct: () => lastHwVolPct,
   dispatchHidAction,
   installMediaKeyFallback,

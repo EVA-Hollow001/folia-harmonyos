@@ -30,6 +30,9 @@ export const useUsbHwVolumeStore = create<UsbHwVolumeState>((set) => ({
         const nextActive = partial.active ?? prev.active;
         const nextDev = partial.deviceName ?? prev.deviceName;
         const nextDb = partial.volCurDb !== undefined ? partial.volCurDb : prev.volCurDb;
+        if (!nextActive && prev.active) {
+            clearUsbHwVolDedup();
+        }
         if (
             nextActive === prev.active
             && nextAcClaimed === prev.acClaimed
@@ -78,11 +81,58 @@ export const isOhosUsbDacHost = (): boolean => {
     );
 };
 
+let lastSentUsbHwKey = '';
+let previewTimer: number | undefined = undefined;
+let pendingPreview: { pct: number; muted: boolean } | null = null;
+
+const clearUsbHwVolDedup = () => {
+    lastSentUsbHwKey = '';
+    pendingPreview = null;
+    if (previewTimer !== undefined) {
+        window.clearTimeout(previewTimer);
+        previewTimer = undefined;
+    }
+};
+
+export const noteExternalUsbHwVolume = (volume01: number, muted: boolean): void => {
+    const pct = Math.max(0, Math.min(100, Math.round((Number.isFinite(volume01) ? volume01 : 1) * 100)));
+    lastSentUsbHwKey = `${pct}:${muted ? 1 : 0}`;
+};
+
+export const previewUsbHardwareVolume = (volume01: number, muted: boolean): void => {
+    if (typeof window === 'undefined') return;
+    const pct = Math.max(0, Math.min(100, Math.round((Number.isFinite(volume01) ? volume01 : 1) * 100)));
+    const key = `${pct}:${muted ? 1 : 0}`;
+    if (key === lastSentUsbHwKey) return;
+    pendingPreview = { pct, muted: Boolean(muted) };
+    if (previewTimer !== undefined) return;
+    previewTimer = window.setTimeout(() => {
+        previewTimer = undefined;
+        const next = pendingPreview;
+        pendingPreview = null;
+        if (!next) return;
+        const nextKey = `${next.pct}:${next.muted ? 1 : 0}`;
+        if (nextKey === lastSentUsbHwKey) return;
+        lastSentUsbHwKey = nextKey;
+        void invokeOhosUsbDac<{ ok?: boolean }>('usbDacSetHardwareVolume', {
+            percent: next.pct,
+            muted: next.muted,
+        });
+    }, 40);
+};
+
 export const syncUsbHardwareVolumeNow = async (volume01: number, muted: boolean): Promise<boolean> => {
     const pct = Math.max(0, Math.min(100, Math.round((Number.isFinite(volume01) ? volume01 : 1) * 100)));
+    const key = `${pct}:${muted ? 1 : 0}`;
+    if (key === lastSentUsbHwKey) return true;
+    lastSentUsbHwKey = key;
     const res = await invokeOhosUsbDac<{ ok?: boolean }>('usbDacSetHardwareVolume', {
         percent: pct,
         muted: Boolean(muted),
     });
-    return Boolean(res && res.ok);
+    if (!res || !res.ok) {
+        if (lastSentUsbHwKey === key) lastSentUsbHwKey = '';
+        return false;
+    }
+    return true;
 };
