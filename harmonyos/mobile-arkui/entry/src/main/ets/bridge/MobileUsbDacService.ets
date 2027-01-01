@@ -140,6 +140,16 @@ interface RawNativeStatus {
   activeBitDepth?: number;
   isoFramesSent?: number;
   isoUnderruns?: number;
+  sysVolLoaded?: boolean;
+  sysVolRegistered?: boolean;
+  sysVolInitRc?: number;
+  sysVolRegRc?: number;
+  sysVolLevel?: number;
+  sysVolMax?: number;
+  sysVolPercent?: number;
+  sysVolMuted?: boolean;
+  sysVolCbCount?: number;
+  sysVolApplyCount?: number;
 }
 
 interface RawHidEventPayload {
@@ -147,6 +157,13 @@ interface RawHidEventPayload {
   usage?: number;
   rawHex?: string;
   deviceName?: string;
+  percent?: number;
+  muted?: boolean;
+  level?: number;
+  max?: number;
+  dbVal?: number;
+  ok?: boolean;
+  source?: string;
 }
 
 interface RawPermResult {
@@ -186,6 +203,7 @@ export class MobileUsbDacService {
   private autoPromptInFlight: boolean = false;
   private acYieldedForWeb: boolean = false;
   private cachedAcClaimed: boolean = false;
+  private cachedSysVolLoaded: boolean = false;
   private onDirectModeChanged: ((enabled: boolean) => void) | null = null;
 
   constructor(emit: (event: string, dataJson: string) => void, onDebugLog?: (line: string) => void) {
@@ -262,6 +280,7 @@ export class MobileUsbDacService {
     try {
       const st = JSON.parse(foliaNative.usbGetStatus()) as RawNativeStatus;
       this.cachedAcClaimed = st.acClaimed === true;
+      this.cachedSysVolLoaded = st.sysVolLoaded === true;
       return st.open === true;
     } catch {
       return false;
@@ -272,15 +291,21 @@ export class MobileUsbDacService {
     try {
       const st = JSON.parse(foliaNative.usbGetStatus()) as RawNativeStatus;
       this.cachedAcClaimed = st.acClaimed === true;
+      this.cachedSysVolLoaded = st.sysVolLoaded === true;
       return this.cachedAcClaimed;
     } catch {
       this.cachedAcClaimed = false;
+      this.cachedSysVolLoaded = false;
       return false;
     }
   }
 
   isDirectAudioActive(): boolean {
     return this.directModeEnabled && !this.acYieldedForWeb && this.openDeviceName.length > 0 && this.cachedAcClaimed;
+  }
+
+  isSysVolActive(): boolean {
+    return this.isDirectAudioActive() && this.cachedSysVolLoaded;
   }
 
   private pickPreferredDevice(devices: UsbAudioDeviceInfo[], requirePermission: boolean, requireHidOrDirect: boolean): UsbAudioDeviceInfo | null {
@@ -428,6 +453,20 @@ export class MobileUsbDacService {
       const ev = JSON.parse(eventJson) as RawHidEventPayload;
       const action = String(ev.action ?? '').trim();
       if (!action) return;
+      if (action === 'sys-volume') {
+        const pct = Math.max(0, Math.min(100, Math.round(typeof ev.percent === 'number' ? ev.percent : 100)));
+        const muted = ev.muted === true;
+        const level = typeof ev.level === 'number' ? ev.level : -1;
+        const max = typeof ev.max === 'number' ? ev.max : 15;
+        this.log(`sys-volume -> DAC ${pct}% muted=${String(muted)} level=${level}/${max} ok=${String(ev.ok === true)} db=${String(ev.dbVal ?? 0)}`);
+        this.emit('usb:sysVol', JSON.stringify({
+          'percent': pct,
+          'muted': muted,
+          'level': level,
+          'max': max,
+        }));
+        return;
+      }
       const full: UsbLastHidEvent = {
         action,
         usage: typeof ev.usage === 'number' ? ev.usage : 0,
@@ -724,6 +763,7 @@ export class MobileUsbDacService {
     try { st = JSON.parse(foliaNative.usbGetStatus()) as RawNativeStatus; } catch { /* ignore */ }
     try { probe = JSON.parse(foliaNative.usbProbeFf()) as RawNativeProbeResult; } catch { /* ignore */ }
     this.cachedAcClaimed = st.acClaimed === true;
+    this.cachedSysVolLoaded = st.sysVolLoaded === true;
     const direct = this.getDirectStatus();
     return {
       'directModeEnabled': this.directModeEnabled,
@@ -741,6 +781,14 @@ export class MobileUsbDacService {
       'volMaxDb': Number(st.volMaxDb ?? 0),
       'volCurDb': Number(st.volCurDb ?? 0),
       'volCurRc': Number(st.volCurRc ?? -999),
+      'sysVolLoaded': st.sysVolLoaded === true,
+      'sysVolRegistered': st.sysVolRegistered === true,
+      'sysVolLevel': Number(st.sysVolLevel ?? -1),
+      'sysVolMax': Number(st.sysVolMax ?? 15),
+      'sysVolPercent': Number(st.sysVolPercent ?? -1),
+      'sysVolMuted': st.sysVolMuted === true,
+      'sysVolCbCount': Number(st.sysVolCbCount ?? 0),
+      'sysVolApplyCount': Number(st.sysVolApplyCount ?? 0),
       'hidClaimed': st.hidClaimed === true,
       'hidEndpoint': Number(st.hidEndpoint ?? 0),
       'hidUsageCount': Number(st.hidUsageCount ?? 0),

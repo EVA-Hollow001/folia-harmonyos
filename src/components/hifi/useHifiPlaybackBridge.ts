@@ -209,7 +209,7 @@ export function useHifiPlaybackBridge({
     const usbHwLastActiveRef = useRef(false);
     const usbHwLastMutedRef = useRef(isMuted);
     useEffect(() => {
-        if (!usbHwActive || playbackRoute !== 'hifi') {
+        if (!usbHwActive) {
             usbHwLastActiveRef.current = false;
             usbHwLastMutedRef.current = isMuted;
             return;

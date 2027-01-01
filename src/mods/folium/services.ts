@@ -52,6 +52,8 @@ export interface FoliumHostActions {
     /** Already clamped to 0–1 by the service. */
     setVolume: (volume: number) => void;
     setMuted: (muted: boolean) => void;
+    /** Optional hook to suppress echo writes when hardware volume changed externally (e.g. OH_AudioVolumeManager). */
+    noteExternalHardwareVolume?: (volume: number, muted: boolean) => void;
     getLoopMode: () => FoliumLoopMode;
     setLoopMode: (mode: FoliumLoopMode) => void;
     /** `offset` is a whole number or undefined (centre on the displayed song); `limit` is 1–500. */
@@ -118,6 +120,20 @@ const installNativeHidBridge = (actions: FoliumHostActions | null) => {
                 if (action === 'previous') {
                     actions.previous();
                     return { ok: true, action };
+                }
+                if (action === 'sys-volume') {
+                    const rawVol = meta && typeof meta.volume === 'number' && Number.isFinite(meta.volume)
+                        ? meta.volume
+                        : (meta && typeof meta.percent === 'number' && Number.isFinite(meta.percent) ? meta.percent / 100 : null);
+                    if (rawVol === null) {
+                        return { ok: false, action, error: 'missing-volume' };
+                    }
+                    const nextVol = Math.max(0, Math.min(1, Math.round(rawVol * 100) / 100));
+                    const nextMuted = meta && typeof meta.muted === 'boolean' ? meta.muted : nextVol <= 0;
+                    actions.noteExternalHardwareVolume?.(nextVol, nextMuted);
+                    actions.setVolume(nextVol);
+                    actions.setMuted(nextMuted);
+                    return { ok: true, action, volume: nextVol, muted: nextMuted };
                 }
                 if (action === 'toggle-mute') {
                     const cur = actions.getVolume();

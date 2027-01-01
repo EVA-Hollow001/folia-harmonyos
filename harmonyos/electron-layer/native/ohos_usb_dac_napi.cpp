@@ -1935,6 +1935,271 @@ bool ApplyHwVolumeLocked(int percent, bool hasMutedArg, bool muted, int& rcMaste
     return hasMutedArg && rcMuteOut >= 0;
 }
 
+// ---- HarmonyOS OH_AudioVolumeManager system media volume monitor (zero link-time dep) ----
+constexpr int32_t kOhosUsageMusic = 1; // AUDIOSTREAM_USAGE_MUSIC
+
+struct SysVolMonitor {
+    using FnGetAudioVolMgr = int32_t (*)(void**);
+    using FnGetVolByUsage = int32_t (*)(void*, int32_t, int32_t*);
+    using FnIsMuteByUsage = int32_t (*)(void*, int32_t, bool*);
+    using FnOnStreamVolCb = void (*)(void*, int32_t, int32_t, bool);
+    using FnRegStreamVolCb = int32_t (*)(void*, int32_t, FnOnStreamVolCb, void*);
+    using FnUnregStreamVolCb = int32_t (*)(void*, FnOnStreamVolCb);
+
+    std::mutex mu;
+    std::condition_variable cv;
+    void* lib = nullptr;
+    void* mgr = nullptr;
+    FnGetAudioVolMgr getMgr = nullptr;
+    FnGetVolByUsage getMin = nullptr;
+    FnGetVolByUsage getMax = nullptr;
+    FnGetVolByUsage getVol = nullptr;
+    FnIsMuteByUsage isMute = nullptr;
+    FnRegStreamVolCb regCb = nullptr;
+    FnUnregStreamVolCb unregCb = nullptr;
+
+    std::atomic<bool> initTried{false};
+    std::atomic<bool> loaded{false};
+    std::atomic<bool> registered{false};
+    std::atomic<bool> started{false};
+    std::atomic<bool> stop{false};
+    std::atomic<int32_t> initRc{-999};
+    std::atomic<int32_t> regRc{-999};
+    std::atomic<int> lastLevel{-1};
+    std::atomic<int> lastMin{0};
+    std::atomic<int> lastMax{15};
+    std::atomic<bool> lastMuted{false};
+    std::atomic<int> lastPercent{-1};
+    std::atomic<uint64_t> cbCount{0};
+    std::atomic<uint64_t> applyCount{0};
+
+    uint64_t pendingSeq = 0;
+    int pendingLevel = -1;
+    bool hasPending = false;
+    std::thread worker;
+};
+
+SysVolMonitor g_sysVol;
+
+void OnSysStreamVolumeChange(void*, int32_t usage, int32_t volumeLevel, bool) {
+    if (usage != kOhosUsageMusic && usage != 0) return;
+    g_sysVol.cbCount.fetch_add(1);
+    {
+        std::lock_guard<std::mutex> lk(g_sysVol.mu);
+        g_sysVol.pendingLevel = volumeLevel;
+        g_sysVol.hasPending = true;
+        g_sysVol.pendingSeq++;
+    }
+    g_sysVol.cv.notify_one();
+}
+
+bool ReadSystemMediaVolume(int& levelOut, int& minOut, int& maxOut, bool& mutedOut, int& pctOut) {
+    if (!g_sysVol.mgr || !g_sysVol.getVol) return false;
+    int32_t vol = -1;
+    if (g_sysVol.getVol(g_sysVol.mgr, kOhosUsageMusic, &vol) != 0) return false;
+    int32_t minV = 0;
+    int32_t maxV = 15;
+    if (g_sysVol.getMin) {
+        int32_t tmp = 0;
+        if (g_sysVol.getMin(g_sysVol.mgr, kOhosUsageMusic, &tmp) == 0) minV = tmp;
+    }
+    if (g_sysVol.getMax) {
+        int32_t tmp = 15;
+        if (g_sysVol.getMax(g_sysVol.mgr, kOhosUsageMusic, &tmp) == 0 && tmp > minV) maxV = tmp;
+    }
+    if (maxV <= minV) { minV = 0; maxV = 15; }
+    bool isMutedNow = false;
+    if (g_sysVol.isMute) {
+        bool m = false;
+        if (g_sysVol.isMute(g_sysVol.mgr, kOhosUsageMusic, &m) == 0) isMutedNow = m;
+    }
+    int pct = static_cast<int>(std::lround(static_cast<double>(vol - minV) * 100.0 / static_cast<double>(maxV - minV)));
+    pct = std::max(0, std::min(100, pct));
+    bool muted = isMutedNow || (pct == 0);
+    g_sysVol.lastLevel.store(vol);
+    g_sysVol.lastMin.store(minV);
+    g_sysVol.lastMax.store(maxV);
+    g_sysVol.lastMuted.store(muted);
+    g_sysVol.lastPercent.store(pct);
+    levelOut = vol;
+    minOut = minV;
+    maxOut = maxV;
+    mutedOut = muted;
+    pctOut = pct;
+    return true;
+}
+
+void EmitSysVolumeEvent(int pct, bool muted, int level, int minV, int maxV, int16_t dbVal, bool ok, const std::string& devName) {
+    std::ostringstream o;
+    o << "{\"action\":\"sys-volume\""
+      << ",\"percent\":" << pct
+      << ",\"muted\":" << (muted ? "true" : "false")
+      << ",\"level\":" << level
+      << ",\"min\":" << minV
+      << ",\"max\":" << maxV
+      << ",\"dbVal\":" << static_cast<int>(dbVal)
+      << ",\"ok\":" << (ok ? "true" : "false")
+      << ",\"source\":\"ohos-sys-vol\""
+      << ",\"deviceName\":\"" << EscapeJson(devName) << "\"}";
+    std::string* payload = new std::string(o.str());
+    std::lock_guard<std::mutex> lk(g_st.hidTsfnMu);
+    if (g_st.hidTsfn) {
+        if (napi_call_threadsafe_function(g_st.hidTsfn, payload, napi_tsfn_nonblocking) != napi_ok) {
+            delete payload;
+        }
+    } else {
+        delete payload;
+    }
+}
+
+void SysVolWorkerLoop() {
+    int prevLevel = -1;
+    bool prevMuted = false;
+    bool hasBaseline = false;
+    bool wasAcClaimed = false;
+    uint64_t handledSeq = 0;
+
+    while (!g_sysVol.stop.load()) {
+        bool cbTriggered = false;
+        int cbLevel = -1;
+        {
+            std::unique_lock<std::mutex> lk(g_sysVol.mu);
+            auto waitMs = std::chrono::milliseconds(g_st.acClaimed.load() ? 250 : 1500);
+            g_sysVol.cv.wait_for(lk, waitMs, [&] {
+                return g_sysVol.stop.load() || g_sysVol.pendingSeq != handledSeq;
+            });
+            if (g_sysVol.stop.load()) break;
+            if (g_sysVol.pendingSeq != handledSeq) {
+                cbTriggered = true;
+                handledSeq = g_sysVol.pendingSeq;
+                cbLevel = g_sysVol.hasPending ? g_sysVol.pendingLevel : -1;
+                g_sysVol.hasPending = false;
+            }
+        }
+        bool activeAc = g_st.acClaimed.load();
+        if (!activeAc) {
+            wasAcClaimed = false;
+            hasBaseline = false;
+            continue;
+        }
+        int curLevel = -1, curMin = 0, curMax = 15, curPct = 0;
+        bool curMuted = false;
+        if (!ReadSystemMediaVolume(curLevel, curMin, curMax, curMuted, curPct)) {
+            continue;
+        }
+        if (cbTriggered && cbLevel >= curMin && cbLevel <= curMax && cbLevel != curLevel) {
+            curLevel = cbLevel;
+            curPct = std::max(0, std::min(100, static_cast<int>(std::lround(static_cast<double>(curLevel - curMin) * 100.0 / static_cast<double>(curMax - curMin)))));
+            if (curPct == 0) curMuted = true;
+            g_sysVol.lastLevel.store(curLevel);
+            g_sysVol.lastPercent.store(curPct);
+            g_sysVol.lastMuted.store(curMuted);
+        }
+        if (!wasAcClaimed) {
+            wasAcClaimed = true;
+            prevLevel = curLevel;
+            prevMuted = curMuted;
+            hasBaseline = true;
+            bool shouldEmit = false;
+            bool applyOk = false;
+            int16_t dbVal = 0;
+            std::string devName;
+            {
+                std::lock_guard<std::mutex> lk(g_st.mu);
+                if (g_st.open && g_st.fd >= 0 && g_st.acClaimed.load() && g_st.featureUnitId != 0 && !g_st.hasCachedVol) {
+                    int rcM = -1, errM = 0, rcMu = 0, errMu = 0;
+                    applyOk = ApplyHwVolumeLocked(curPct, true, curMuted, rcM, errM, rcMu, errMu, dbVal);
+                    g_st.lastSetVolRc.store(rcM);
+                    g_st.lastSetVolErrno.store(errM);
+                    g_st.cachedVolPercent = curPct;
+                    g_st.cachedVolMuted = curMuted;
+                    g_st.hasCachedVol = true;
+                    g_sysVol.applyCount.fetch_add(1);
+                    devName = g_st.deviceName;
+                    shouldEmit = true;
+                }
+            }
+            if (shouldEmit) {
+                EmitSysVolumeEvent(curPct, curMuted, curLevel, curMin, curMax, dbVal, applyOk, devName);
+            }
+            continue;
+        }
+        if (!cbTriggered && hasBaseline && curLevel == prevLevel && curMuted == prevMuted) {
+            continue;
+        }
+        prevLevel = curLevel;
+        prevMuted = curMuted;
+        hasBaseline = true;
+        bool shouldEmit = false;
+        bool applyOk = false;
+        int16_t dbVal = 0;
+        std::string devName;
+        {
+            std::lock_guard<std::mutex> lk(g_st.mu);
+            if (g_st.open && g_st.fd >= 0 && g_st.acClaimed.load() && g_st.featureUnitId != 0) {
+                int rcM = -1, errM = 0, rcMu = 0, errMu = 0;
+                applyOk = ApplyHwVolumeLocked(curPct, true, curMuted, rcM, errM, rcMu, errMu, dbVal);
+                g_st.lastSetVolRc.store(rcM);
+                g_st.lastSetVolErrno.store(errM);
+                g_st.cachedVolPercent = curPct;
+                g_st.cachedVolMuted = curMuted;
+                g_st.hasCachedVol = true;
+                g_sysVol.applyCount.fetch_add(1);
+                devName = g_st.deviceName;
+                shouldEmit = true;
+            }
+        }
+        if (shouldEmit) {
+            EmitSysVolumeEvent(curPct, curMuted, curLevel, curMin, curMax, dbVal, applyOk, devName);
+        }
+    }
+}
+
+void EnsureSysVolMonitorStarted() {
+    if (g_sysVol.initTried.exchange(true)) return;
+    g_sysVol.lib = dlopen("libohaudio.so", RTLD_NOW | RTLD_LOCAL);
+    if (!g_sysVol.lib) {
+        g_sysVol.lib = dlopen("/system/lib64/ndk/libohaudio.so", RTLD_NOW | RTLD_LOCAL);
+    }
+    if (!g_sysVol.lib) {
+        g_sysVol.initRc.store(-100);
+        return;
+    }
+    g_sysVol.getMgr = reinterpret_cast<SysVolMonitor::FnGetAudioVolMgr>(dlsym(g_sysVol.lib, "OH_AudioManager_GetAudioVolumeManager"));
+    g_sysVol.getMin = reinterpret_cast<SysVolMonitor::FnGetVolByUsage>(dlsym(g_sysVol.lib, "OH_AudioVolumeManager_GetMinVolumeByUsage"));
+    g_sysVol.getMax = reinterpret_cast<SysVolMonitor::FnGetVolByUsage>(dlsym(g_sysVol.lib, "OH_AudioVolumeManager_GetMaxVolumeByUsage"));
+    g_sysVol.getVol = reinterpret_cast<SysVolMonitor::FnGetVolByUsage>(dlsym(g_sysVol.lib, "OH_AudioVolumeManager_GetVolumeByUsage"));
+    g_sysVol.isMute = reinterpret_cast<SysVolMonitor::FnIsMuteByUsage>(dlsym(g_sysVol.lib, "OH_AudioVolumeManager_IsMuteByUsage"));
+    g_sysVol.regCb = reinterpret_cast<SysVolMonitor::FnRegStreamVolCb>(dlsym(g_sysVol.lib, "OH_AudioVolumeManager_RegisterStreamVolumeChangeCallback"));
+    g_sysVol.unregCb = reinterpret_cast<SysVolMonitor::FnUnregStreamVolCb>(dlsym(g_sysVol.lib, "OH_AudioVolumeManager_UnregisterStreamVolumeChangeCallback"));
+    if (!g_sysVol.getMgr || !g_sysVol.getVol) {
+        g_sysVol.initRc.store(-101);
+        return;
+    }
+    void* mgr = nullptr;
+    int32_t rc = g_sysVol.getMgr(&mgr);
+    g_sysVol.initRc.store(rc);
+    if (rc != 0 || !mgr) return;
+    g_sysVol.mgr = mgr;
+    g_sysVol.loaded.store(true);
+    int lvl = -1, mn = 0, mx = 15, pct = 0;
+    bool muted = false;
+    ReadSystemMediaVolume(lvl, mn, mx, muted, pct);
+    if (g_sysVol.regCb) {
+        int32_t rrc = g_sysVol.regCb(mgr, kOhosUsageMusic, OnSysStreamVolumeChange, nullptr);
+        g_sysVol.regRc.store(rrc);
+        g_sysVol.registered.store(rrc == 0);
+    }
+    if (!g_sysVol.started.exchange(true)) {
+        g_sysVol.worker = std::thread(SysVolWorkerLoop);
+        g_sysVol.worker.detach();
+    }
+}
+
+void NotifySysVolAcChanged() {
+    g_sysVol.cv.notify_one();
+}
+
 void StopDirectExternal() {
     g_direct.stop.store(true);
     g_direct.ring.Abort();
@@ -3664,6 +3929,24 @@ napi_value OpenExclusiveDevice(napi_env env, napi_callback_info info) {
         }
     }
 
+    if (jsHidCb) {
+        napi_valuetype vt = napi_undefined;
+        napi_typeof(env, jsHidCb, &vt);
+        if (vt == napi_function) {
+            napi_value resName = MakeString(env, "ohos_usb_hid");
+            std::lock_guard<std::mutex> tlk(g_st.hidTsfnMu);
+            if (g_st.hidTsfn) {
+                napi_release_threadsafe_function(g_st.hidTsfn, napi_tsfn_release);
+                g_st.hidTsfn = nullptr;
+            }
+            napi_create_threadsafe_function(env, jsHidCb, nullptr, resName, 0, 1, nullptr, nullptr, nullptr, HidTsfnCallJs, &g_st.hidTsfn);
+        }
+    }
+    EnsureSysVolMonitorStarted();
+    if (g_st.acClaimed.load()) {
+        NotifySysVolAcChanged();
+    }
+
     if (hidClaimedOk && chosenHid.ifaceId >= 0 && chosenHid.ep != 0) {
         g_st.hidInterface = chosenHid.ifaceId;
         g_st.hidEp = chosenHid.ep;
@@ -3681,15 +3964,6 @@ napi_value OpenExclusiveDevice(napi_env env, napi_callback_info info) {
         int grRc = UsbControl(fd, 0xA1, 0x01, 0x0100, static_cast<uint16_t>(g_st.hidInterface), probeBuf, probeLen, 100);
         g_st.hidGetReportRc.store(grRc);
 
-        if (jsHidCb) {
-            napi_valuetype vt = napi_undefined;
-            napi_typeof(env, jsHidCb, &vt);
-            if (vt == napi_function) {
-                napi_value resName = MakeString(env, "ohos_usb_hid");
-                std::lock_guard<std::mutex> tlk(g_st.hidTsfnMu);
-                napi_create_threadsafe_function(env, jsHidCb, nullptr, resName, 0, 1, nullptr, nullptr, nullptr, HidTsfnCallJs, &g_st.hidTsfn);
-            }
-        }
         g_st.hidStop.store(false);
         g_st.hidThread = std::thread(HidThreadLoop, fd, g_st.hidInterface, g_st.hidEp, g_st.hidMaxPacket, devName, g_st.hidMappings);
     } else if (!g_st.hidCandidates.empty()) {
@@ -3879,6 +4153,10 @@ napi_value ClaimAudioControl(napi_env env, napi_callback_info info) {
     bool ok = false;
     if (claim) {
         ok = EnsureAcClaimedLocked(true);
+        EnsureSysVolMonitorStarted();
+        if (ok && g_st.acClaimed.load()) {
+            NotifySysVolAcChanged();
+        }
         if (ok && g_st.acClaimed.load() && g_st.hasCachedVol) {
             int rcM = -1, errM = 0, rcMu = 0, errMu = 0;
             int16_t dbV = 0;
@@ -4186,6 +4464,16 @@ napi_value GetStatus(napi_env env, napi_callback_info) {
       << ",\"activeBitDepth\":" << static_cast<int>(g_st.activeBitDepth)
       << ",\"isoFramesSent\":" << g_st.isoFramesSent.load()
       << ",\"isoUnderruns\":" << g_st.isoUnderruns.load()
+      << ",\"sysVolLoaded\":" << (g_sysVol.loaded.load() ? "true" : "false")
+      << ",\"sysVolRegistered\":" << (g_sysVol.registered.load() ? "true" : "false")
+      << ",\"sysVolInitRc\":" << g_sysVol.initRc.load()
+      << ",\"sysVolRegRc\":" << g_sysVol.regRc.load()
+      << ",\"sysVolLevel\":" << g_sysVol.lastLevel.load()
+      << ",\"sysVolMax\":" << g_sysVol.lastMax.load()
+      << ",\"sysVolPercent\":" << g_sysVol.lastPercent.load()
+      << ",\"sysVolMuted\":" << (g_sysVol.lastMuted.load() ? "true" : "false")
+      << ",\"sysVolCbCount\":" << g_sysVol.cbCount.load()
+      << ",\"sysVolApplyCount\":" << g_sysVol.applyCount.load()
       << "}";
     return MakeString(env, o.str());
 }

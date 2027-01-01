@@ -10,6 +10,7 @@ import {
 } from '@/stores/usePlaybackStore';
 import { useAppViewStore } from '@/stores/useAppViewStore';
 import { useAudioSettingsStore } from '@/stores/useAudioSettingsStore';
+import { noteExternalUsbHwVolume } from '@/stores/useUsbHwVolumeStore';
 import { setStatusMessage } from '@/stores/useStatusMessageStore';
 import { currentTime } from '@/stores/motionSignals';
 import type { PanelTab } from '@/components/UnifiedPanel';
@@ -178,6 +179,7 @@ export const useFoliumHostActions = (actions: FoliumAppActions) => {
             },
             setVolume: (volume) => useAudioSettingsStore.getState().handleSetVolume(volume),
             setMuted: (muted) => useAudioSettingsStore.getState().handleSetMuted(muted),
+            noteExternalHardwareVolume: (volume, muted) => noteExternalUsbHwVolume(volume, muted),
             getLoopMode: () => useAudioSettingsStore.getState().loopMode,
             // Not gated on Stage playback, like the remote window's repeat button: the mode is a lasting preference.
             setLoopMode: (mode) => useAudioSettingsStore.getState().handleSetLoopMode(mode),

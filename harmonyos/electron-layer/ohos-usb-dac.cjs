@@ -118,6 +118,24 @@ function dispatchHidAction(evt) {
     lastFallbackDispatch = { action, at: now };
   }
   lastHidEvent = Object.assign({ at: now }, evt);
+  if (action === 'sys-volume') {
+    const pct = Math.max(0, Math.min(100, Math.round(Number(evt.percent !== undefined ? evt.percent : 100))));
+    const muted = Boolean(evt.muted);
+    lastHwVolPct = pct;
+    console.info('[ohos-usb-vol] sys-volume -> DAC ' + pct + '% muted=' + muted + ' level=' + evt.level + '/' + evt.max + ' ok=' + Boolean(evt.ok) + ' db=' + evt.dbVal);
+    const sysWin = mainWindow();
+    if (sysWin && sysWin.webContents && !sysWin.webContents.isDestroyed()) {
+      const meta = JSON.stringify({ percent: pct, volume: pct / 100, muted });
+      sysWin.webContents.executeJavaScript(`(function(){
+        try {
+          var b = window.__foliaNativeHidBridge;
+          if (b && typeof b.dispatch === 'function') return b.dispatch('sys-volume', ${meta});
+        } catch (e) {}
+        return null;
+      })()`, true).catch(() => {});
+    }
+    return { ok: true, dispatched: 'sys-volume' };
+  }
   if (action === 'raw') {
     console.info('[ohos-usb-hid] raw report: ' + (evt.rawHex || ''));
     return { ok: true, ignored: true };
@@ -235,7 +253,12 @@ function claimAudioControl(claim, opts) {
     console.info('[ohos-usb-dac] claimAudioControl(' + want + ', forWeb=' + forWeb + ') -> ' + JSON.stringify(res));
   }
   if (want && res && res.acClaimed) {
-    syncCurrentAppVolumeToHw();
+    const stNow = getStatus();
+    if (stNow && stNow.sysVolLoaded && typeof stNow.sysVolPercent === 'number' && stNow.sysVolPercent >= 0 && lastHwVolPct < 0) {
+      dispatchHidAction({ action: 'sys-volume', percent: stNow.sysVolPercent, muted: Boolean(stNow.sysVolMuted), level: stNow.sysVolLevel, max: stNow.sysVolMax, ok: true, source: 'ohos-sys-vol-init' });
+    } else {
+      syncCurrentAppVolumeToHw();
+    }
   }
   return res;
 }
@@ -414,6 +437,12 @@ function installMediaKeyFallback() {
       }
       const action = map[input.key] || map[input.code];
       if (!action) return;
+      if (action === 'volume-up' || action === 'volume-down' || action === 'toggle-mute') {
+        const stNow = getStatus();
+        if (stNow && stNow.open && stNow.acClaimed && stNow.sysVolLoaded) {
+          return;
+        }
+      }
       if (event && typeof event.preventDefault === 'function') event.preventDefault();
       dispatchHidAction({ action, source: 'before-input-event', key: input.key });
     });
@@ -515,7 +544,12 @@ function ensureOpen(deviceName, forcedOnce) {
   if (res && res.ok) {
     lastOpenInfo = (res.alreadyOpen && lastOpenInfo) ? Object.assign({}, lastOpenInfo, res) : res;
     if (directModeEnabled && !acYieldedForWeb && res.acClaimed) {
-      syncCurrentAppVolumeToHw();
+      const stNow = getStatus();
+      if (stNow && stNow.sysVolLoaded && typeof stNow.sysVolPercent === 'number' && stNow.sysVolPercent >= 0 && lastHwVolPct < 0) {
+        dispatchHidAction({ action: 'sys-volume', percent: stNow.sysVolPercent, muted: Boolean(stNow.sysVolMuted), level: stNow.sysVolLevel, max: stNow.sysVolMax, ok: true, source: 'ohos-sys-vol-init' });
+      } else {
+        syncCurrentAppVolumeToHw();
+      }
     }
   }
   console.info('[ohos-usb-dac] ensureOpen(' + target + ') -> ' + JSON.stringify(res));

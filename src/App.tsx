@@ -641,13 +641,11 @@ export default function App() {
                 syncOutputGain(nextVolume, 0.015);
                 // On HiFi with software volume the drag is heard from mpv; with USB HW volume active drag writes directly to DAC.
                 const hifiSettings = useHifiSettingsStore.getState();
-                if (isHifiRoute()) {
-                    if (hifiSettings.softwareVolume) {
-                        const { replayGainMode, replayGainAppliedDb } = usePlaybackStore.getState();
-                        void hifiEngine.configure(selectHifiEngineConfig(hifiSettings, nextVolume, isMuted, replayGainMode, replayGainAppliedDb));
-                    } else if (useUsbHwVolumeStore.getState().active) {
-                        previewUsbHardwareVolume(nextVolume, isMuted);
-                    }
+                if (useUsbHwVolumeStore.getState().active) {
+                    previewUsbHardwareVolume(nextVolume, isMuted);
+                } else if (isHifiRoute() && hifiSettings.softwareVolume) {
+                    const { replayGainMode, replayGainAppliedDb } = usePlaybackStore.getState();
+                    void hifiEngine.configure(selectHifiEngineConfig(hifiSettings, nextVolume, isMuted, replayGainMode, replayGainAppliedDb));
                 }
                 previewExternalPlaybackVolume(nextVolume);
             }
