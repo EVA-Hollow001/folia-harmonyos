@@ -144,6 +144,7 @@ vi.mock('@/services/navidromeService', () => ({
 }));
 // The HiFi service: which engine a song plays on, and the start of a track on mpv, recorded.
 vi.mock('@/services/hifi/hifiPlayback', () => ({
+    leaveHifiRoute: () => {},
     hifiRouteFor: (kind: string, songKey: string) => { env.routesAsked.push(`${kind} ${songKey}`); return env.route; },
     beginHifiTrack: async (options: { song: { name: string }; source: Record<string, unknown> & { carrier?: { navidromeData: Record<string, unknown> } }; startSec: number; adoptRunning?: boolean }) => {
         const navidromeData = options.source.carrier ? { ...options.source.carrier.navidromeData } : undefined;
@@ -409,7 +410,13 @@ describe('refreshing the local library and the current song', () => {
 
         await library.onRefreshLocalSongs();
 
-        expect(watch.take()).toEqual(['song=null key=null', 'queue~[] key=null']);
+        expect(watch.take()).toEqual([
+            'song=null key=null',
+            'audio=null key=null',
+            'lyrics=null | song=null key=null',
+            'cover=null key=null',
+            'queue~[] key=null',
+        ]);
         expect(refs.currentSongRef.current).toBeNull();
     });
 

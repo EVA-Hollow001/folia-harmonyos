@@ -439,10 +439,36 @@ async function handleAction(action, payload) {
         } catch (_) {}
         return null;
       };
+      const SYNC_PLAIN_PREFIX = 'OHOS_SYNC_PLAIN_V1:';
+      const LOCAL_AES_PREFIX = 'OHOS_AES_V1:';
+      const getSafeStorage = () => {
+        try { return require('electron').safeStorage || null; } catch (_) { return null; }
+      };
+      const ss = includeSecrets ? getSafeStorage() : null;
+      const transcodeSecretsForExport = (value) => {
+        if (typeof value === 'string') {
+          if (value.startsWith(LOCAL_AES_PREFIX) && ss && typeof ss.decryptString === 'function') {
+            try {
+              const plain = ss.decryptString(Buffer.from(value, 'utf8'));
+              return SYNC_PLAIN_PREFIX + Buffer.from(plain, 'utf8').toString('base64');
+            } catch (_) {
+              return value;
+            }
+          }
+          return value;
+        }
+        if (Array.isArray(value)) return value.map(transcodeSecretsForExport);
+        if (value && typeof value === 'object') {
+          const out = {};
+          for (const [k, v] of Object.entries(value)) out[k] = transcodeSecretsForExport(v);
+          return out;
+        }
+        return value;
+      };
       const rawElectronConfig = safeReadJson(path.join(filesDir, 'config.json'));
-      const electronConfig = (!includeSecrets && rawElectronConfig)
-        ? stripSecretKeys(rawElectronConfig)
-        : rawElectronConfig;
+      const electronConfig = rawElectronConfig
+        ? (includeSecrets ? transcodeSecretsForExport(rawElectronConfig) : stripSecretKeys(rawElectronConfig))
+        : null;
       const hwPrefs = safeReadJson(path.join(filesDir, 'ohos_hw_center_prefs.json'))
         || safeReadJson(path.join(filesDir, 'ohos-hw-prefs.json'));
       const modSystem = safeReadJson(path.join(filesDir, 'mod-system.json'));
@@ -481,7 +507,20 @@ async function handleAction(action, payload) {
               } else if (st.size > MAX_SINGLE_FILE) {
                 skippedDataFiles.push(`${rootName}/${rel} (${Math.round(st.size / 1024)}KB)`);
               } else {
-                try { bucket[rel] = readFileAsEntry(full); } catch (_) {}
+                try {
+                  let entry = readFileAsEntry(full);
+                  if (includeSecrets && typeof entry === 'string' && !entry.startsWith('b64:') && entry.includes(LOCAL_AES_PREFIX)) {
+                    const ext = path.extname(full).toLowerCase();
+                    if (ext === '.json') {
+                      try {
+                        entry = JSON.stringify(transcodeSecretsForExport(JSON.parse(entry)), null, 2);
+                      } catch (_) {}
+                    } else if (entry.trim().startsWith(LOCAL_AES_PREFIX)) {
+                      entry = transcodeSecretsForExport(entry.trim());
+                    }
+                  }
+                  bucket[rel] = entry;
+                } catch (_) {}
               }
             }
           };
@@ -576,11 +615,44 @@ async function handleAction(action, payload) {
       const fs = require('fs');
       const path = require('path');
       const filesDir = app.getPath('userData');
+      const SYNC_PLAIN_PREFIX = 'OHOS_SYNC_PLAIN_V1:';
+      const getSafeStorage = () => {
+        try { return require('electron').safeStorage || null; } catch (_) { return null; }
+      };
+      const ss = getSafeStorage();
+      const reencryptSecretsForImport = (value) => {
+        if (typeof value === 'string') {
+          if (value.startsWith(SYNC_PLAIN_PREFIX)) {
+            const plain = Buffer.from(value.slice(SYNC_PLAIN_PREFIX.length).replace(/\s+/g, ''), 'base64').toString('utf8');
+            if (ss && typeof ss.encryptString === 'function') {
+              try { return ss.encryptString(plain).toString('utf8'); } catch (_) {}
+            }
+            return plain;
+          }
+          return value;
+        }
+        if (Array.isArray(value)) return value.map(reencryptSecretsForImport);
+        if (value && typeof value === 'object') {
+          const out = {};
+          for (const [k, v] of Object.entries(value)) out[k] = reencryptSecretsForImport(v);
+          return out;
+        }
+        return value;
+      };
       const writeEntry = (fullPath, content) => {
         if (typeof content === 'string' && content.startsWith('b64:')) {
           writeFileAtomic(fs, path, fullPath, Buffer.from(content.slice(4).replace(/\s+/g, ''), 'base64'));
         } else {
-          writeFileAtomic(fs, path, fullPath, String(content), 'utf8');
+          let finalContent = String(content);
+          if (finalContent.includes(SYNC_PLAIN_PREFIX)) {
+            const ext = path.extname(fullPath).toLowerCase();
+            if (ext === '.json') {
+              try { finalContent = JSON.stringify(reencryptSecretsForImport(JSON.parse(finalContent)), null, 2); } catch (_) {}
+            } else if (finalContent.trim().startsWith(SYNC_PLAIN_PREFIX)) {
+              finalContent = reencryptSecretsForImport(finalContent.trim());
+            }
+          }
+          writeFileAtomic(fs, path, fullPath, finalContent, 'utf8');
         }
       };
 
@@ -591,7 +663,7 @@ async function handleAction(action, payload) {
         let cur = {};
         try { cur = JSON.parse(fs.readFileSync(cfgPath, 'utf8')); } catch (_) {}
         const keepKeys = ['cacheDirectory', 'mediaCacheDir', 'downloadDirectory', 'localMusicDirectories'];
-        const merged = Object.assign({}, cur, p.electronConfig);
+        const merged = Object.assign({}, cur, reencryptSecretsForImport(p.electronConfig));
         for (const k of keepKeys) {
           if (cur[k] !== undefined) merged[k] = cur[k];
         }
@@ -657,8 +729,23 @@ async function handleAction(action, payload) {
             if (!safeFull) continue;
             writeEntry(safeFull, content);
           }
-          fs.rmSync(target, { recursive: true, force: true });
-          fs.renameSync(tmpDir, target);
+          const backup = `${target}.bak_${Date.now()}`;
+          let hasBackup = false;
+          if (fs.existsSync(target)) {
+            fs.renameSync(target, backup);
+            hasBackup = true;
+          }
+          try {
+            fs.renameSync(tmpDir, target);
+          } catch (mvErr) {
+            if (hasBackup && !fs.existsSync(target)) {
+              try { fs.renameSync(backup, target); } catch (_) {}
+            }
+            throw mvErr;
+          }
+          if (hasBackup) {
+            try { fs.rmSync(backup, { recursive: true, force: true }); } catch (_) {}
+          }
         } catch (err) {
           try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) {}
           console.warn('[ohos-sys-features] importFullSyncData mod failed:', mod.id, String(err));
@@ -871,6 +958,19 @@ async function handleAction(action, payload) {
     case 'lanSyncInfo': {
       const ls = global.__ohosLanSync || require('./ohos-lan-sync.cjs');
       return ls.getInfo();
+    }
+    case 'lanSyncStart': {
+      const ls = global.__ohosLanSync || require('./ohos-lan-sync.cjs');
+      return await ls.start();
+    }
+    case 'lanSyncStop': {
+      const ls = global.__ohosLanSync || require('./ohos-lan-sync.cjs');
+      return ls.stop();
+    }
+    case 'lanSyncSetPin': {
+      const ls = global.__ohosLanSync || require('./ohos-lan-sync.cjs');
+      if (p.regenerate === true) return ls.regeneratePin();
+      return ls.setPin(p.pin);
     }
     default:
       return { ok: false, error: 'unknown harmony action: ' + String(action) };

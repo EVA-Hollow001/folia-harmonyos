@@ -46,6 +46,10 @@ const isVisibleElement = (el: Element): boolean => {
     if (style.display === 'none' || style.visibility === 'hidden' || style.pointerEvents === 'none') return false;
     if (parseFloat(style.opacity || '1') <= 0.02) return false;
     const r = el.getBoundingClientRect();
+    // In jsdom (no layout engine), getBoundingClientRect() returns 0x0 for connected visible elements.
+    if (r.width === 0 && r.height === 0) {
+        return !(el.hidden || el.style.width === '0px' || el.style.height === '0px');
+    }
     return r.width > 0 && r.height > 0;
 };
 
@@ -158,13 +162,12 @@ const pressEscape = (): boolean => {
         }
     }
     if (sendEscape(focused)) return true;
-    // 输入框持焦时先收起软键盘/失焦：触控/鸿蒙移动端仅收键盘不连带关闭页面
+    // 移动端输入框持焦时先收起软键盘/失焦，不连带关闭页面
     if (isTextEntryEl(focused)) {
         focused.blur();
         if (typeof window !== 'undefined' && (window as unknown as { foliaMobile?: { platform?: string } }).foliaMobile?.platform === 'openharmony-mobile') {
             return true;
         }
-        if (sendEscape(top ?? document.body)) return true;
     }
     const surface = top ?? (useAppViewStore.getState().view === 'lattice' ? document.querySelector(WALL_FIELD_SELECTOR) : null);
     if (surface && !surface.contains(focused) && sendEscape(surface)) return true;
@@ -194,12 +197,12 @@ const stepPageBack = (navigation: FoliumBackNavigation): boolean => {
         closeFoliumHomeTab();
         return true;
     }
-    if (useSearchNavigationStore.getState().isSearchOpen) {
-        navigation.closeSearch();
-        return true;
-    }
     if (useCollectionNavigationStore.getState().snapshot) {
         navigation.backCollection();
+        return true;
+    }
+    if (useSearchNavigationStore.getState().isSearchOpen) {
+        navigation.closeSearch();
         return true;
     }
     return false;

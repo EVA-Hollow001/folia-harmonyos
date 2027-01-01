@@ -13,6 +13,10 @@ const GLASS_STYLES = [
 export default function activate(folium) {
   const tabId = 'ohos-hw-center';
   const getSrBase = () => 'http://127.0.0.1:' + ((window.__FOLIA_XEG_SR__ && window.__FOLIA_XEG_SR__.port) || (state && state.coverSr && state.coverSr.port) || 19761);
+  const getSrHeaders = () => {
+    const tok = typeof window !== 'undefined' ? String(window.__ohosSrToken || '') : '';
+    return tok ? { 'X-Folia-Sr-Token': tok } : {};
+  };
   const openOfficialCastPicker = async () => {
     if (typeof window !== 'undefined' && window.foliaMobile && typeof window.foliaMobile.openCastPicker === 'function') {
       await window.foliaMobile.openCastPicker();
@@ -21,7 +25,7 @@ export default function activate(folium) {
     if (typeof window !== 'undefined' && window.electron && window.electron.ohosHarmony && typeof window.electron.ohosHarmony.invoke === 'function') {
       return await window.electron.ohosHarmony.invoke('openCastPicker', {});
     }
-    return await fetch(getSrBase() + '/harmony-action?action=openCastPicker').then(r => r.json());
+    return await fetch(getSrBase() + '/harmony-action?action=openCastPicker', { headers: getSrHeaders() }).then(r => r.json());
   };
   let state = null;
   let hifiSnap = null;
@@ -290,7 +294,7 @@ export default function activate(folium) {
     st.dom = { routeBtns, mediaBtns, infoLine, smartBtns, smartTitle, badge: card.querySelector('.ohw-badge') };
 
     const setSmartMode = (mode) => {
-      fetch(getSrBase() + '/smartbeat-mode?mode=' + mode).then(() => setTimeout(refreshState, 600));
+      fetch(getSrBase() + '/smartbeat-mode?mode=' + mode, { headers: getSrHeaders() }).then(() => setTimeout(refreshState, 600));
     };
     st.dom.btnSmartCached = actionBtn('已分析模式（省电不卡）', () => setSmartMode('cached'), false);
     st.dom.btnSmartOn = actionBtn('实时律动（原生加速）', () => setSmartMode('on'), false);
@@ -326,7 +330,7 @@ export default function activate(folium) {
         drawRouteBtns();
         drawMediaBtns();
         try {
-          const sm = await fetch(getSrBase() + '/smartbeat-mode').then(r => r.json());
+          const sm = await fetch(getSrBase() + '/smartbeat-mode', { headers: getSrHeaders() }).then(r => r.json());
           const curM = (sm && sm.mode) || 'on';
           st.dom.btnSmartCached.classList.toggle('primary', curM === 'cached');
           st.dom.btnSmartOn.classList.toggle('primary', curM === 'on');
@@ -853,9 +857,27 @@ export default function activate(folium) {
       const runHarmonyQuick = (label, query) => {
         statusLine = label + '…';
         renderAll();
+        const invokeHarmony = (typeof window !== 'undefined' && window.electron && window.electron.ohosHarmony && typeof window.electron.ohosHarmony.invoke === 'function')
+          ? window.electron.ohosHarmony.invoke
+          : null;
+        const callViaIpc = () => {
+          const parts = String(query).split('&');
+          const actName = parts[0];
+          const params = {};
+          for (let i = 1; i < parts.length; i++) {
+            const kv = parts[i].split('=');
+            if (!kv[0]) continue;
+            const raw = decodeURIComponent(kv.slice(1).join('='));
+            if (raw === 'true') params[kv[0]] = true;
+            else if (raw === 'false') params[kv[0]] = false;
+            else if (/^-?\d+(\.\d+)?$/.test(raw)) params[kv[0]] = Number(raw);
+            else params[kv[0]] = raw;
+          }
+          return invokeHarmony(actName, params);
+        };
         const reqPromise = query === 'openCastPicker'
           ? openOfficialCastPicker()
-          : fetch(getSrBase() + '/harmony-action?action=' + query).then(r => r.json());
+          : (invokeHarmony ? callViaIpc() : fetch(getSrBase() + '/harmony-action?action=' + query, { headers: getSrHeaders() }).then(r => r.json()));
         reqPromise
           .then(res => {
             statusLine = res && res.ok !== false ? (label + '：已完成') : (label + '：' + ((res && res.error) || '执行失败'));

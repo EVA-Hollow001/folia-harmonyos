@@ -1,0 +1,100 @@
+import { createRequire } from 'module';
+import { describe, expect, it, vi } from 'vitest';
+import { createRangeBackedExternalBlob, parseContentRangeTotal } from '@/services/localMusicService';
+import { shouldConvertCoverToDataUrl } from '@/hooks/useMobileAvSessionSync';
+
+const require = createRequire(import.meta.url);
+const lanSync = require('../../harmonyos/electron-layer/ohos-lan-sync.cjs') as {
+    getInfo: () => { ok: boolean; running: boolean; port: number; pin: string };
+    setPin: (pin: string) => { ok: boolean; pin?: string; error?: string };
+    regeneratePin: () => { ok: boolean; pin: string };
+    isAllowedOrigin: (origin: string | undefined) => boolean;
+    verifyPin: (provided: string, expected: string) => boolean;
+};
+const srMod = require('../../harmonyos/electron-layer/ohos-xengine-sr.cjs') as {
+    getToken: () => string;
+    isAllowedSrOrigin: (origin: string | undefined) => boolean;
+    isBlockedSsrfUrl: (rawUrl: string) => boolean;
+};
+
+describe('HarmonyOS security hardening helpers', () => {
+    it('generates a random 6-digit LAN sync PIN instead of hardcoded folia and validates PIN safely', () => {
+        const info = lanSync.getInfo();
+        expect(info.running).toBe(false);
+        expect(info.pin).toMatch(/^\d{6}$/);
+        expect(info.pin).not.toBe('folia');
+        expect(lanSync.verifyPin(info.pin, info.pin)).toBe(true);
+        expect(lanSync.verifyPin('wrong', info.pin)).toBe(false);
+        expect(lanSync.setPin('ab').ok).toBe(false);
+        const regen = lanSync.regeneratePin();
+        expect(regen.pin).toMatch(/^\d{6}$/);
+    });
+
+    it('restricts CORS origins on LAN sync and XEngine SR to trusted local origins', () => {
+        for (const fn of [lanSync.isAllowedOrigin, srMod.isAllowedSrOrigin]) {
+            expect(fn(undefined)).toBe(true);
+            expect(fn('null')).toBe(true);
+            expect(fn('https://folia.local')).toBe(true);
+            expect(fn('http://127.0.0.1:19761')).toBe(true);
+            expect(fn('https://evil.example')).toBe(false);
+            expect(fn('http://192.168.1.99:8080')).toBe(false);
+        }
+        expect(srMod.getToken()).toMatch(/^[a-f0-9]{32}$/);
+    });
+
+    it('blocks SSRF targets in XEngine SR image endpoints', () => {
+        expect(srMod.isBlockedSsrfUrl('http://127.0.0.1:18923/folia-sync/ping')).toBe(true);
+        expect(srMod.isBlockedSsrfUrl('http://localhost/admin')).toBe(true);
+        expect(srMod.isBlockedSsrfUrl('http://192.168.1.1/status')).toBe(true);
+        expect(srMod.isBlockedSsrfUrl('http://10.0.0.1/secret')).toBe(true);
+        expect(srMod.isBlockedSsrfUrl('http://169.254.169.254/latest/meta-data')).toBe(true);
+        expect(srMod.isBlockedSsrfUrl('http://[::1]/')).toBe(true);
+        expect(srMod.isBlockedSsrfUrl('http://[::ffff:127.0.0.1]/')).toBe(true);
+        expect(srMod.isBlockedSsrfUrl('file:///etc/passwd')).toBe(true);
+        expect(srMod.isBlockedSsrfUrl('https://p1.music.126.net/cover.jpg')).toBe(false);
+    });
+});
+
+describe('range-backed external audio lazy blob', () => {
+    it('parses total size from Content-Range headers', () => {
+        expect(parseContentRangeTotal('bytes 0-0/104857600')).toBe(104857600);
+        expect(parseContentRangeTotal('bytes */42')).toBe(42);
+        expect(parseContentRangeTotal('invalid')).toBeNull();
+        expect(parseContentRangeTotal(null)).toBeNull();
+    });
+
+    it('fetches only requested byte slices via HTTP Range headers', async () => {
+        const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => ({
+            ok: true,
+            status: 206,
+            arrayBuffer: async () => new Uint8Array([1, 2, 3, 4]).buffer,
+            headers: new Headers({ 'Content-Range': 'bytes 10-13/1000' }),
+            _range: (init?.headers as Record<string, string>)?.Range,
+        }));
+        vi.stubGlobal('fetch', fetchMock);
+        try {
+            const blob = createRangeBackedExternalBlob('http://127.0.0.1:12345/ext/1', 1000, 'audio/flac');
+            expect(blob.size).toBe(1000);
+            expect(blob.type).toBe('audio/flac');
+            const sub = blob.slice(10, 14);
+            expect(sub.size).toBe(4);
+            const ab = await sub.arrayBuffer();
+            expect(new Uint8Array(ab)).toEqual(new Uint8Array([1, 2, 3, 4]));
+            expect(fetchMock).toHaveBeenCalledWith('http://127.0.0.1:12345/ext/1', {
+                headers: { Range: 'bytes=10-13' },
+            });
+        } finally {
+            vi.unstubAllGlobals();
+        }
+    });
+});
+
+describe('mobile local cover URL detection', () => {
+    it('flags WebView-private cover URLs for data-URL conversion and leaves public/data URLs alone', () => {
+        expect(shouldConvertCoverToDataUrl('blob:https://folia.local/abc-123')).toBe(true);
+        expect(shouldConvertCoverToDataUrl('/__folia_cover/deadbeef')).toBe(true);
+        expect(shouldConvertCoverToDataUrl('https://folia.local/mobile-media/1')).toBe(true);
+        expect(shouldConvertCoverToDataUrl('data:image/jpeg;base64,AAA')).toBe(false);
+        expect(shouldConvertCoverToDataUrl('https://y.gtimg.cn/cover.jpg')).toBe(false);
+    });
+});

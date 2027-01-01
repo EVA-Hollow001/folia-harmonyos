@@ -1,6 +1,6 @@
 import { getLocalSong } from '../../../../services/db';
 import type { HifiTrackSource } from '../../../../services/hifi/hifiPlayback';
-import { ensureLocalSongCoverAsset, getAudioFromLocalSong, getFileFromLocalSong } from '../../../../services/localMusicService';
+import { ensureLocalSongCoverAsset, getAudioFromLocalSong, getFileFromLocalSong, getRangeBackedExternalBlob } from '../../../../services/localMusicService';
 import { resolveMobileLocalAudioUrl } from '../../../../services/mobile/mobileLocalLibrary';
 import { getNavidromeConfig, navidromeApi } from '../../../../services/navidromeService';
 import { loadOnlineSongAudioSource, type LoadOnlineAudioSourceOptions } from '../../../../services/onlinePlayback';
@@ -50,6 +50,10 @@ export const loadLocalSongAudio = async (localSong: LocalSong) => {
 };
 
 const getHifiFileFromLocalSong = async (localSong: LocalSong): Promise<File | null> => {
+    if (String(localSong.id || '').startsWith('electron-ext:')) {
+        const rangeBlob = await getRangeBackedExternalBlob(localSong);
+        if (rangeBlob) return rangeBlob;
+    }
     const file = await getFileFromLocalSong(localSong);
     if (file) return file;
     if (resolveMobileLocalAudioUrl(localSong)) {

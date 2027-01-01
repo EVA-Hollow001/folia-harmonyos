@@ -168,6 +168,8 @@ describe('selectHifiEngineConfig', () => {
             softwareVolume: false,
             volume: 100,
             muted: false,
+            replayGainMode: 'off',
+            replayGainDb: 0,
         });
         expect(selectHifiEngineConfig({
             ...base,
@@ -184,6 +186,8 @@ describe('selectHifiEngineConfig', () => {
             softwareVolume: true,
             volume: 50,
             muted: true,
+            replayGainMode: 'off',
+            replayGainDb: 0,
         });
     });
 

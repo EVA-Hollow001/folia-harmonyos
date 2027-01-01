@@ -1412,6 +1412,7 @@ export default {
       "playback-volume-up": { "title": "音量加", "description": "音量调高 5%" },
       "playback-volume-down": { "title": "音量减", "description": "音量调低 5%" },
       "playback-shuffle": { "title": "打乱队列", "description": "打乱当前播放队列" },
+      "playback-true-random": { "title": "真随机模式", "description": "使用密码学随机数独立抽取下一首，并保留上一首历史" },
       "playback-clear-queue": { "title": "清空队列", "description": "移除当前播放队列中的所有歌曲" },
       "playback-undo-queue-replace": { "title": "撤销模组替换的队列", "description": "恢复模组替换之前的播放队列" },
       "theme-generate-current": { "title": "生成 AI 主题", "description": "为当前歌曲生成 AI 主题" },

@@ -7,9 +7,10 @@ import { useAudioSettingsStore } from '../../../../../stores/useAudioSettingsSto
 import { useHifiSettingsStore } from '../../../../../stores/useHifiSettingsStore';
 import { invokeOhosUsbDac, noteExternalUsbHwVolume, resetUsbHwVolumeDedup, useUsbHwVolumeStore } from '../../../../../stores/useUsbHwVolumeStore';
 import type { HifiDevice } from '../../../../../types/hifi';
-import { Button, Group, Row, Select, Toggle } from '../../kit';
+import ConfirmDialog from '../../../../shared/ConfirmDialog';
+import { Button, Group, Row, Select, Toggle, useSettingsKitTheme } from '../../kit';
 import HifiDsdRows from './HifiDsdRows';
-import { HIFI_PLATFORM, O, OUTPUT } from './options';
+import { getHifiPlatform, O, OUTPUT } from './options';
 
 // src/components/modal/settings/pages/hifi/HifiOutputGroup.tsx
 // The mpv output group, drawn only while mpv is the engine: the device mpv plays to, with its
@@ -22,9 +23,6 @@ import { HIFI_PLATFORM, O, OUTPUT } from './options';
 // DAC or amplifier sets the loudness; software volume lets the app's slider scale the samples in
 // mpv instead, which costs the bit-perfect path.
 
-const IS_LINUX = HIFI_PLATFORM === 'linux';
-const IS_OHOS = HIFI_PLATFORM === 'openharmony';
-
 /** mpv's own value for "follow the system default". */
 const AUTO_DEVICE = 'auto';
 const NON_MUSIC_OHOS_DEVICE_RE = /^ohaudio\/type:(?:1|7|15|24|26|30)\//;
@@ -34,6 +32,11 @@ type ListState = 'idle' | 'loading' | 'loaded';
 
 export const HifiOutputGroup: React.FC = () => {
     const { t } = useTranslation();
+    const { isDaylight } = useSettingsKitTheme();
+    const platform = getHifiPlatform();
+    const IS_LINUX = platform === 'linux';
+    const IS_OHOS = platform === 'openharmony';
+    const [askingUsbDirectVolume, setAskingUsbDirectVolume] = useState(false);
     const settings = useHifiSettingsStore(useShallow(state => ({
         audioDevice: state.audioDevice,
         audioDeviceLabel: state.audioDeviceLabel,
@@ -47,6 +50,8 @@ export const HifiOutputGroup: React.FC = () => {
         bypassEqualizer: state.bypassEqualizer,
         setBypassEqualizer: state.setBypassEqualizer,
         enabled: state.enabled,
+        volumeConfirmed: state.volumeConfirmed,
+        setVolumeConfirmed: state.setVolumeConfirmed,
     })));
     const eqEnabled = useAudioSettingsStore(state => state.audioEqualizerSettings.enabled);
     const eqFallbackActive = !settings.bypassEqualizer && eqEnabled;
@@ -273,7 +278,11 @@ export const HifiOutputGroup: React.FC = () => {
         }
     };
 
-    const toggleUsbDirect = async (next: boolean) => {
+    const toggleUsbDirect = async (next: boolean, skipVolumeConfirm = false) => {
+        if (next && !settings.enabled && !settings.volumeConfirmed && !skipVolumeConfirm) {
+            setAskingUsbDirectVolume(true);
+            return;
+        }
         const firstDev = usbDacState.devices[0]?.deviceName;
         setUsbDacState(prev => ({ ...prev, busy: true }));
         setTransientMsg(next ? '正在申请 USB 硬件独占授权…' : '正在释放 USB 独占…');
@@ -547,15 +556,35 @@ export const HifiOutputGroup: React.FC = () => {
         );
     };
 
+    const usbDirectConfirmDialog = (
+        <ConfirmDialog
+            isOpen={askingUsbDirectVolume}
+            isDaylight={isDaylight}
+            title={t('hifi.settings.confirmTitle')}
+            description={t('hifi.settings.confirmDesc')}
+            confirmText={t('hifi.settings.confirmAction')}
+            onConfirm={() => {
+                settings.setVolumeConfirmed(true);
+                setAskingUsbDirectVolume(false);
+                void toggleUsbDirect(true, true);
+            }}
+            onClose={() => setAskingUsbDirectVolume(false)}
+        />
+    );
+
     if (!settings.enabled && IS_OHOS) {
         return (
-            <Group def={{ id: 'ohosUsbDacStandalone', titleKey: 'hifi.settings.groupOutput' }}>
-                {renderOhosUsbDacRows()}
-            </Group>
+            <>
+                <Group def={{ id: 'ohosUsbDacStandalone', titleKey: 'hifi.settings.groupOutput' }}>
+                    {renderOhosUsbDacRows()}
+                </Group>
+                {usbDirectConfirmDialog}
+            </>
         );
     }
 
     return (
+        <>
         <Group def={OUTPUT}>
             {eqFallbackActive && (
                 <Row
@@ -600,6 +629,8 @@ export const HifiOutputGroup: React.FC = () => {
             </Row>
             <HifiDsdRows />
         </Group>
+        {usbDirectConfirmDialog}
+        </>
     );
 };
 

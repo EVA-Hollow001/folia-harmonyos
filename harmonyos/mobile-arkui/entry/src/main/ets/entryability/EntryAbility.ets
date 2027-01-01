@@ -137,9 +137,14 @@ export default class EntryAbility extends UIAbility {
     if (want.parameters) {
       const lanUrl = want.parameters['syncModsFromLan'];
       if (typeof lanUrl === 'string' && lanUrl.length > 0) {
-        if (isTrustedLanSyncUrl(lanUrl)) {
-          AppStorage.setOrCreate<string>('foliaPendingLanSyncUrl', lanUrl.trim());
-          console.info(`[FoliaMobile] pending LAN mod sync: ${lanUrl.trim()}`);
+        const hashPinMatch = /#pin=([^&#]+)/i.exec(lanUrl);
+        const cleanUrl = lanUrl.split('#')[0].trim();
+        const paramPin = typeof want.parameters['syncModsPin'] === 'string' ? want.parameters['syncModsPin'].trim() : '';
+        const resolvedPin = paramPin || (hashPinMatch ? decodeURIComponent(hashPinMatch[1]).trim() : '');
+        if (isTrustedLanSyncUrl(cleanUrl)) {
+          AppStorage.setOrCreate<string>('foliaPendingLanSyncPin', resolvedPin);
+          AppStorage.setOrCreate<string>('foliaPendingLanSyncUrl', cleanUrl);
+          console.info(`[FoliaMobile] pending LAN mod sync: ${cleanUrl} (hasPin=${resolvedPin.length > 0})`);
         } else {
           console.warn('[FoliaMobile] rejected untrusted syncModsFromLan url');
         }
@@ -163,9 +168,14 @@ export default class EntryAbility extends UIAbility {
     if (want.parameters) {
       const lanUrl = want.parameters['syncModsFromLan'];
       if (typeof lanUrl === 'string' && lanUrl.length > 0) {
-        if (isTrustedLanSyncUrl(lanUrl)) {
-          AppStorage.setOrCreate<string>('foliaPendingLanSyncUrl', lanUrl.trim());
-          console.info(`[FoliaMobile] pending LAN mod sync: ${lanUrl.trim()}`);
+        const hashPinMatch = /#pin=([^&#]+)/i.exec(lanUrl);
+        const cleanUrl = lanUrl.split('#')[0].trim();
+        const paramPin = typeof want.parameters['syncModsPin'] === 'string' ? want.parameters['syncModsPin'].trim() : '';
+        const resolvedPin = paramPin || (hashPinMatch ? decodeURIComponent(hashPinMatch[1]).trim() : '');
+        if (isTrustedLanSyncUrl(cleanUrl)) {
+          AppStorage.setOrCreate<string>('foliaPendingLanSyncPin', resolvedPin);
+          AppStorage.setOrCreate<string>('foliaPendingLanSyncUrl', cleanUrl);
+          console.info(`[FoliaMobile] pending LAN mod sync: ${cleanUrl} (hasPin=${resolvedPin.length > 0})`);
         } else {
           console.warn('[FoliaMobile] rejected untrusted syncModsFromLan url');
         }

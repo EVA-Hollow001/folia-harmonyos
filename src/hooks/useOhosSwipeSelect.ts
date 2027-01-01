@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { isHarmonyMobile } from '../services/mobile/harmonyMobileHost';
 
 // 通用鸿蒙滑动选择（Scrub-to-Select）与随动沉浸光感 Hook。
@@ -51,6 +51,7 @@ export function useOhosSwipeSelect<T extends HTMLElement>({
     thresholdPx = 5,
 }: UseOhosSwipeSelectOptions) {
     const containerRef = useRef<T | null>(null);
+    const [boundNode, setBoundNode] = useState<T | null>(null);
     const glowHostRef = useRef<HTMLElement | null>(null);
     const swipeRef = useRef<SwipeState | null>(null);
     const touchActiveRef = useRef(false);
@@ -327,7 +328,7 @@ export function useOhosSwipeSelect<T extends HTMLElement>({
 
     // 原生 touch-action 与按需 passive:false 兜底：可滚动容器与 glowOnly 模式保持全 passive:true 不阻塞 120Hz 滚动
     useEffect(() => {
-        const el = containerRef.current;
+        const el = boundNode ?? containerRef.current;
         if (!el) return;
         if (disabled) {
             hideGlow();
@@ -489,10 +490,11 @@ export function useOhosSwipeSelect<T extends HTMLElement>({
                 clearSuppressTimerRef.current = null;
             }
         };
-    }, [axis, canEnterScrub, disabled, glowOnly, hideGlow, hitTestItem, isSwipeDisabledNow, scheduleClearSuppress, selectItemSafely, setScrubbingAttr, updateGlow]);
+    }, [axis, boundNode, canEnterScrub, disabled, glowOnly, hideGlow, hitTestItem, isSwipeDisabledNow, scheduleClearSuppress, selectItemSafely, setScrubbingAttr, updateGlow]);
 
     const bindRef = useCallback((node: T | null) => {
         containerRef.current = node;
+        setBoundNode(prev => (prev === node ? prev : node));
     }, []);
 
     const bindGlowHost = useCallback((node: HTMLElement | null) => {

@@ -1412,6 +1412,7 @@ export default {
       "playback-volume-up": { "title": "Volume up", "description": "Raise the volume by 5%" },
       "playback-volume-down": { "title": "Volume down", "description": "Lower the volume by 5%" },
       "playback-shuffle": { "title": "Shuffle queue", "description": "Shuffle current play queue" },
+      "playback-true-random": { "title": "True random mode", "description": "Draw every next track independently via CSPRNG with Previous history" },
       "playback-clear-queue": { "title": "Clear queue", "description": "Remove all songs from the current play queue" },
       "playback-undo-queue-replace": { "title": "Undo mod queue replacement", "description": "Bring back the play queue from before a mod replaced it" },
       "theme-generate-current": { "title": "Generate AI theme", "description": "Generate an AI theme for the current song" },

@@ -48,9 +48,15 @@ export async function invokeOhosHarmony<T = Record<string, unknown>>(action: str
     const srPort = typeof window !== 'undefined'
         ? ((window as unknown as { __ohosSrPort?: number }).__ohosSrPort || 19761)
         : 19761;
+    const srToken = typeof window !== 'undefined'
+        ? String((window as unknown as { __ohosSrToken?: string }).__ohosSrToken || '')
+        : '';
     const resp = await fetch(`http://127.0.0.1:${srPort}/harmony-action?action=${encodeURIComponent(action)}`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+            'Content-Type': 'application/json',
+            ...(srToken ? { 'X-Folia-Sr-Token': srToken } : {}),
+        },
         body: JSON.stringify(payload),
     });
     return await resp.json() as T;

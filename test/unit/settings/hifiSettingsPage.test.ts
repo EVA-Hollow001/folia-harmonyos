@@ -19,6 +19,10 @@ vi.mock('react-i18next', () => ({
     useTranslation: () => ({
         t: (key: string, options?: Record<string, unknown>) => (options ? `${key}:${JSON.stringify(options)}` : key),
     }),
+    initReactI18next: {
+        type: '3rdParty',
+        init: () => {},
+    },
 }));
 
 // The real dialog is a portal sheet; the page only needs the question asked and answered.

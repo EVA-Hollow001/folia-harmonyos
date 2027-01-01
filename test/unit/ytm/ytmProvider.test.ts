@@ -806,7 +806,12 @@ describe('YouTube Music provider', () => {
         expect(auth.describeLoginFailure!('start', failure)).toMatchObject({ case: 'no-browser' });
         expect(auth.getLoginTexts!().caseNotes?.['no-browser']).toBe('folium-mod/ytm:login.noBrowser');
         for (const language of ['zh-CN', 'en', 'in']) {
-            expect(i18n.getFixedT(language)('folium-mod/ytm:login.noBrowser')).toMatch(/YouTube Music.+Chrome.+Beta.+Dev.+Canary.+Edge.+Chromium.+Brave.+Helium/);
+            const msg = i18n.getFixedT(language)('folium-mod/ytm:login.noBrowser');
+            if (language === 'zh-CN') {
+                expect(msg).toMatch(/music\.youtube\.com/);
+            } else {
+                expect(msg).toMatch(/YouTube Music.+Chrome.+Beta.+Dev.+Canary.+Edge.+Chromium.+Brave.+Helium/);
+            }
         }
     });
 

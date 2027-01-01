@@ -32,6 +32,18 @@ interface MobileHifiBridge {
     hifiPause?: () => Promise<void>;
     hifiSeek?: (positionSec: number) => Promise<void>;
     hifiStop?: () => Promise<void>;
+    hifiPreloadNext?: (req: {
+        trackKey: string;
+        songKey: string;
+        sourceKind: 'local' | 'navidrome';
+        localSourceKey?: string | null;
+        localAudioId?: string;
+        url: string;
+        startSec: number;
+        paused: boolean;
+        loopFile: boolean;
+    }) => Promise<boolean>;
+    hifiClearNext?: () => Promise<void>;
     hifiSetLoopFile?: (loop: boolean) => Promise<void>;
     hifiSnapshot?: () => Promise<HifiEngineState | null>;
     hifiListDevices?: () => Promise<HifiDevice[]>;
@@ -174,8 +186,42 @@ export function getMobileHifiApi(): HifiApi | undefined {
         seek: async (posSec: number) => { await bridge.hifiSeek?.(posSec); },
         stop: async () => { await bridge.hifiStop?.(); },
         setLoopFile: async (loop: boolean) => { await bridge.hifiSetLoopFile?.(loop); },
-        preloadNext: async () => false,
-        clearNext: async () => undefined,
+        preloadNext: async (req: HifiLoadRequest): Promise<boolean> => {
+            if (typeof bridge.hifiPreloadNext !== 'function') return false;
+            try {
+                if (req.source.kind === 'navidrome') {
+                    return Boolean(await bridge.hifiPreloadNext({
+                        trackKey: req.trackKey,
+                        songKey: req.songKey,
+                        sourceKind: 'navidrome',
+                        url: req.source.url,
+                        startSec: 0,
+                        paused: false,
+                        loopFile: false,
+                    }));
+                }
+                const localAudioId = extractMobileLocalAudioId(req);
+                if (!localAudioId) return false;
+                return Boolean(await bridge.hifiPreloadNext({
+                    trackKey: req.trackKey,
+                    songKey: req.songKey,
+                    sourceKind: 'local',
+                    localSourceKey: req.source.sourceKey,
+                    localAudioId,
+                    url: '',
+                    startSec: 0,
+                    paused: false,
+                    loopFile: false,
+                }));
+            } catch {
+                return false;
+            }
+        },
+        clearNext: async () => {
+            if (typeof bridge.hifiClearNext === 'function') {
+                await bridge.hifiClearNext();
+            }
+        },
         getSnapshot: async () => (await bridge.hifiSnapshot?.()) ?? ({
             status: 'idle',
             processRunning: false,

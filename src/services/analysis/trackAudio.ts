@@ -37,9 +37,11 @@ export const registerLocalTrackFileReader = (reader: LocalTrackFileReader | null
     localFileReader = reader;
 };
 
-/** A blob: or file: URL, or a local file song, is already on this machine: reading it is free. */
-export const isLocalAudioUrl = (song: SongResult, audioUrl: string): boolean =>
-    audioUrl.startsWith('blob:') || audioUrl.startsWith('file:') || getPlaybackSourceRef(song).kind === 'local';
+/** A blob: or file: URL, a local file song, or a library server song (Navidrome) is already ours to read. */
+export const isLocalAudioUrl = (song: SongResult, audioUrl: string): boolean => {
+    const kind = getPlaybackSourceRef(song).kind;
+    return audioUrl.startsWith('blob:') || audioUrl.startsWith('file:') || kind === 'local' || kind === 'navidrome';
+};
 
 /**
  * The bytes, a reason there are none, or null when nothing local has them - the point at which a

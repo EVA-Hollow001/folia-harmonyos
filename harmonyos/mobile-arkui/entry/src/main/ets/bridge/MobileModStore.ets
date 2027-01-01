@@ -538,6 +538,37 @@ export class MobileModStore {
     return this.listMods();
   }
 
+  private replaceDirAtomically(srcDir: string, targetDir: string): void {
+    const backupDir = `${targetDir}.bak_${Date.now()}`;
+    let hasBackup = false;
+    try {
+      if (fs.accessSync(targetDir)) {
+        fs.renameSync(targetDir, backupDir);
+        hasBackup = true;
+      }
+    } catch {
+      hasBackup = false;
+    }
+    try {
+      fs.moveDirSync(srcDir, targetDir);
+    } catch (err) {
+      if (hasBackup) {
+        try {
+          if (!fs.accessSync(targetDir)) {
+            fs.renameSync(backupDir, targetDir);
+          }
+        } catch {
+          // ignore rollback error
+        }
+      }
+      const e = err as BusinessError;
+      throw new Error(`替换模组目录失败: ${e?.message ?? String(err)}`);
+    }
+    if (hasBackup) {
+      this.removeDirRecursive(backupDir);
+    }
+  }
+
   private removeDirRecursive(dirPath: string): void {
     try {
       if (!fs.accessSync(dirPath)) return;
@@ -716,8 +747,7 @@ export class MobileModStore {
       }
 
       const targetDir = `${this.modsDir}/${manifest.id}`;
-      this.removeDirRecursive(targetDir);
-      fs.moveDirSync(modRoot, targetDir);
+      this.replaceDirAtomically(modRoot, targetDir);
       if (modRoot !== tmpOut) {
         this.removeDirRecursive(tmpOut);
       }
@@ -977,8 +1007,7 @@ export class MobileModStore {
         return { ok: false, error: '该模组缺少移动端入口文件' };
       }
       const targetDir = `${this.modsDir}/${manifest.id}`;
-      this.removeDirRecursive(targetDir);
-      fs.moveDirSync(modRoot, targetDir);
+      this.replaceDirAtomically(modRoot, targetDir);
       if (modRoot !== tmpOut) this.removeDirRecursive(tmpOut);
       const reg = this.readRegistry();
       reg.enabled[manifest.id] = true;

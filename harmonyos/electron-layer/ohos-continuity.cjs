@@ -113,7 +113,19 @@ function install() {
     const timer = setTimeout(() => safeReply(JSON.stringify({ source: 'folia-harmony', ts: Date.now(), timeout: true })), 1800);
     if (timer && typeof timer.unref === 'function') timer.unref();
     wc.executeJavaScript(COLLECT_JS, true)
-      .then((s) => { clearTimeout(timer); log('continue payload: ' + String(s).slice(0, 300)); safeReply(s); })
+      .then((s) => {
+        clearTimeout(timer);
+        let out = s;
+        try {
+          const parsed = typeof s === 'string' ? JSON.parse(s) : s;
+          if (parsed && parsed.engine === 'mpv' && !parsed.url && global.__ohosLastHifiStreamUrl && global.__ohosLastHifiStreamUrl.url) {
+            parsed.url = global.__ohosLastHifiStreamUrl.url;
+            out = JSON.stringify(parsed);
+          }
+        } catch (_) {}
+        log('continue payload: ' + String(out).slice(0, 300));
+        safeReply(out);
+      })
       .catch((e) => { clearTimeout(timer); log('collect failed: ' + String(e)); safeReply(JSON.stringify({ source: 'folia-harmony', error: String(e) })); });
   });
 

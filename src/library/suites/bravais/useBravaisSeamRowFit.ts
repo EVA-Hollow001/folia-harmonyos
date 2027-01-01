@@ -49,7 +49,7 @@ export const resolveSeamRowFit = ({
     for (let cells = max; cells >= 0; cells -= 1) {
         if (fits(nav.noShortcuts, account.compact, cells)) return { level: 'untitled', shortcuts: false, accountCompact: true, pageRows: cells, overflowing: false };
     }
-    return { level: 'untitled', shortcuts: false, accountCompact: true, pageRows: 0, overflowing: !fits(nav.noShortcuts, account.compact, 0) };
+    return { level: 'short', shortcuts: false, accountCompact: true, pageRows: 0, overflowing: !fits(nav.short, account.compact, 0) };
 };
 
 const FITS: BravaisSeamRowFit = { level: 'titled', shortcuts: true, accountCompact: false, pageRows: Number.POSITIVE_INFINITY, overflowing: false };

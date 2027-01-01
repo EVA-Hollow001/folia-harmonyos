@@ -134,8 +134,16 @@ app.on('web-contents-created', (_event, contents) => {
     } catch (_) {
       return;
     }
-    // executeJavaScript 默认在主 world 执行：给 Folia 页面打上马良高性能偏好、context lost 恢复与诊断接口。
-    contents.executeJavaScript(rendererPatch, true).catch((error) => {
+    // executeJavaScript 默认在主 world 执行：注入本地 SR Token/端口，并打上马良高性能偏好、context lost 恢复与诊断接口。
+    let bootstrapPrefix = '';
+    try {
+      const srMod = global.__ohosXengineSr || require('./ohos-xengine-sr.cjs');
+      const srTok = typeof srMod.getToken === 'function' ? srMod.getToken() : '';
+      const srPort = typeof srMod.getPort === 'function' ? srMod.getPort() : 0;
+      bootstrapPrefix = `window.__ohosSrToken=${JSON.stringify(srTok)};`
+        + (srPort > 0 ? `window.__ohosSrPort=${Number(srPort)};` : '');
+    } catch (_) {}
+    contents.executeJavaScript(bootstrapPrefix + rendererPatch, true).catch((error) => {
       console.warn('[ohos-gpu] renderer patch failed:', error);
     });
   });
@@ -146,7 +154,10 @@ app.on('web-contents-created', (_event, contents) => {
 
 // === OHOS Single-window PerfCheck compatibility (avoid multi-BrowserWindow startAbility deadlock on HarmonyOS) ===
 
-try { require('./ohos-xengine-sr.cjs').startServer(); } catch (e) { console.warn('[ohos-gpu] XEG-SR start err:', e); }
+try {
+  global.__ohosXengineSr = require('./ohos-xengine-sr.cjs');
+  global.__ohosXengineSr.startServer();
+} catch (e) { console.warn('[ohos-gpu] XEG-SR start err:', e); }
 
 // Load mpv bridge install before upstream main.cjs requires mpvSession.cjs / mpvRuntime.cjs.
 try { require('./ohos-hifi-mpv.cjs').install(); } catch (e) { console.warn('[ohos-hifi] install failed:', e); }
@@ -163,11 +174,10 @@ try {
   global.__ohosUsbDac.installMediaKeyFallback();
 } catch (e) { console.warn('[ohos-usb-dac] install failed:', e); }
 
-// Lightweight LAN sync server (0.0.0.0:18923) for one-click Pad <-> Phone settings & pure-client mods sync.
+// Lightweight LAN sync server (0.0.0.0:18923) — opt-in on demand from Cloud Sync settings.
 try {
   global.__ohosLanSync = require('./ohos-lan-sync.cjs');
-  global.__ohosLanSync.start();
-} catch (e) { console.warn('[ohos-lan-sync] start failed:', e); }
+} catch (e) { console.warn('[ohos-lan-sync] load failed:', e); }
 
 // Native blur -> handmade HarmonyOS glass bridge (before upstream main.cjs).
 try { require('./ohos-native-blur.cjs').install(); } catch (e) { console.warn('[ohos-blur] install failed:', e); }

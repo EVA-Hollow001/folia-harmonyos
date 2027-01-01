@@ -101,6 +101,8 @@ const validConfig = (overrides: Record<string, unknown> = {}) => ({
     softwareVolume: false,
     volume: 100,
     muted: false,
+    replayGainMode: 'off',
+    replayGainDb: 0,
     ...overrides,
 });
 

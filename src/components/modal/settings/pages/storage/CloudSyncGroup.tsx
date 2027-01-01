@@ -29,24 +29,75 @@ export const CloudSyncGroup: React.FC = () => {
     const [cfg, setCfg] = useState<CloudSyncConfig>(() => loadCloudSyncConfig());
     const [busy, setBusy] = useState(false);
     const [msg, setMsg] = useState('');
-    const [lanTip, setLanTip] = useState('');
+    const [lanInfo, setLanInfo] = useState<{ running: boolean; port: number; ips: string[]; pin: string } | null>(null);
     const [showPaste, setShowPaste] = useState(false);
     const [pasteText, setPasteText] = useState('');
     const fileInputRef = useRef<HTMLInputElement>(null);
     const isMobile = detectSyncPlatform() === 'openharmony-mobile';
+    const harmonyInvoke = (window as unknown as {
+        electron?: { ohosHarmony?: { invoke?: (a: string, p?: Record<string, unknown>) => Promise<{ ok?: boolean; running?: boolean; port?: number; ips?: string[]; pin?: string; error?: string }> } };
+    }).electron?.ohosHarmony?.invoke;
+
+    const refreshLanInfo = async () => {
+        if (!harmonyInvoke) return;
+        try {
+            const res = await harmonyInvoke('lanSyncInfo');
+            if (res && res.ok) {
+                setLanInfo({
+                    running: Boolean(res.running),
+                    port: res.port || 18923,
+                    ips: Array.isArray(res.ips) ? res.ips : [],
+                    pin: typeof res.pin === 'string' ? res.pin : '',
+                });
+            }
+        } catch {
+            // ignore
+        }
+    };
 
     useEffect(() => {
-        const invoke = (window as unknown as {
-            electron?: { ohosHarmony?: { invoke?: (a: string, p?: Record<string, unknown>) => Promise<{ ok?: boolean; port?: number; ips?: string[] }> } };
-        }).electron?.ohosHarmony?.invoke;
-        if (!invoke) return;
-        invoke('lanSyncInfo').then((res) => {
-            if (res && res.ok && Array.isArray(res.ips) && res.ips.length > 0) {
-                const port = res.port || 18923;
-                setLanTip(`本机局域网同步服务已就绪：${res.ips.map(ip => `${ip}:${port}`).join(' / ')}`);
-            }
-        }).catch(() => undefined);
+        void refreshLanInfo();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
+
+    const handleToggleLanServer = async () => {
+        if (!harmonyInvoke) return;
+        setBusy(true);
+        try {
+            const action = lanInfo?.running ? 'lanSyncStop' : 'lanSyncStart';
+            const res = await harmonyInvoke(action);
+            if (res && res.ok) {
+                setLanInfo({
+                    running: Boolean(res.running),
+                    port: res.port || 18923,
+                    ips: Array.isArray(res.ips) ? res.ips : [],
+                    pin: typeof res.pin === 'string' ? res.pin : '',
+                });
+                setMsg(res.running ? '已开启局域网快传服务' : '已关闭局域网快传服务');
+            }
+        } finally {
+            setBusy(false);
+        }
+    };
+
+    const handleRegenerateLanPin = async () => {
+        if (!harmonyInvoke) return;
+        setBusy(true);
+        try {
+            const res = await harmonyInvoke('lanSyncSetPin', { regenerate: true });
+            if (res && res.ok) {
+                setLanInfo({
+                    running: Boolean(res.running),
+                    port: res.port || 18923,
+                    ips: Array.isArray(res.ips) ? res.ips : [],
+                    pin: typeof res.pin === 'string' ? res.pin : '',
+                });
+                setMsg('已重新生成 6 位配对口令');
+            }
+        } finally {
+            setBusy(false);
+        }
+    };
 
     const patch = (next: Partial<CloudSyncConfig>) => {
         setCfg(prev => {
@@ -384,8 +435,27 @@ export const CloudSyncGroup: React.FC = () => {
 
             {cfg.provider === 'lan' && (
                 <>
-                    <Row label="平板局域网地址" hint={lanTip || '平板端打开 Folia 后自动在 18923 端口开启同步服务'} below={<TextField value={cfg.lanHost} onChange={v => patch({ lanHost: v })} placeholder="192.168.8.106:18923" />} />
-                    <Row label="配对口令" below={<TextField value={cfg.lanPin} onChange={v => patch({ lanPin: v })} placeholder="默认 folia" />} />
+                    {harmonyInvoke && (
+                        <Row
+                            label="本机快传服务"
+                            hint={lanInfo?.running
+                                ? `已开启：${lanInfo.ips.map(ip => `${ip}:${lanInfo.port}`).join(' / ') || `0.0.0.0:${lanInfo.port}`} · 配对口令：${lanInfo.pin || '------'}`
+                                : '默认关闭以保障局域网安全，同步时按需开启并核对 6 位配对口令'}
+                        >
+                            <Button variant={lanInfo?.running ? 'quiet' : 'primary'} disabled={busy} onClick={() => void handleToggleLanServer()}>
+                                {lanInfo?.running ? '关闭服务' : '开启服务'}
+                            </Button>
+                            <Button variant="quiet" disabled={busy} onClick={() => void handleRegenerateLanPin()}>重置口令</Button>
+                        </Row>
+                    )}
+                    <Row
+                        label="平板局域网地址"
+                        hint={lanInfo?.running
+                            ? `当前监听端口 ${lanInfo.port}`
+                            : '请先在平板端「云同步 → 局域网快传」按需开启服务并填写地址与口令'}
+                        below={<TextField value={cfg.lanHost} onChange={v => patch({ lanHost: v })} placeholder="192.168.8.106:18923" />}
+                    />
+                    <Row label="配对口令" below={<TextField value={cfg.lanPin} onChange={v => patch({ lanPin: v })} placeholder="请输入平板端显示的 6 位口令" />} />
                 </>
             )}
 

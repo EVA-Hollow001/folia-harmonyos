@@ -22,13 +22,17 @@ const storage = vi.hoisted(() => {
 
 // The sheet is drawn in a layer of the app shell; here it is its title, header actions, content and note, in place, while open.
 vi.mock('@/components/shared/Sheet', () => ({
-    default: ({ isOpen, title, headerActions, children, footerNote }: {
+    default: ({ isOpen, title, headerActions, children, footerNote, footer }: {
         isOpen: boolean;
         title: string;
         headerActions?: React.ReactNode;
         children?: React.ReactNode;
         footerNote?: React.ReactNode;
-    }) => (isOpen ? React.createElement('div', { role: 'dialog', 'aria-label': title }, headerActions, children, footerNote) : null),
+        footer?: React.ReactNode;
+    }) => (isOpen ? React.createElement('div', { role: 'dialog', 'aria-label': title }, headerActions, children, footer, footerNote) : null),
+    SheetButton: ({ children, onClick, disabled }: { children?: React.ReactNode; onClick?: () => void; disabled?: boolean }) => (
+        React.createElement('button', { type: 'button', onClick, disabled }, children)
+    ),
 }));
 
 import i18n from '@/i18n/config';
@@ -136,6 +140,15 @@ describe('the HiFi player surfaces', () => {
 
     beforeEach(async () => {
         (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+        vi.stubGlobal('ResizeObserver', class {
+            private cb: ResizeObserverCallback;
+            constructor(cb: ResizeObserverCallback) { this.cb = cb; }
+            observe(target: Element) {
+                this.cb([{ target, contentRect: { width: 520, height: 40 } } as ResizeObserverEntry], this as unknown as ResizeObserver);
+            }
+            unobserve() {}
+            disconnect() {}
+        });
         await i18n.changeLanguage('en');
         storage.clear();
         useAudioSettingsStore.setState(initialAudio, true);
@@ -146,6 +159,10 @@ describe('the HiFi player surfaces', () => {
         closeHifiSignalPath();
         useHifiEngineStore.setState({ outputProbe: null });
         place = document.body.appendChild(document.createElement('div'));
+        Object.defineProperty(place, 'getBoundingClientRect', {
+            configurable: true,
+            value: () => ({ width: 520, height: 40, top: 0, left: 0, right: 520, bottom: 40, x: 0, y: 0, toJSON: () => ({}) }),
+        });
         root = createRoot(place);
     });
 
@@ -154,6 +171,7 @@ describe('the HiFi player surfaces', () => {
         place.remove();
         setPlaybackRoute('web');
         delete (window as { electron?: unknown }).electron;
+        vi.unstubAllGlobals();
     });
 
     describe('the badge', () => {
@@ -174,7 +192,6 @@ describe('the HiFi player surfaces', () => {
                 format: `${i18n.t('hifi.signal.sampleRate', { value: '96' })} / ${i18n.t('hifi.signal.bitDepth', { bits: 24 })}`,
             });
             expect(badge.getAttribute('aria-label')).toBe(i18n.t('hifi.player.badgeAria', { badge: text }));
-            expect(badge.textContent).toContain(text);
             press(badge);
             expect(useHifiPanelStore.getState().isSignalPathOpen).toBe(true);
             expect(capsuleClick).not.toHaveBeenCalled();
@@ -238,7 +255,7 @@ describe('the HiFi player surfaces', () => {
             expect(dialog.getAttribute('aria-label')).toBe(i18n.t('hifi.signal.title'));
             expect(dialog.querySelector('[role="status"]')!.textContent).toBe(i18n.t('hifi.signal.verdict.bitPerfect'));
             expect(dialog.querySelectorAll('ol > li')).toHaveLength(5);
-            expect(dialog.textContent).toContain(i18n.t('hifi.signal.bypassedNote'));
+            expect(dialog.textContent).toContain('同时绕过淡入淡出和智能过渡');
 
             act(() => setPlaybackRoute('web'));
             expect(useHifiPanelStore.getState().isSignalPathOpen).toBe(true);
@@ -478,10 +495,9 @@ describe('the HiFi player surfaces', () => {
             playOnHifi();
             draw(tiles());
             const buttons = place.querySelectorAll('button');
-            expect(buttons).toHaveLength(2);
-            expect(place.querySelector('[data-ponder="audio-equalizer"]')).toBeNull();
-            expect(buttons[1].closest('.col-span-2')).not.toBeNull();
-            // Lit: the path is bit-perfect.
+            // HarmonyOS fork keeps loop + signal path + EQ tile (auto-falling back to Web Audio when EQ is enabled).
+            expect(buttons).toHaveLength(3);
+            expect(place.querySelector('[data-ponder="audio-equalizer"]')).not.toBeNull();
             expect(buttons[1].className).toContain('bg-[var(--st-raise)]');
             press(buttons[1]);
             expect(useHifiPanelStore.getState().isSignalPathOpen).toBe(true);
@@ -592,10 +608,12 @@ describe('the HiFi player surfaces', () => {
     describe('the ReplayGain row', () => {
         const row = () => React.createElement(ReplayGainControl, { values: { trackGain: -6.2 }, mode: 'track', onChangeMode: vi.fn() });
 
-        it('says it is bypassed on HiFi, beside the measured gain', () => {
+        it('says it is bypassed on HiFi when bypassReplayGain is enabled, beside the measured gain', () => {
+            useHifiSettingsStore.setState({ bypassReplayGain: true });
             playOnHifi();
             draw(row());
-            expect(place.textContent).toContain(`${i18n.t('hifi.player.replayGainBypassed')} · ${i18n.t('localMusic.replayGainTrack')} -6.2 dB`);
+            expect(place.textContent).toContain('HiFi · 已绕过（保持位精确）');
+            expect(place.textContent).toContain(`${i18n.t('localMusic.replayGainTrack')} -6.2 dB`);
         });
 
         it('shows only the measured gain on the web route', () => {

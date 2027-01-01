@@ -1,10 +1,11 @@
-import { common } from '@kit.AbilityKit';
+import { bundleManager, common } from '@kit.AbilityKit';
 import { webview } from '@kit.ArkWeb';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { CastAnchorRect, FoliaMobileBridge } from '../bridge/FoliaMobileBridge';
 import { MobileModBundleItem } from '../bridge/MobileModStore';
+import { APP_ORIGIN, WebResourceRouter } from '../bridge/WebResourceRouter';
 
 interface LanSyncSnapshotPayload {
   pureMods?: MobileModBundleItem[];
@@ -18,60 +19,6 @@ interface LanSyncPullPayload {
 interface PendingOpenAudioPayload {
   uri?: string;
   seq?: string;
-}
-
-const APP_ORIGIN = 'https://folia.local';
-const LOCAL_AUDIO_PREFIX = 'https://folia.local/local-audio/';
-const MOBILE_MEDIA_PREFIX = 'https://folia.local/mobile-media/';
-const MOBILE_MODS_PREFIX = 'https://folia.local/mobile-mods/';
-const MOBILE_BLOB_PREFIX = 'https://folia.local/mobile-blob/';
-
-const MIME_MAP: Record<string, string> = {
-  'html': 'text/html',
-  'htm': 'text/html',
-  'js': 'application/javascript',
-  'mjs': 'application/javascript',
-  'css': 'text/css',
-  'json': 'application/json',
-  'svg': 'image/svg+xml',
-  'png': 'image/png',
-  'jpg': 'image/jpeg',
-  'jpeg': 'image/jpeg',
-  'webp': 'image/webp',
-  'gif': 'image/gif',
-  'ico': 'image/x-icon',
-  'wasm': 'application/wasm',
-  'woff': 'font/woff',
-  'woff2': 'font/woff2',
-  'ttf': 'font/ttf',
-  'mp3': 'audio/mpeg',
-  'flac': 'audio/flac',
-  'wav': 'audio/wav',
-  'm4a': 'audio/mp4',
-  'ogg': 'audio/ogg',
-  'mp4': 'video/mp4',
-  'm4v': 'video/mp4',
-  'webm': 'video/webm',
-  'mov': 'video/quicktime',
-  'webmanifest': 'application/manifest+json',
-  'txt': 'text/plain',
-};
-
-function guessMime(path: string): string {
-  const clean = path.split('?')[0].split('#')[0];
-  const dot = clean.lastIndexOf('.');
-  if (dot < 0) return 'application/octet-stream';
-  const ext = clean.substring(dot + 1).toLowerCase();
-  return MIME_MAP[ext] ?? 'application/octet-stream';
-}
-
-function isBinaryMime(mime: string): boolean {
-  return mime.startsWith('image/') && !mime.includes('svg')
-    || mime.startsWith('audio/')
-    || mime.startsWith('video/')
-    || mime.startsWith('font/')
-    || mime === 'application/wasm'
-    || mime === 'application/octet-stream';
 }
 
 function isTrustedLanSyncUrl(raw: string): boolean {
@@ -109,6 +56,7 @@ function isTrustedLanSyncUrl(raw: string): boolean {
 struct Index {
   private webController: webview.WebviewController = new webview.WebviewController();
   private bridge: FoliaMobileBridge | null = null;
+  private resourceRouter: WebResourceRouter = new WebResourceRouter();
   private abilityContext: common.UIAbilityContext | null = null;
   private debugLogPath: string = '';
   private debugLogBytes: number = 0;
@@ -123,6 +71,7 @@ struct Index {
   @StorageProp('systemColorMode') @Watch('onSystemColorModeChanged') systemColorMode: string = '';
   @StorageProp('foliaPendingContinuation') @Watch('onPendingContinuationChanged') pendingContinuation: string = '';
   @StorageProp('foliaPendingLanSyncUrl') @Watch('onPendingLanSyncChanged') pendingLanSyncUrl: string = '';
+  @StorageProp('foliaPendingLanSyncPin') pendingLanSyncPin: string = '';
   @StorageProp('foliaPendingOpenAudioPayload') @Watch('onPendingOpenAudioChanged') pendingOpenAudioPayload: string = '';
   private lanSyncRunning: boolean = false;
   private externalAudioInFlight: boolean = false;
@@ -156,8 +105,15 @@ struct Index {
     } catch {
       // ignore
     }
+    let isDebugApp = false;
     try {
-      webview.WebviewController.setWebDebuggingAccess(true);
+      const bInfo = bundleManager.getBundleInfoForSelfSync(bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_APPLICATION);
+      isDebugApp = Boolean(bInfo?.appInfo?.debug);
+    } catch {
+      isDebugApp = false;
+    }
+    try {
+      webview.WebviewController.setWebDebuggingAccess(isDebugApp);
     } catch {
       // ignore
     }
@@ -284,10 +240,16 @@ struct Index {
 
   private async triggerPendingLanSync(): Promise<void> {
     if (this.lanSyncRunning || !this.bridge || !this.pendingLanSyncUrl) return;
-    const targetBase = this.pendingLanSyncUrl.trim().replace(/\/+$/, '');
+    const targetBase = this.pendingLanSyncUrl.trim().split('#')[0].replace(/\/+$/, '');
+    const syncPin = this.pendingLanSyncPin.trim();
     AppStorage.setOrCreate<string>('foliaPendingLanSyncUrl', '');
+    AppStorage.setOrCreate<string>('foliaPendingLanSyncPin', '');
     if (!isTrustedLanSyncUrl(targetBase)) {
       this.appendDebugLog('[FoliaLanSync] rejected untrusted LAN sync url');
+      return;
+    }
+    if (!syncPin) {
+      this.appendDebugLog('[FoliaLanSync] skipped LAN sync: missing syncModsPin');
       return;
     }
     this.lanSyncRunning = true;
@@ -296,7 +258,7 @@ struct Index {
       const res = await this.bridge.netProxy.fetch({
         url: `${targetBase}/folia-sync/pull?scope=mobile`,
         method: 'GET',
-        headers: { 'X-Folia-Sync-Pin': 'folia' },
+        headers: { 'X-Folia-Sync-Pin': syncPin },
         timeoutMs: 90000,
         allowSelfSigned: true,
       });
@@ -340,316 +302,6 @@ struct Index {
       return true;
     }
     return false;
-  }
-
-  private handleLocalAudioRequest(url: string, headers: Array<Header>): WebResourceResponse | null {
-    if (!this.bridge) return this.buildErrorResponse(503, 'Service Unavailable');
-    const rawId = url.substring(LOCAL_AUDIO_PREFIX.length).split('?')[0].split('#')[0];
-    const entry = this.bridge.localAudio.getEntry(rawId);
-    if (!entry) return this.buildErrorResponse(404, 'Not Found');
-    if (entry.size <= 0) {
-      // Lazily stat via a 1-byte probe so Range headers can validate against real file size
-      this.bridge.localAudio.readRange(rawId, 0, 0);
-    }
-
-    let start = 0;
-    let end = entry.size > 0 ? entry.size - 1 : 0;
-    let hasRange = false;
-    let invalidRange = false;
-    for (let i = 0; i < headers.length; i++) {
-      const h: Header = headers[i];
-      if (h.headerKey.toLowerCase() === 'range' && h.headerValue.startsWith('bytes=')) {
-        const rangePart = h.headerValue.substring(6).split(',')[0].trim();
-        const segs = rangePart.split('-');
-        const startStr = (segs[0] ?? '').trim();
-        const endStr = segs.length > 1 ? segs[1].trim() : '';
-        hasRange = true;
-        if (entry.size <= 0) {
-          invalidRange = true;
-          break;
-        }
-        if (startStr.length === 0 && endStr.length > 0) {
-          // 后缀范围 bytes=-suffix
-          const suffix = parseInt(endStr, 10);
-          if (isNaN(suffix) || suffix <= 0) {
-            invalidRange = true;
-            break;
-          }
-          start = Math.max(0, entry.size - suffix);
-          end = entry.size - 1;
-        } else {
-          const parsedStart = parseInt(startStr, 10);
-          if (isNaN(parsedStart) || parsedStart < 0 || parsedStart >= entry.size) {
-            invalidRange = true;
-            break;
-          }
-          start = parsedStart;
-          if (endStr.length > 0) {
-            const parsedEnd = parseInt(endStr, 10);
-            if (isNaN(parsedEnd) || parsedEnd < start) {
-              invalidRange = true;
-              break;
-            }
-            end = Math.min(parsedEnd, entry.size - 1);
-          } else {
-            end = Math.min(start + 2 * 1024 * 1024 - 1, entry.size - 1);
-          }
-        }
-        break;
-      }
-    }
-
-    if (invalidRange) {
-      const errResp = new WebResourceResponse();
-      errResp.setResponseData('');
-      errResp.setResponseMimeType('text/plain');
-      errResp.setResponseEncoding('utf-8');
-      errResp.setResponseCode(416);
-      errResp.setReasonMessage('Range Not Satisfiable');
-      errResp.setResponseHeader([
-        { headerKey: 'Accept-Ranges', headerValue: 'bytes' },
-        { headerKey: 'Content-Range', headerValue: `bytes */${entry.size}` },
-        { headerKey: 'Content-Length', headerValue: '0' },
-        { headerKey: 'Access-Control-Allow-Origin', headerValue: '*' },
-      ]);
-      return errResp;
-    }
-
-    const buf = this.bridge.localAudio.readRange(rawId, start, end);
-    if (!buf) return this.buildErrorResponse(404, 'Not Found');
-    if (buf.byteLength === 0 && hasRange) {
-      return this.buildErrorResponse(416, 'Range Not Satisfiable', [
-        { headerKey: 'Accept-Ranges', headerValue: 'bytes' },
-        { headerKey: 'Content-Range', headerValue: `bytes */${entry.size}` },
-      ]);
-    }
-    const resp = new WebResourceResponse();
-    resp.setResponseData(buf);
-    resp.setResponseMimeType(entry.mimeType);
-    resp.setResponseCode(hasRange ? 206 : 200);
-    resp.setReasonMessage(hasRange ? 'Partial Content' : 'OK');
-    const respHeaders: Array<Header> = [
-      { headerKey: 'Accept-Ranges', headerValue: 'bytes' },
-      { headerKey: 'Content-Length', headerValue: String(buf.byteLength) },
-      { headerKey: 'Access-Control-Allow-Origin', headerValue: '*' },
-    ];
-    if (hasRange && buf.byteLength > 0) {
-      const actualEnd = start + buf.byteLength - 1;
-      respHeaders.push({ headerKey: 'Content-Range', headerValue: `bytes ${start}-${actualEnd}/${entry.size}` });
-    }
-    resp.setResponseHeader(respHeaders);
-    return resp;
-  }
-
-  private buildErrorResponse(code: number, reason: string, extraHeaders?: Array<Header>): WebResourceResponse {
-    const errResp = new WebResourceResponse();
-    errResp.setResponseData('');
-    errResp.setResponseMimeType('text/plain');
-    errResp.setResponseEncoding('utf-8');
-    errResp.setResponseCode(code);
-    errResp.setReasonMessage(reason);
-    const hdrs: Array<Header> = [
-      { headerKey: 'Content-Length', headerValue: '0' },
-      { headerKey: 'Access-Control-Allow-Origin', headerValue: '*' },
-    ];
-    if (extraHeaders) {
-      for (let i = 0; i < extraHeaders.length; i++) hdrs.push(extraHeaders[i]);
-    }
-    errResp.setResponseHeader(hdrs);
-    return errResp;
-  }
-
-  private handleMobileMediaRequest(url: string, headers: Array<Header>): WebResourceResponse | null {
-    if (!this.bridge) return null;
-    const rawId = url.substring(MOBILE_MEDIA_PREFIX.length).split('?')[0].split('#')[0];
-    const entry = this.bridge.media.getEntry(rawId);
-    if (!entry) return this.buildErrorResponse(404, 'Not Found');
-
-    let start = 0;
-    let end = entry.size > 0 ? entry.size - 1 : 0;
-    let hasRange = false;
-    let invalidRange = false;
-    for (let i = 0; i < headers.length; i++) {
-      const h: Header = headers[i];
-      if (h.headerKey.toLowerCase() === 'range' && h.headerValue.startsWith('bytes=')) {
-        const rangePart = h.headerValue.substring(6).split(',')[0].trim();
-        const segs = rangePart.split('-');
-        const startStr = (segs[0] ?? '').trim();
-        const endStr = segs.length > 1 ? segs[1].trim() : '';
-        hasRange = true;
-        if (entry.size <= 0) {
-          invalidRange = true;
-          break;
-        }
-        if (startStr.length === 0 && endStr.length > 0) {
-          const suffix = parseInt(endStr, 10);
-          if (isNaN(suffix) || suffix <= 0) {
-            invalidRange = true;
-            break;
-          }
-          start = Math.max(0, entry.size - suffix);
-          end = entry.size - 1;
-        } else {
-          const parsedStart = parseInt(startStr, 10);
-          if (isNaN(parsedStart) || parsedStart < 0 || parsedStart >= entry.size) {
-            invalidRange = true;
-            break;
-          }
-          start = parsedStart;
-          if (endStr.length > 0) {
-            const parsedEnd = parseInt(endStr, 10);
-            if (isNaN(parsedEnd) || parsedEnd < start) {
-              invalidRange = true;
-              break;
-            }
-            end = Math.min(parsedEnd, entry.size - 1);
-          } else {
-            end = Math.min(start + 2 * 1024 * 1024 - 1, entry.size - 1);
-          }
-        }
-        break;
-      }
-    }
-
-    if (invalidRange) {
-      return this.buildErrorResponse(416, 'Range Not Satisfiable', [
-        { headerKey: 'Accept-Ranges', headerValue: 'bytes' },
-        { headerKey: 'Content-Range', headerValue: `bytes */${entry.size}` },
-      ]);
-    }
-
-    const buf = this.bridge.media.readRange(rawId, start, end);
-    if (!buf) return this.buildErrorResponse(404, 'Not Found');
-    if (buf.byteLength === 0 && hasRange) {
-      return this.buildErrorResponse(416, 'Range Not Satisfiable', [
-        { headerKey: 'Accept-Ranges', headerValue: 'bytes' },
-        { headerKey: 'Content-Range', headerValue: `bytes */${entry.size}` },
-      ]);
-    }
-    const resp = new WebResourceResponse();
-    resp.setResponseData(buf);
-    resp.setResponseMimeType(entry.mimeType);
-    resp.setResponseCode(hasRange ? 206 : 200);
-    resp.setReasonMessage(hasRange ? 'Partial Content' : 'OK');
-    const respHeaders: Array<Header> = [
-      { headerKey: 'Accept-Ranges', headerValue: 'bytes' },
-      { headerKey: 'Content-Length', headerValue: String(buf.byteLength) },
-      { headerKey: 'Access-Control-Allow-Origin', headerValue: '*' },
-    ];
-    if (hasRange && buf.byteLength > 0) {
-      respHeaders.push({ headerKey: 'Content-Range', headerValue: `bytes ${start}-${start + buf.byteLength - 1}/${entry.size}` });
-    }
-    resp.setResponseHeader(respHeaders);
-    return resp;
-  }
-
-  private handleIntercept(url: string, headers: Array<Header>): WebResourceResponse | null {
-    if (url.startsWith(LOCAL_AUDIO_PREFIX)) {
-      return this.handleLocalAudioRequest(url, headers);
-    }
-    if (url.startsWith(MOBILE_MEDIA_PREFIX)) {
-      return this.handleMobileMediaRequest(url, headers);
-    }
-    if (url.startsWith(MOBILE_BLOB_PREFIX) && this.bridge) {
-      const token = url.substring(MOBILE_BLOB_PREFIX.length).split('?')[0].split('#')[0];
-      const buf = this.bridge.readHttpBlob(token);
-      if (buf) {
-        const resp = new WebResourceResponse();
-        resp.setResponseData(buf);
-        resp.setResponseMimeType('application/octet-stream');
-        resp.setResponseCode(200);
-        resp.setReasonMessage('OK');
-        resp.setResponseHeader([
-          { headerKey: 'Content-Length', headerValue: String(buf.byteLength) },
-          { headerKey: 'Cache-Control', headerValue: 'no-store' },
-          { headerKey: 'Access-Control-Allow-Origin', headerValue: '*' },
-        ]);
-        return resp;
-      }
-      return this.buildErrorResponse(404, 'Not Found');
-    }
-    if (url.startsWith(MOBILE_MODS_PREFIX) && this.bridge) {
-      const rest = url.substring(MOBILE_MODS_PREFIX.length).split('?')[0].split('#')[0];
-      const slash = rest.indexOf('/');
-      if (slash > 0) {
-        const modId = rest.substring(0, slash);
-        let relPath = rest.substring(slash + 1);
-        try { relPath = decodeURIComponent(relPath); } catch { /* keep raw */ }
-        if (relPath.indexOf('..') >= 0 || relPath.indexOf('\\') >= 0) return this.buildErrorResponse(403, 'Forbidden');
-        const buf = this.bridge.mods.readModFile(modId, relPath);
-        if (buf) {
-          const mime = guessMime(relPath);
-          const resp = new WebResourceResponse();
-          resp.setResponseData(buf);
-          resp.setResponseMimeType(mime);
-          if (!isBinaryMime(mime)) resp.setResponseEncoding('utf-8');
-          resp.setResponseCode(200);
-          resp.setReasonMessage('OK');
-          resp.setResponseHeader([
-            { headerKey: 'Cache-Control', headerValue: 'no-store, no-cache, must-revalidate' },
-            { headerKey: 'Access-Control-Allow-Origin', headerValue: '*' },
-          ]);
-          return resp;
-        }
-      }
-      return this.buildErrorResponse(404, 'Not Found');
-    }
-    if (!url.startsWith(APP_ORIGIN)) {
-      return null;
-    }
-
-    let relPath = url.substring(APP_ORIGIN.length).split('?')[0].split('#')[0];
-    try { relPath = decodeURIComponent(relPath); } catch { /* keep raw */ }
-    if (relPath.indexOf('..') >= 0 || relPath.indexOf('\\') >= 0) {
-      return this.buildErrorResponse(403, 'Forbidden');
-    }
-    if (relPath === '' || relPath === '/') {
-      relPath = '/index.html';
-    }
-    if (relPath.startsWith('/')) {
-      relPath = relPath.substring(1);
-    }
-
-    if (!this.abilityContext) {
-      return null;
-    }
-    try {
-      const rawFilePath = `web/${relPath}`;
-      const content: Uint8Array = this.abilityContext.resourceManager.getRawFileContentSync(rawFilePath);
-      const mime = guessMime(relPath);
-      const resp = new WebResourceResponse();
-      const copyBuf = content.buffer.slice(content.byteOffset, content.byteOffset + content.byteLength);
-      resp.setResponseData(copyBuf);
-      resp.setResponseMimeType(mime);
-      if (!isBinaryMime(mime)) {
-        resp.setResponseEncoding('utf-8');
-      }
-      resp.setResponseCode(200);
-      resp.setReasonMessage('OK');
-      resp.setResponseHeader([
-        { headerKey: 'Cache-Control', headerValue: relPath === 'index.html' ? 'no-cache' : 'public, max-age=3600' },
-        { headerKey: 'Access-Control-Allow-Origin', headerValue: '*' },
-      ]);
-      return resp;
-    } catch (err) {
-      const e = err as BusinessError;
-      if (relPath.indexOf('.') < 0) {
-        try {
-          const fallback = this.abilityContext.resourceManager.getRawFileContentSync('web/index.html');
-          const resp = new WebResourceResponse();
-          resp.setResponseData(fallback.buffer.slice(fallback.byteOffset, fallback.byteOffset + fallback.byteLength));
-          resp.setResponseMimeType('text/html');
-          resp.setResponseEncoding('utf-8');
-          resp.setResponseCode(200);
-          resp.setReasonMessage('OK');
-          return resp;
-        } catch {
-          // ignore
-        }
-      }
-      console.warn(`[FoliaWeb] rawfile miss ${relPath}: ${e?.message ?? ''}`);
-      return null;
-    }
   }
 
   private isTrustedLocalOrPrivateHost(rawUrl: string): boolean {
@@ -884,6 +536,8 @@ struct Index {
                   hifiPause: function() { return call('hifiPause', {}); },
                   hifiSeek: function(positionSec) { return call('hifiSeek', { positionSec: positionSec }); },
                   hifiStop: function() { return call('hifiStop', {}); },
+                  hifiPreloadNext: function(req) { return call('hifiPreloadNext', req); },
+                  hifiClearNext: function() { return call('hifiClearNext', {}); },
                   hifiSetLoopFile: function(loop) { return call('hifiSetLoopFile', { loop: !!loop }); },
                   hifiSnapshot: function() { return call('hifiSnapshot', {}); },
                   hifiListDevices: function() { return call('hifiListDevices', {}); },
@@ -1441,7 +1095,12 @@ struct Index {
         ])
         .onInterceptRequest((event) => {
           if (!event || !event.request) return null;
-          return this.handleIntercept(event.request.getRequestUrl(), event.request.getRequestHeader());
+          return this.resourceRouter.handleIntercept(
+            event.request.getRequestUrl(),
+            event.request.getRequestHeader(),
+            this.bridge,
+            this.abilityContext,
+          );
         })
         .onConsole((event) => {
           if (event && event.message) {

@@ -1412,6 +1412,7 @@ export default {
       "playback-volume-up": { "title": "Volume naik", "description": "Naikkan volume 5%" },
       "playback-volume-down": { "title": "Volume turun", "description": "Turunkan volume 5%" },
       "playback-shuffle": { "title": "Acak antrean", "description": "Acak antrean putar saat ini" },
+      "playback-true-random": { "title": "Mode acak murni", "description": "Pilih lagu berikutnya secara independen dengan CSPRNG dan simpan riwayat Sebelumnya" },
       "playback-clear-queue": { "title": "Kosongkan antrean", "description": "Hapus semua lagu dari antrean putar saat ini" },
       "playback-undo-queue-replace": { "title": "Urungkan penggantian antrean oleh mod", "description": "Pulihkan antrean putar dari sebelum diganti oleh mod" },
       "theme-generate-current": { "title": "Buat tema AI", "description": "Buat tema AI untuk lagu saat ini" },

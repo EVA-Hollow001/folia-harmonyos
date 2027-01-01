@@ -34,6 +34,13 @@ export interface MobileHifiAudioParams {
   format: string;
 }
 
+export interface MobileHifiNextState {
+  trackKey: string;
+  songKey: string;
+  sourceKind: 'local' | 'navidrome';
+  localSourceKey: string | null;
+}
+
 export interface MobileHifiEngineState {
   status: 'stopped' | 'starting' | 'idle' | 'loading' | 'playing' | 'paused' | 'ended' | 'error';
   processRunning: boolean;
@@ -56,7 +63,7 @@ export interface MobileHifiEngineState {
   replayGainDb: number;
   replayGainBackend: string;
   track: null;
-  next: null;
+  next: MobileHifiNextState | null;
   errorCode: string | null;
   circuitOpen: boolean;
   seq: number;
@@ -85,6 +92,7 @@ export class MobileHifiService {
   private activeEntryId: number = 0;
   private pendingSeekSec: number = -1;
   private seekInFlight: boolean = false;
+  private nextReq: MobileHifiLoadReq | null = null;
   private liveVolumeOverride: boolean = false;
   private seq: number = 0;
   private clockSeq: number = 0;
@@ -408,7 +416,20 @@ export class MobileHifiService {
       if (type === 'start-file') {
         const peid = Number(ev['playlist_entry_id'] ?? 0);
         if (peid > 0) this.activeEntryId = peid;
-        if (this.pendingLoads > 0) this.pendingLoads -= 1;
+        if (this.pendingLoads > 0) {
+          this.pendingLoads -= 1;
+        } else if (this.nextReq) {
+          const promoted = this.nextReq;
+          this.nextReq = null;
+          this.state.trackKey = promoted.trackKey;
+          this.state.songKey = promoted.songKey ?? promoted.trackKey;
+          this.state.sourceKind = promoted.sourceKind ?? 'navidrome';
+          this.state.localSourceKey = promoted.localSourceKey ?? null;
+          this.state.positionSec = 0;
+          this.state.durationSec = null;
+          this.state.next = null;
+          this.pushState();
+        }
         this.seekInFlight = false;
         return;
       }
@@ -588,6 +609,8 @@ export class MobileHifiService {
   }
 
   load(req: MobileHifiLoadReq): boolean {
+    this.nextReq = null;
+    this.state.next = null;
     this.state.durationSec = null;
     this.state.audioParams = null;
     this.state.audioOutParams = null;
@@ -654,8 +677,8 @@ export class MobileHifiService {
         pairs.push(`${keys[i]}: ${req.headers[keys[i]]}`);
       }
     }
-    // 无论本首是否带自定义头，都必须显式覆盖/清空，防止上一首 Cookie/Referer 污染后续曲目
-    foliaNative.mpvSetPropAsync(this.handle, 'http-header-fields', pairs.join(','));
+    // 使用 MPV_FORMAT_NODE_ARRAY 设置列表，避免 User-Agent/Accept/Cookie 中的逗号被截断
+    foliaNative.mpvSetPropStringList(this.handle, 'http-header-fields', pairs);
 
     foliaNative.mpvSetPropAsync(this.handle, 'loop-file', req.loopFile ? 'inf' : 'no');
     // 在 loadfile 前先下发 pause，避免暂停载入时先瞬时出声再静音
@@ -740,6 +763,8 @@ export class MobileHifiService {
   }
 
   stop(): void {
+    this.nextReq = null;
+    this.state.next = null;
     if (this.directActive && this.usbDac) {
       this.usbDac.directStop();
       this.directActive = false;
@@ -755,6 +780,37 @@ export class MobileHifiService {
     this.state.durationSec = null;
     this.state.paused = true;
     this.pushState();
+  }
+
+  preloadNext(req: MobileHifiLoadReq): boolean {
+    if (this.directActive || !this.handle || !req.url) return false;
+    if (this.nextReq) {
+      foliaNative.mpvCommand(this.handle, ['playlist-clear']);
+      this.nextReq = null;
+      this.state.next = null;
+    }
+    const rc: number = foliaNative.mpvCommand(this.handle, ['loadfile', req.url, 'append']);
+    if (rc < 0) return false;
+    this.nextReq = req;
+    this.state.next = {
+      trackKey: req.trackKey,
+      songKey: req.songKey ?? req.trackKey,
+      sourceKind: req.sourceKind ?? 'navidrome',
+      localSourceKey: req.localSourceKey ?? null,
+    };
+    this.pushState();
+    return true;
+  }
+
+  clearNext(): void {
+    if (this.handle && (this.nextReq || this.state.next)) {
+      foliaNative.mpvCommand(this.handle, ['playlist-clear']);
+    }
+    this.nextReq = null;
+    if (this.state.next !== null) {
+      this.state.next = null;
+      this.pushState();
+    }
   }
 
   setLoopFile(loop: boolean): void {

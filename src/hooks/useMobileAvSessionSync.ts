@@ -105,6 +105,67 @@ const findActiveLineText = (lyrics: LyricData | null, lineIndex: number, positio
     return text.length > 80 ? text.slice(0, 80) : text;
 };
 
+const isWebViewLocalCoverUrl = (url: string): boolean => {
+    const trimmed = url.trim();
+    if (!trimmed) return false;
+    const lower = trimmed.toLowerCase();
+    if (lower.startsWith('data:image/')) return false;
+    if (lower.startsWith('blob:')) return true;
+    if (lower.startsWith('https://folia.local/') || lower.startsWith('http://folia.local/')) return true;
+    if (lower.startsWith('/__folia_cover/')) return true;
+    return lower.startsWith('/') && !lower.startsWith('//');
+};
+
+export const shouldConvertCoverToDataUrl = isWebViewLocalCoverUrl;
+
+const convertLocalCoverToDataUrl = (url: string, maxSide = 384, quality = 0.85): Promise<string | null> => (
+    new Promise((resolve) => {
+        if (typeof Image === 'undefined' || typeof document === 'undefined') {
+            resolve(null);
+            return;
+        }
+        let settled = false;
+        const img = new Image();
+        const finish = (value: string | null) => {
+            if (settled) return;
+            settled = true;
+            window.clearTimeout(timer);
+            img.onload = null;
+            img.onerror = null;
+            resolve(value);
+        };
+        const timer = window.setTimeout(() => finish(null), 5000);
+        img.crossOrigin = 'anonymous';
+        img.onload = () => {
+            try {
+                const nw = img.naturalWidth || img.width || 0;
+                const nh = img.naturalHeight || img.height || 0;
+                if (nw <= 0 || nh <= 0) {
+                    finish(null);
+                    return;
+                }
+                const scale = Math.min(1, maxSide / Math.max(nw, nh));
+                const w = Math.max(1, Math.round(nw * scale));
+                const h = Math.max(1, Math.round(nh * scale));
+                const canvas = document.createElement('canvas');
+                canvas.width = w;
+                canvas.height = h;
+                const ctx = canvas.getContext('2d');
+                if (!ctx) {
+                    finish(null);
+                    return;
+                }
+                ctx.drawImage(img, 0, 0, w, h);
+                finish(canvas.toDataURL('image/jpeg', quality));
+            } catch {
+                finish(null);
+            }
+        };
+        img.onerror = () => finish(null);
+        img.src = url;
+    })
+);
+
 export type UseMobileAvSessionSyncOptions = {
     audioRef: RefObject<HTMLAudioElement | null>;
     getDisplayAudioElement?: () => HTMLAudioElement | null;
@@ -146,6 +207,15 @@ export const useMobileAvSessionSync = ({
         offsetMs: 0,
         lrc: '',
     });
+    const localCoverCacheRef = useRef<{ rawUrl: string; dataUrl: string }>({ rawUrl: '', dataUrl: '' });
+    const localCoverInFlightRef = useRef<string>('');
+    const mountedRef = useRef<boolean>(true);
+    useEffect(() => {
+        mountedRef.current = true;
+        return () => {
+            mountedRef.current = false;
+        };
+    }, []);
 
     const latestRef = useRef({
         audioRef,
@@ -243,12 +313,35 @@ export const useMobileAvSessionSync = ({
         const album = getSongAlbumLabel(cur.displaySong) || '';
         const assetId = String(cur.displaySong.id ?? cur.displaySong.name);
 
+        const rawCoverUrl = cur.displayCoverUrl || '';
+        let resolvedCoverUrl = rawCoverUrl;
+        if (isWebViewLocalCoverUrl(rawCoverUrl)) {
+            if (localCoverCacheRef.current.rawUrl === rawCoverUrl) {
+                resolvedCoverUrl = localCoverCacheRef.current.dataUrl;
+            } else {
+                resolvedCoverUrl = '';
+                if (localCoverInFlightRef.current !== rawCoverUrl) {
+                    localCoverInFlightRef.current = rawCoverUrl;
+                    void convertLocalCoverToDataUrl(rawCoverUrl).then((dataUrl) => {
+                        if (localCoverInFlightRef.current === rawCoverUrl) {
+                            localCoverInFlightRef.current = '';
+                        }
+                        if (!mountedRef.current || !dataUrl) return;
+                        localCoverCacheRef.current = { rawUrl: rawCoverUrl, dataUrl };
+                        if ((latestRef.current.displayCoverUrl || '') === rawCoverUrl) {
+                            pushNowRef.current();
+                        }
+                    });
+                }
+            }
+        }
+
         void bridge.syncAvSession({
             assetId,
             title: cur.displaySong.name || 'Folia',
             artist,
             album,
-            coverUrl: cur.displayCoverUrl || '',
+            coverUrl: resolvedCoverUrl,
             lyric: lrc,
             singleLyricText,
             durationMs: Math.round(durationSec * 1000),

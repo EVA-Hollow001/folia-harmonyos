@@ -828,6 +828,7 @@ function ohosSpawnMpv(cmd, args, opts) {
       }
       if (c0 === 'stop') {
         directLoadSeq++;
+        global.__ohosLastHifiStreamUrl = null;
       }
       const usbDac = global.__ohosUsbDacApi;
       if (c0 === 'loadfile' && cmdArr.length >= 2) {
@@ -837,6 +838,11 @@ function ohosSpawnMpv(cmd, args, opts) {
         if (!isAppend) {
           directLoadSeq++;
           fallbackEntryMap = null;
+          if (/^https?:\/\//i.test(loadUrl) && !/^https?:\/\/(?:127\.0\.0\.1|localhost)(?::|\/|$)/i.test(loadUrl)) {
+            global.__ohosLastHifiStreamUrl = { url: loadUrl, ts: Date.now() };
+          } else {
+            global.__ohosLastHifiStreamUrl = null;
+          }
         }
         if (isAppend && (directActive || directStarting)) {
           reply('unsupported');

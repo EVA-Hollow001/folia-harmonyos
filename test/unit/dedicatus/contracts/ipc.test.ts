@@ -118,9 +118,18 @@ describe('D606 preload and the main process agree on the channels', () => {
     it('handles every channel preload invokes or sends', () => {
         const handles = new Set(main.filter(entry => entry.kind.startsWith('handle')).map(entry => entry.channel));
         const listens = new Set(main.filter(entry => entry.kind === 'on' || entry.kind === 'once').map(entry => entry.channel));
+        // HarmonyOS-only IPC channels registered inside harmonyos/electron-layer/*.cjs shims (loaded by ohos-main.cjs).
+        const ohosShimHandles = new Set([
+            'ohos-sr-frame',
+            'ohos-harmony-action',
+            'ohos-ext-audio:consume-pending',
+            'ohos-ext-audio:ack',
+            'ohos-ext-audio:read-range',
+            'ohos-ext-audio:get-url',
+        ]);
         const missing = preload
             .filter(entry => !isDynamic(entry.channel))
-            .filter(entry => (entry.kind === 'invoke' && !handles.has(entry.channel)) || (entry.kind === 'send' && !listens.has(entry.channel)))
+            .filter(entry => (entry.kind === 'invoke' && !handles.has(entry.channel) && !ohosShimHandles.has(entry.channel)) || (entry.kind === 'send' && !listens.has(entry.channel)))
             .map(entry => `electron/preload.cjs:${entry.line} ${entry.kind} ${entry.channel}`);
         expect(missing, 'D606：preload 调的通道主进程没有注册，运行时会报 No handler').toEqual([]);
     });

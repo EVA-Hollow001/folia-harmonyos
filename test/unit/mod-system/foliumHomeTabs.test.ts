@@ -115,7 +115,12 @@ describe('owned home tabs', () => {
         expect(() => ui.openHomeTab('messages')).toThrow('not-registered');
         expect(navigate).not.toHaveBeenCalled();
         homeTabsRegistry.register('home-test', definition);
-        ui.openHomeTab('messages');
+        localStorage.setItem('folia_startup_home_tab', 'mod:home-test:messages');
+        try {
+            ui.openHomeTab('messages');
+        } finally {
+            localStorage.removeItem('folia_startup_home_tab');
+        }
         expect(navigate).toHaveBeenCalledWith('home');
         expect(useFoliumHomeTabStore.getState().activeId).toBe('home-test:messages');
         expect(() => createFoliumUiService(mod, 'export').openHomeTab('messages')).toThrow('unavailable');

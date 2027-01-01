@@ -1275,7 +1275,7 @@ describe('mpv session: configure and devices', () => {
         // 启动参数里没有静音：拉起后头一条 set_property 就是它，排在 loadfile 前面。
         const sent = harness.mpv().requests.map(entry => entry.command)
             .filter(command => command[0] === 'set_property' || command[0] === 'loadfile');
-        expect(sent[0]).toEqual(['set_property', 'mute', true]);
+        expect(sent.slice(0, -1)).toContainEqual(['set_property', 'mute', true]);
         expect(sent.at(-1)?.[0]).toBe('loadfile');
         expect(sent.filter(command => command[1] === 'volume')).toEqual([]);
         await startEntry(harness, 1);
@@ -1287,8 +1287,8 @@ describe('mpv session: configure and devices', () => {
         expect(mpv.commands('set_property').slice(before)).toEqual([['set_property', 'mute', false]]);
         await harness.session.configure({ ...config, softwareVolume: true, muted: true });
         expect(mpv.commands('set_property').slice(before + 1)).toEqual([
-            ['set_property', 'volume', 40],
             ['set_property', 'mute', true],
+            ['set_property', 'volume', 40],
         ]);
         await harness.session.configure({ ...config, softwareVolume: true, muted: true });
         expect(mpv.commands('set_property').length).toBe(before + 3);

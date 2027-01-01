@@ -15,6 +15,7 @@ export const mpvInit: (handle: Object, onEvent: (eventJson: string) => void) => 
 export const mpvCommand: (handle: Object, args: string[]) => number;
 export const mpvObserve: (handle: Object, id: number, propName: string) => number;
 export const mpvSetPropAsync: (handle: Object, propName: string, value: string) => number;
+export const mpvSetPropStringList: (handle: Object, propName: string, values: string[]) => number;
 export const mpvDestroy: (handle: Object) => void;
 
 export const usbListAudioDevices: () => string;

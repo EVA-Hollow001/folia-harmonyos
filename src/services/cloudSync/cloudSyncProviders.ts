@@ -90,7 +90,7 @@ export const DEFAULT_CLOUD_SYNC_CONFIG: CloudSyncConfig = {
     pan115Token: '',
     pan115Cookie: '',
     lanHost: '',
-    lanPin: 'folia',
+    lanPin: '',
     includeSecrets: true,
     includeMods: true,
     includeDesktopMods: true,

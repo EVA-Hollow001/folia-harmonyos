@@ -197,6 +197,7 @@ struct MpvApi {
     int (*observe_property)(mpv_handle*, uint64_t, const char*, mpv_format) = nullptr;
     int (*unobserve_property)(mpv_handle*, uint64_t) = nullptr;
     int (*get_property_async)(mpv_handle*, uint64_t, const char*, mpv_format) = nullptr;
+    int (*set_property)(mpv_handle*, const char*, mpv_format, void*) = nullptr;
     int (*set_property_async)(mpv_handle*, uint64_t, const char*, mpv_format, void*) = nullptr;
     int (*request_log_messages)(mpv_handle*, const char*) = nullptr;
     mpv_event* (*wait_event)(mpv_handle*, double) = nullptr;
@@ -244,6 +245,7 @@ bool EnsureMpvLoaded() {
     loadSym(g_mpv.observe_property, "mpv_observe_property");
     loadSym(g_mpv.unobserve_property, "mpv_unobserve_property");
     loadSym(g_mpv.get_property_async, "mpv_get_property_async");
+    loadSym(g_mpv.set_property, "mpv_set_property");
     loadSym(g_mpv.set_property_async, "mpv_set_property_async");
     loadSym(g_mpv.request_log_messages, "mpv_request_log_messages");
     loadSym(g_mpv.wait_event, "mpv_wait_event");
@@ -725,6 +727,57 @@ napi_value MpvSetPropAsync(napi_env env, napi_callback_info info) {
     return res;
 }
 
+napi_value MpvSetPropStringList(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value argv[3];
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    int rc = -1;
+    if (argc >= 3) {
+        MpvCtx* ctx = nullptr;
+        napi_get_value_external(env, argv[0], reinterpret_cast<void**>(&ctx));
+        std::string name = GetString(env, argv[1]);
+        bool isArr = false;
+        napi_is_array(env, argv[2], &isArr);
+        if (ctx && ctx->handle && isArr) {
+            uint32_t len = 0;
+            napi_get_array_length(env, argv[2], &len);
+            std::vector<std::string> items;
+            items.reserve(len);
+            for (uint32_t i = 0; i < len; i++) {
+                napi_value elem = nullptr;
+                napi_get_element(env, argv[2], i, &elem);
+                items.push_back(GetString(env, elem));
+            }
+            if (g_mpv.set_property) {
+                std::vector<mpv_node> nodes(len);
+                for (uint32_t i = 0; i < len; i++) {
+                    nodes[i].format = MPV_FORMAT_STRING;
+                    nodes[i].u.string = const_cast<char*>(items[i].c_str());
+                }
+                mpv_node_list list;
+                list.num = static_cast<int>(len);
+                list.values = len > 0 ? nodes.data() : nullptr;
+                list.keys = nullptr;
+                mpv_node root;
+                root.format = MPV_FORMAT_NODE_ARRAY;
+                root.u.list = &list;
+                rc = g_mpv.set_property(ctx->handle, name.c_str(), MPV_FORMAT_NODE, &root);
+            } else if (g_mpv.set_property_async) {
+                std::string joined;
+                for (uint32_t i = 0; i < len; i++) {
+                    if (i > 0) joined.push_back(',');
+                    joined.append(items[i]);
+                }
+                const char* cval = joined.c_str();
+                rc = g_mpv.set_property_async(ctx->handle, 0, name.c_str(), MPV_FORMAT_STRING, &cval);
+            }
+        }
+    }
+    napi_value res = nullptr;
+    napi_create_int32(env, rc, &res);
+    return res;
+}
+
 napi_value MpvDestroy(napi_env env, napi_callback_info info) {
     size_t argc = 1;
     napi_value argv[1];
@@ -752,6 +805,7 @@ static napi_value Init(napi_env env, napi_value exports) {
         {"mpvCommand", nullptr, MpvCommand, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"mpvObserve", nullptr, MpvObserve, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"mpvSetPropAsync", nullptr, MpvSetPropAsync, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"mpvSetPropStringList", nullptr, MpvSetPropStringList, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"mpvDestroy", nullptr, MpvDestroy, nullptr, nullptr, nullptr, napi_default, nullptr},
     };
     napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);

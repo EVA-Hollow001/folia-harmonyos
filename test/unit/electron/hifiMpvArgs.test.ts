@@ -45,7 +45,7 @@ const BASE_ARGS = [
     '--audio-normalize-downmix=no',
     '--audio-channels=auto',
     '--volume=100',
-    '--volume-max=100',
+    '--volume-max=150',
     '--audio-fallback-to-null=no',
     '--audio-client-name=Folia HiFi',
 ];

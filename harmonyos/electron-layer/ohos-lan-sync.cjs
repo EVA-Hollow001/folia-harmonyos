@@ -5,13 +5,75 @@
 const http = require('http');
 const os = require('os');
 const zlib = require('zlib');
+const crypto = require('crypto');
 const { app, BrowserWindow } = require('electron');
 
 const PORT = 18923;
 const MAX_GUNZIP_BYTES = 160 * 1024 * 1024;
+const PIN_RATE_WINDOW_MS = 60 * 1000;
+const PIN_MAX_FAILURES = 10;
+const PIN_MAX_TRACKED_IPS = 256;
 let server = null;
-let lastPin = 'folia';
+let lastPin = generatePin();
 let quitHookRegistered = false;
+const failedPinByIp = new Map();
+
+function generatePin() {
+  return crypto.randomInt(100000, 1000000).toString();
+}
+
+function isAllowedOrigin(origin) {
+  if (origin === undefined || origin === null || origin === '') return true;
+  if (origin === 'null' || origin === 'https://folia.local') return true;
+  return /^http:\/\/127\.0\.0\.1(:\d{1,5})?$/.test(String(origin));
+}
+
+function corsHeadersFor(req) {
+  const origin = req && req.headers ? req.headers.origin : undefined;
+  const headers = {
+    'Access-Control-Allow-Headers': 'Content-Type, X-Folia-Sync-Pin, X-Folia-Sync-Gzip',
+    'Access-Control-Expose-Headers': 'X-Folia-Sync-Gzip',
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    'Vary': 'Origin',
+  };
+  if (origin && isAllowedOrigin(origin)) {
+    headers['Access-Control-Allow-Origin'] = String(origin);
+  }
+  return headers;
+}
+
+function verifyPin(provided, expected) {
+  const a = crypto.createHash('sha256').update(String(provided || ''), 'utf8').digest();
+  const b = crypto.createHash('sha256').update(String(expected || ''), 'utf8').digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
+function getClientIp(req) {
+  return String((req && req.socket && req.socket.remoteAddress) || 'unknown');
+}
+
+function isRateLimited(ip, nowMs) {
+  const rec = failedPinByIp.get(ip);
+  if (!rec) return false;
+  if (nowMs - rec.windowStart > PIN_RATE_WINDOW_MS) {
+    failedPinByIp.delete(ip);
+    return false;
+  }
+  return rec.count >= PIN_MAX_FAILURES;
+}
+
+function recordPinFailure(ip, nowMs) {
+  if (failedPinByIp.size >= PIN_MAX_TRACKED_IPS && !failedPinByIp.has(ip)) {
+    const oldestKey = failedPinByIp.keys().next().value;
+    if (oldestKey !== undefined) failedPinByIp.delete(oldestKey);
+  }
+  const rec = failedPinByIp.get(ip);
+  if (!rec || nowMs - rec.windowStart > PIN_RATE_WINDOW_MS) {
+    failedPinByIp.set(ip, { count: 1, windowStart: nowMs });
+  } else {
+    rec.count += 1;
+  }
+}
 
 function getLocalIps() {
   const out = [];
@@ -39,16 +101,12 @@ function mainWindow() {
   return wins[0] || null;
 }
 
-function sendJson(res, status, obj) {
+function sendJson(res, status, obj, req) {
   if (!res || res.writableEnded || res.destroyed) return;
   const body = JSON.stringify(obj);
-  res.writeHead(status, {
+  res.writeHead(status, Object.assign({
     'Content-Type': 'application/json; charset=utf-8',
-    'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Headers': 'Content-Type, X-Folia-Sync-Pin, X-Folia-Sync-Gzip',
-    'Access-Control-Expose-Headers': 'X-Folia-Sync-Gzip',
-    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-  });
+  }, corsHeadersFor(req)));
   res.end(body);
 }
 
@@ -168,30 +226,65 @@ async function applySnapshot(snap) {
 }
 
 function getInfo() {
-  return { ok: true, running: Boolean(server), port: PORT, ips: getLocalIps(), pin: lastPin };
+  return { ok: true, running: Boolean(server && server.listening), port: PORT, ips: getLocalIps(), pin: lastPin };
 }
 
 function setPin(pin) {
-  if (typeof pin === 'string' && pin.trim()) lastPin = pin.trim();
+  if (typeof pin === 'string') {
+    const trimmed = pin.trim();
+    if (trimmed.length >= 4) {
+      lastPin = trimmed;
+      failedPinByIp.clear();
+      return getInfo();
+    }
+  }
+  return { ok: false, error: '配对口令长度至少 4 位' };
+}
+
+function regeneratePin() {
+  lastPin = generatePin();
+  failedPinByIp.clear();
+  return getInfo();
+}
+
+function stop() {
+  if (server) {
+    try { server.close(); } catch (_) {}
+    server = null;
+  }
+  return getInfo();
 }
 
 function start() {
-  if (server) return getInfo();
+  if (server && server.listening) return Promise.resolve(getInfo());
   const handleRequest = async (req, res) => {
+    const origin = req.headers ? req.headers.origin : undefined;
+    if (!isAllowedOrigin(origin)) {
+      sendJson(res, 403, { ok: false, error: 'origin not allowed' }, req);
+      return;
+    }
     if (req.method === 'OPTIONS') {
-      sendJson(res, 200, { ok: true });
+      sendJson(res, 200, { ok: true }, req);
       return;
     }
     const url = (req.url || '').split('?')[0];
     if (url === '/folia-sync/ping') {
-      sendJson(res, 200, { ok: true, app: 'Folia', platform: 'openharmony-desktop', version: '0.8.6', ips: getLocalIps() });
+      sendJson(res, 200, { ok: true, app: 'Folia', platform: 'openharmony-desktop', version: '0.8.6', ips: getLocalIps() }, req);
+      return;
+    }
+    const clientIp = getClientIp(req);
+    const nowMs = Date.now();
+    if (isRateLimited(clientIp, nowMs)) {
+      sendJson(res, 429, { ok: false, error: '口令尝试次数过多，请 1 分钟后重试' }, req);
       return;
     }
     const pin = String(req.headers['x-folia-sync-pin'] || '').trim();
-    if (lastPin && pin !== lastPin) {
-      sendJson(res, 403, { ok: false, error: '配对口令不匹配' });
+    if (!pin || !verifyPin(pin, lastPin)) {
+      recordPinFailure(clientIp, nowMs);
+      sendJson(res, 403, { ok: false, error: '配对口令不匹配' }, req);
       return;
     }
+    failedPinByIp.delete(clientIp);
     if (url === '/folia-sync/pull' && req.method === 'GET') {
       try {
         const isMobileScope = (req.url || '').includes('scope=mobile');
@@ -237,19 +330,16 @@ function start() {
               else resolve(out);
             });
           });
-          res.writeHead(200, {
+          res.writeHead(200, Object.assign({
             'Content-Type': 'application/gzip',
             'X-Folia-Sync-Gzip': '1',
-            'Access-Control-Allow-Origin': '*',
-            'Access-Control-Allow-Headers': 'Content-Type, X-Folia-Sync-Pin, X-Folia-Sync-Gzip',
-            'Access-Control-Expose-Headers': 'X-Folia-Sync-Gzip',
-          });
+          }, corsHeadersFor(req)));
           res.end(gz);
         } else {
-          sendJson(res, 200, { ok: true, snapshot: snap });
+          sendJson(res, 200, { ok: true, snapshot: snap }, req);
         }
       } catch (e) {
-        sendJson(res, 500, { ok: false, error: String((e && e.message) || e) });
+        sendJson(res, 500, { ok: false, error: String((e && e.message) || e) }, req);
       }
       return;
     }
@@ -267,40 +357,59 @@ function start() {
           : rawBuf.toString('utf8');
         const parsed = JSON.parse(rawText || '{}');
         const resApply = await applySnapshot(parsed.snapshot || parsed);
-        sendJson(res, 200, resApply);
+        sendJson(res, 200, resApply, req);
       } catch (e) {
-        sendJson(res, 500, { ok: false, error: String((e && e.message) || e) });
+        sendJson(res, 500, { ok: false, error: String((e && e.message) || e) }, req);
       }
       return;
     }
-    sendJson(res, 404, { ok: false, error: 'not found' });
+    sendJson(res, 404, { ok: false, error: 'not found' }, req);
   };
-  server = http.createServer((req, res) => {
-    handleRequest(req, res).catch((err) => {
-      sendJson(res, 500, { ok: false, error: String((err && err.message) || err) });
-    });
-  });
-  server.on('error', (err) => {
-    console.warn('[ohos-lan-sync] listen err: ' + String((err && err.message) || err));
-    if (server && !server.listening) {
-      server = null;
-    }
-  });
-  try {
-    server.listen(PORT, '0.0.0.0', () => {
-      console.info('[ohos-lan-sync] listening on 0.0.0.0:' + PORT + ' ips=' + getLocalIps().join(','));
-    });
-    if (!quitHookRegistered && app && typeof app.once === 'function') {
-      quitHookRegistered = true;
-      app.once('before-quit', () => {
-        try { if (server) server.close(); } catch (_) {}
-        server = null;
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (info) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(info);
+    };
+    const timer = setTimeout(() => {
+      finish(Object.assign(getInfo(), { ok: Boolean(server && server.listening), error: server && server.listening ? undefined : 'listen timeout' }));
+    }, 3000);
+    if (timer && typeof timer.unref === 'function') timer.unref();
+
+    server = http.createServer((req, res) => {
+      handleRequest(req, res).catch((err) => {
+        sendJson(res, 500, { ok: false, error: String((err && err.message) || err) }, req);
       });
+    });
+    server.on('error', (err) => {
+      const msg = String((err && err.message) || err);
+      console.warn('[ohos-lan-sync] listen err: ' + msg);
+      if (server && !server.listening) {
+        server = null;
+      }
+      finish({ ok: false, running: false, port: PORT, ips: getLocalIps(), pin: lastPin, error: msg });
+    });
+    try {
+      server.listen(PORT, '0.0.0.0', () => {
+        console.info('[ohos-lan-sync] listening on 0.0.0.0:' + PORT + ' ips=' + getLocalIps().join(','));
+        finish(getInfo());
+      });
+      if (!quitHookRegistered && app && typeof app.once === 'function') {
+        quitHookRegistered = true;
+        app.once('before-quit', () => {
+          try { if (server) server.close(); } catch (_) {}
+          server = null;
+        });
+      }
+    } catch (e) {
+      const msg = String(e);
+      console.warn('[ohos-lan-sync] start err: ' + msg);
+      server = null;
+      finish({ ok: false, running: false, port: PORT, ips: getLocalIps(), pin: lastPin, error: msg });
     }
-  } catch (e) {
-    console.warn('[ohos-lan-sync] start err: ' + String(e));
-  }
-  return getInfo();
+  });
 }
 
-module.exports = { start, getInfo, setPin, exportSnapshot, applySnapshot };
+module.exports = { start, stop, getInfo, setPin, regeneratePin, exportSnapshot, applySnapshot, isAllowedOrigin, verifyPin };

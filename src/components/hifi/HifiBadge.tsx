@@ -123,7 +123,7 @@ const HifiBadge: React.FC<HifiBadgeProps> = ({ isDaylight = false, disabled = fa
             }}
             className={`flex min-w-0 items-center gap-1 overflow-hidden whitespace-nowrap rounded-md px-1.5 py-0.5 text-[10px] font-semibold leading-4 tabular-nums transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${tone}`}
         >
-            {Icon && tier === 'chip' && <Icon size={11} strokeWidth={2.4} aria-hidden className="shrink-0" />}
+            {Icon && <Icon size={11} strokeWidth={2.4} aria-hidden className="shrink-0" />}
             <span className="truncate">
                 {tier === 'chip' ? chipText : tier === 'short' ? shortText : text}
             </span>

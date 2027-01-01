@@ -1715,6 +1715,107 @@ export async function getAudioFromLocalSong(song: LocalSong): Promise<string | n
     return null;
 }
 
+/** Parses total byte length from a Content-Range header like "bytes 0-0/123456". */
+export function parseContentRangeTotal(header: string | null): number | null {
+    if (!header) return null;
+    const match = /bytes\s+(?:\d+-\d+|\*)\/(\d+)/i.exec(header.trim());
+    if (!match) return null;
+    const total = Number(match[1]);
+    return Number.isSafeInteger(total) && total > 0 ? total : null;
+}
+
+/** Creates a lazy File-compatible reader backed by HTTP Range requests against a loopback external audio URL. */
+export function createRangeBackedExternalBlob(
+    url: string,
+    size: number,
+    mimeType: string,
+    fileName = 'external.audio',
+    lastModified = 0,
+): File {
+    const safeSize = Math.max(0, Math.floor(size));
+    const safeType = mimeType || 'application/octet-stream';
+    const fetchSlice = async (start: number, end: number): Promise<ArrayBuffer> => {
+        const clampedStart = Math.max(0, Math.min(safeSize, Math.floor(start)));
+        const clampedEnd = Math.max(clampedStart, Math.min(safeSize, Math.floor(end)));
+        if (clampedEnd <= clampedStart) return new ArrayBuffer(0);
+        const resp = await fetch(url, {
+            headers: { Range: `bytes=${clampedStart}-${clampedEnd - 1}` },
+        });
+        if (!resp.ok) throw new Error(`Range HTTP ${resp.status}`);
+        return resp.arrayBuffer();
+    };
+    const makeSlice = (sliceStart: number, sliceEnd: number): File => {
+        const s = Math.max(0, Math.min(safeSize, sliceStart));
+        const e = Math.max(s, Math.min(safeSize, sliceEnd));
+        return {
+            name: fileName,
+            lastModified,
+            webkitRelativePath: '',
+            size: e - s,
+            type: safeType,
+            arrayBuffer: () => fetchSlice(s, e),
+            slice: (relStart = 0, relEnd = e - s) => {
+                const ns = relStart < 0 ? Math.max(0, (e - s) + relStart) : relStart;
+                const ne = relEnd < 0 ? Math.max(0, (e - s) + relEnd) : relEnd;
+                return makeSlice(s + ns, s + ne);
+            },
+            text: async () => new TextDecoder().decode(await fetchSlice(s, e)),
+            bytes: async () => new Uint8Array(await fetchSlice(s, e)),
+            stream: () => new ReadableStream<Uint8Array>({
+                async start(controller) {
+                    try {
+                        controller.enqueue(new Uint8Array(await fetchSlice(s, e)));
+                        controller.close();
+                    } catch (err) {
+                        controller.error(err);
+                    }
+                },
+            }),
+        } as File;
+    };
+    return makeSlice(0, safeSize);
+}
+
+/** Resolves an external audio song to a Range-backed lazy File so large FLAC/WAV/DSF files never buffer whole in RAM. */
+export async function getRangeBackedExternalBlob(song: LocalSong): Promise<File | null> {
+    const extUrl = await resolveLiveElectronExternalAudioUrl(song);
+    if (!extUrl) return null;
+    try {
+        let size = typeof song.fileSize === 'number' && Number.isFinite(song.fileSize) && song.fileSize > 0
+            ? song.fileSize
+            : 0;
+        let mimeType = song.mimeType || 'application/octet-stream';
+        if (size <= 0) {
+            const head = await fetch(extUrl, { method: 'HEAD' }).catch(() => null);
+            if (head && head.ok) {
+                const cl = Number(head.headers.get('content-length') || '0');
+                if (Number.isSafeInteger(cl) && cl > 0) size = cl;
+                mimeType = head.headers.get('content-type') || mimeType;
+            }
+        }
+        if (size <= 0) {
+            const probe = await fetch(extUrl, { headers: { Range: 'bytes=0-0' } }).catch(() => null);
+            if (probe && (probe.status === 206 || probe.ok)) {
+                size = parseContentRangeTotal(probe.headers.get('content-range'))
+                    ?? (Number(probe.headers.get('content-length') || '0') || 0);
+                mimeType = probe.headers.get('content-type') || mimeType;
+                void probe.body?.cancel?.().catch(() => {});
+            }
+        }
+        if (size <= 0) return null;
+        return createRangeBackedExternalBlob(
+            extUrl,
+            size,
+            mimeType,
+            song.fileName || `${song.id}.audio`,
+            song.fileLastModified || 0,
+        );
+    } catch (error) {
+        console.warn(`[LocalMusic] Failed to prepare range-backed external blob for ${song.id}:`, error);
+        return null;
+    }
+}
+
 /** Resolves the current File for playback recovery without changing the song or minting a URL. */
 export async function getFileFromLocalSong(song: LocalSong): Promise<File | null> {
     const extUrl = await resolveLiveElectronExternalAudioUrl(song);

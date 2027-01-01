@@ -6,6 +6,58 @@ const crypto = require('crypto');
 const { app, nativeImage, net } = require('electron');
 
 const SR_PORT_CANDIDATES = [19761, 19762, 19763, 19764, 19765, 19766];
+const SR_TOKEN = crypto.randomBytes(16).toString('hex');
+
+function isAllowedSrOrigin(origin) {
+  if (origin === undefined || origin === null || origin === '') return true;
+  if (origin === 'null' || origin === 'https://folia.local') return true;
+  return /^http:\/\/127\.0\.0\.1(:\d{1,5})?$/.test(String(origin));
+}
+
+function hasValidSrToken(req, u) {
+  const provided = String((req.headers && req.headers['x-folia-sr-token']) || (u && u.searchParams && u.searchParams.get('token')) || '');
+  if (!provided) return false;
+  const a = crypto.createHash('sha256').update(provided, 'utf8').digest();
+  const b = crypto.createHash('sha256').update(SR_TOKEN, 'utf8').digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
+function isBlockedIpv4(a, b) {
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  return false;
+}
+
+function isBlockedSsrfUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !/^https?:\/\//i.test(rawUrl.trim())) return true;
+  let parsed;
+  try { parsed = new URL(rawUrl.trim()); } catch (_) { return true; }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return true;
+  const host = String(parsed.hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host || host === 'localhost' || host.endsWith('.localhost') || host === '::1' || host === '::' || host === '0.0.0.0') {
+    return true;
+  }
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (v4) {
+    const a = Number(v4[1]), b = Number(v4[2]), c = Number(v4[3]), d = Number(v4[4]);
+    if (a > 255 || b > 255 || c > 255 || d > 255) return true;
+    return isBlockedIpv4(a, b);
+  }
+  const mappedV4 = /^::ffff:(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/i.exec(host);
+  if (mappedV4) {
+    return isBlockedIpv4(Number(mappedV4[1]), Number(mappedV4[2]));
+  }
+  const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(host);
+  if (mappedHex) {
+    const hi = parseInt(mappedHex[1], 16);
+    return isBlockedIpv4((hi >> 8) & 0xff, hi & 0xff);
+  }
+  if (/^(fc|fd|fe[89ab])[0-9a-f]{0,2}:/i.test(host)) return true;
+  return false;
+}
 let xeg = null;
 let extensions = '';
 let cache = new Map();
@@ -138,7 +190,7 @@ function writeFileAtomic(destPath, buf) {
 }
 
 async function upscaleUrl(rawUrl, reqMode) {
-  if (!/^https?:\/\//i.test(rawUrl)) throw new Error('only http/https image URLs allowed');
+  if (isBlockedSsrfUrl(rawUrl)) throw new Error('blocked or non-http(s) image URL');
   const bridge = loadBridge();
   if (!bridge) throw new Error(loadError || 'bridge unavailable');
 
@@ -232,7 +284,7 @@ let quitHookInstalled = false;
 
 async function downloadCoverToFile(url, destPath) {
   try {
-    if (!/^https?:\/\//i.test(url)) return false;
+    if (isBlockedSsrfUrl(url)) return false;
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 12000);
     try {
@@ -318,12 +370,26 @@ function startServer() {
     const s = http.createServer(async (req, res) => {
       try {
         const u = new URL(req.url, 'http://127.0.0.1');
-        res.setHeader('Access-Control-Allow-Origin', '*');
+        const origin = req.headers ? req.headers.origin : undefined;
+        if (!isAllowedSrOrigin(origin)) {
+          res.writeHead(403, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'origin not allowed' }));
+          return;
+        }
+        if (origin) {
+          res.setHeader('Access-Control-Allow-Origin', String(origin));
+        }
+        res.setHeader('Vary', 'Origin');
         res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-        res.setHeader('Access-Control-Allow-Headers', '*');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Folia-Sr-Token');
         if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return; }
 
         if (u.pathname === '/cover-url') {
+          if (!hasValidSrToken(req, u)) {
+            res.writeHead(403, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: 'invalid sr token' }));
+            return;
+          }
           const sendJ = (obj) => {
             if (res.writableEnded) return;
             res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
@@ -409,6 +475,11 @@ function startServer() {
           return;
         }
         if (u.pathname === '/harmony-action') {
+          if (!hasValidSrToken(req, u)) {
+            res.writeHead(403, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: 'invalid sr token' }));
+            return;
+          }
           const act = String(u.searchParams.get('action') || 'getOverview');
           let payload = {};
           if (req.method === 'POST') {
@@ -437,6 +508,11 @@ function startServer() {
           return;
         }
         if (u.pathname === '/smartbeat-mode') {
+          if (!hasValidSrToken(req, u)) {
+            res.writeHead(403, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: 'invalid sr token' }));
+            return;
+          }
           const sendS = (obj) => {
             if (res.writableEnded) return;
             res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
@@ -1083,15 +1159,20 @@ function startServer() {
           return;
         }
         if (u.pathname === '/img') {
+          if (!hasValidSrToken(req, u)) {
+            res.writeHead(403, { 'Content-Type': 'text/plain' });
+            res.end('invalid sr token');
+            return;
+          }
           const rawUrl = u.searchParams.get('url') || '';
           const mode = u.searchParams.get('mode') || 'auto';
           let safeRedirect = '';
-          if (/^https?:\/\//i.test(rawUrl)) {
+          if (!isBlockedSsrfUrl(rawUrl)) {
             try { safeRedirect = new URL(rawUrl).href; } catch (_) { safeRedirect = ''; }
           }
           if (!safeRedirect) {
-            res.writeHead(400, { 'Content-Type': 'text/plain' });
-            res.end('invalid url');
+            res.writeHead(403, { 'Content-Type': 'text/plain' });
+            res.end('blocked or invalid url');
             return;
           }
           try {
@@ -1117,11 +1198,16 @@ function startServer() {
           return;
         }
         if (u.pathname === '/upscale' && req.method === 'POST') {
+          if (!hasValidSrToken(req, u)) {
+            res.writeHead(403, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: 'invalid sr token' }));
+            return;
+          }
           await readBody(req).catch(() => null); // drain body if any
           const rawUrl = u.searchParams.get('url') || '';
-          if (!/^https?:\/\//i.test(rawUrl)) {
-            res.writeHead(400, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ ok: false, error: 'only http/https image URLs allowed' }));
+          if (isBlockedSsrfUrl(rawUrl)) {
+            res.writeHead(403, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: 'only public http/https image URLs allowed' }));
             return;
           }
           const mode = u.searchParams.get('mode') || 'auto';
@@ -1229,4 +1315,13 @@ function installIpc(ipcMain) {
   console.info('[ohos-gpu] [XEG-SR] ohos-sr-frame IPC handler installed');
 }
 
-module.exports = { startServer, loadBridge, installIpc };
+module.exports = {
+  startServer,
+  loadBridge,
+  installIpc,
+  getToken: () => SR_TOKEN,
+  getPort: () => listenPort,
+  isAllowedSrOrigin,
+  hasValidSrToken,
+  isBlockedSsrfUrl,
+};

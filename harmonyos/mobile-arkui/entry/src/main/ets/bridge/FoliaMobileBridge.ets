@@ -759,6 +759,33 @@ export class FoliaMobileBridge {
         this.resolveCall(callId, { ok: true, data: null });
         return;
       }
+      if (action === 'hifiPreloadNext') {
+        const req = JSON.parse(payloadJson) as MobileHifiLoadReq;
+        if (req.localAudioId) {
+          await this.initPromise;
+          const localPath = this.localAudio.copyToPlayablePath(req.localAudioId);
+          if (!localPath) {
+            this.resolveCall(callId, { ok: false, data: false });
+            return;
+          }
+          req.url = localPath;
+          req.sourceKind = 'local';
+        } else if (req.url && req.url.toLowerCase().startsWith('https://')) {
+          const proxyPort = await this.hifiProxy.ensureStarted();
+          if (proxyPort > 0) {
+            req.url = this.hifiProxy.registerStream(req.url, req.headers);
+            req.headers = undefined;
+          }
+        }
+        const ok = this.hifi.preloadNext(req);
+        this.resolveCall(callId, { ok: true, data: ok });
+        return;
+      }
+      if (action === 'hifiClearNext') {
+        this.hifi.clearNext();
+        this.resolveCall(callId, { ok: true, data: null });
+        return;
+      }
       if (action === 'hifiSetLoopFile') {
         const p = JSON.parse(payloadJson) as Record<string, Object>;
         this.hifi.setLoopFile(p['loop'] === true);

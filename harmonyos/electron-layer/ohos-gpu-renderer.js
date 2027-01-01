@@ -120,7 +120,9 @@
 
     // Load super-resolved image from our local XEngine service via <img> GET
     const mode = (state.mode === 'spatial' || state.mode === 'neural2') ? state.mode : 'neural2';
-    const srUrl = 'http://127.0.0.1:' + state.port + '/img?mode=' + mode + '&url=' + encodeURIComponent(reqSrc);
+    const srTok = typeof window.__ohosSrToken === 'string' ? window.__ohosSrToken : '';
+    const srUrl = 'http://127.0.0.1:' + state.port + '/img?mode=' + mode + '&url=' + encodeURIComponent(reqSrc)
+      + (srTok ? '&token=' + encodeURIComponent(srTok) : '');
     const pre = new Image();
     let settled = false;
     const timer = setTimeout(() => {
@@ -639,10 +641,22 @@
             const r = await window.electron.hifi.load({
               trackKey: 'continue-' + Date.now(), songKey: 'continue-' + (d.title || 'song'),
               source: { kind: 'navidrome', url: d.url, fileName: (d.title || 'track') + '.flac' },
-              startSec: Math.max(0, Number(d.positionSec) || 0), paused: false, loopFile: false,
+              startSec: Math.max(0, Number(d.positionSec) || 0), paused: Boolean(d.paused), loopFile: false,
             });
             report('跨设备接续恢复播放结果 ok=' + (r && r.ok));
-          } else if (d.title) {
+            if (r && r.ok) return;
+          }
+          if (d.url && /^https?:\/\//.test(d.url)) {
+            const aud = Array.from(document.querySelectorAll('audio')).find(a => !a.dataset?.ohosSpectrumTap && a.style.display !== 'none');
+            if (aud) {
+              aud.src = d.url;
+              aud.currentTime = Math.max(0, Number(d.positionSec) || 0);
+              if (!d.paused) aud.play().catch(() => {});
+              report('跨设备接续已回退至 Web Audio 恢复');
+              return;
+            }
+          }
+          if (d.title) {
             // Fallback: put song title into search input if present, or copy to clipboard + toast via status message
             const input = document.querySelector('input[type="search"], input[placeholder*="搜索"]');
             if (input) {
