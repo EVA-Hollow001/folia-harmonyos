@@ -27,6 +27,8 @@ const IS_OHOS = HIFI_PLATFORM === 'openharmony';
 
 /** mpv's own value for "follow the system default". */
 const AUTO_DEVICE = 'auto';
+const NON_MUSIC_OHOS_DEVICE_RE = /^ohaudio\/type:(?:1|7|15|24|26|30)\//;
+const isNonMusicOhosDevice = (name: string): boolean => NON_MUSIC_OHOS_DEVICE_RE.test(name);
 
 type ListState = 'idle' | 'loading' | 'loaded';
 
@@ -356,13 +358,19 @@ export const HifiOutputGroup: React.FC = () => {
     }, []);
 
     // mpv lists 'auto' itself; it is drawn once, first, under the app's own name.
-    const listed = devices.filter(device => device.name !== AUTO_DEVICE);
+    // On HarmonyOS also strip non-music/call-only device entries (earpiece, BT SCO, hearing aid, accessory, etc.).
+    const listed = devices.filter(device => device.name !== AUTO_DEVICE && (!IS_OHOS || !isNonMusicOhosDevice(device.name)));
 
-    // 鸿蒙下自动刷新设备标签，并将旧版易变 ohaudio/dev:<id> 键无缝迁移到稳定键。
+    // 鸿蒙下自动刷新设备标签，清理旧的非音乐设备键，并将旧版易变 ohaudio/dev:<id> 键无缝迁移到稳定键。
     useEffect(() => {
-        if (!IS_OHOS || listState !== 'loaded' || listed.length === 0) return;
+        if (!IS_OHOS) return;
         const current = settings.audioDevice;
         if (current === AUTO_DEVICE) return;
+        if (isNonMusicOhosDevice(current)) {
+            settings.setAudioDevice(AUTO_DEVICE, '');
+            return;
+        }
+        if (listState !== 'loaded' || listed.length === 0) return;
         const matched = listed.find(candidate => candidate.name === current);
         if (matched) {
             const nextLabel = matched.description || matched.name;
@@ -401,7 +409,9 @@ export const HifiOutputGroup: React.FC = () => {
     ];
     // Not read yet, or unplugged: the saved device still needs an entry so the list does not
     // look as if the default were in use.
-    if (settings.audioDevice !== AUTO_DEVICE && !listed.some(device => device.name === settings.audioDevice)) {
+    if (settings.audioDevice !== AUTO_DEVICE
+        && (!IS_OHOS || !isNonMusicOhosDevice(settings.audioDevice))
+        && !listed.some(device => device.name === settings.audioDevice)) {
         options.push({ value: settings.audioDevice, label: settings.audioDeviceLabel || settings.audioDevice });
     }
 

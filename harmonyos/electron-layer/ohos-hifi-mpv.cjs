@@ -63,6 +63,18 @@ function loadAudioRoute() {
   return null;
 }
 
+const MUSIC_OUTPUT_DEVICE_TYPES = new Set([2, 3, 4, 8, 22, 23, 25, 27, 28, 31]);
+const NON_MUSIC_OHOS_KEY_RE = /^ohaudio\/type:(?:1|7|15|24|26|30)\//;
+
+function isMusicPlaybackDevice(d) {
+  if (!d || typeof d !== 'object') return false;
+  const t = Number(d.type);
+  if (!MUSIC_OUTPUT_DEVICE_TYPES.has(t)) return false;
+  const tn = String(d.typeName || '');
+  if (/通话|听筒|助听/.test(tn)) return false;
+  return true;
+}
+
 function formatOhosDeviceLabel(d) {
   const rateLabel = d.maxSampleRate > 0 ? ` (${Math.round(d.maxSampleRate / 1000)}kHz)` : '';
   const prefTag = d.preferred ? ' [当前默认]' : '';
@@ -75,9 +87,6 @@ function formatOhosDeviceLabel(d) {
   }
   if (d.type === 8) {
     return rawName && rawName !== d.displayName ? `蓝牙耳机 · ${rawName}${rateLabel}${prefTag}` : `蓝牙耳机${rateLabel}${prefTag}`;
-  }
-  if (d.type === 7) {
-    return rawName && rawName !== d.displayName ? `蓝牙通话 · ${rawName}${rateLabel}${prefTag}` : `蓝牙通话${rateLabel}${prefTag}`;
   }
   if (d.type === 2) {
     return `本机扬声器${rateLabel}${prefTag}`;
@@ -112,8 +121,8 @@ function getOhosOutputDevices() {
   if (!info) return null;
   try {
     const out = [{ name: 'auto', description: '跟随系统默认输出', driver: 'auto', direct: false }];
-    // USB / 数字直连设备排在前面
-    const sorted = info.devices.slice().sort((a, b) => {
+    // USB / 数字直连设备排在前面，并过滤非音乐/通话类设备（听筒/蓝牙通话/助听器/配件等）
+    const sorted = info.devices.filter(isMusicPlaybackDevice).sort((a, b) => {
       if (Boolean(a.isUsb) !== Boolean(b.isUsb)) return a.isUsb ? -1 : 1;
       if (Boolean(a.direct) !== Boolean(b.direct)) return a.direct ? -1 : 1;
       if (Boolean(a.preferred) !== Boolean(b.preferred)) return a.preferred ? -1 : 1;
@@ -160,13 +169,15 @@ function getOhosOutputDevices() {
 
 function normalizeAndResolveOhosDevice(deviceName) {
   if (typeof deviceName !== 'string' || !deviceName || deviceName === 'auto') return 'auto';
+  if (NON_MUSIC_OHOS_KEY_RE.test(deviceName)) return 'auto';
   const legacyMatch = /^ohaudio\/dev:(\d+)$/.exec(deviceName);
   if (legacyMatch) {
     const num = Number(legacyMatch[1]);
     const info = queryOhosRawDevices() || lastOhosDeviceList;
-    const exact = info.devices.find((d) => Number(d.id) === num);
+    const allowed = info.devices.filter(isMusicPlaybackDevice);
+    const exact = allowed.find((d) => Number(d.id) === num);
     if (exact && exact.stableKey) return exact.stableKey;
-    const usb = info.devices.find((d) => Boolean(d.isUsb));
+    const usb = allowed.find((d) => Boolean(d.isUsb));
     if (usb && usb.stableKey) return usb.stableKey;
     return 'auto';
   }
@@ -1229,4 +1240,4 @@ function install() {
   };
 }
 
-module.exports = { install, runtimeStatus, ohosSpawnMpv, robustFetchFn, nodeHttpFetchWithRedirects, loadAudioRoute, getOhosOutputDevices, applyOhosDeviceAndExclusive, setLiveVolume };
+module.exports = { install, runtimeStatus, ohosSpawnMpv, robustFetchFn, nodeHttpFetchWithRedirects, loadAudioRoute, getOhosOutputDevices, applyOhosDeviceAndExclusive, setLiveVolume, isMusicPlaybackDevice, formatOhosDeviceLabel, normalizeAndResolveOhosDevice };

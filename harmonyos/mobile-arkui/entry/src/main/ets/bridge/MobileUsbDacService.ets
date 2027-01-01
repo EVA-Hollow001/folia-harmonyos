@@ -500,8 +500,10 @@ export class MobileUsbDacService {
           const bPref = b.preferred === true ? 0 : 1;
           return aPref - bPref;
         });
+        const musicTypes = new Set<number>([2, 3, 4, 8, 22, 23, 25, 27, 28, 31]);
         for (let i = 0; i < sorted.length; i++) {
           const d = sorted[i];
+          if (!musicTypes.has(Number(d.type ?? 0))) continue;
           if (d.isUsb === true) hasUsbEntry = true;
           const rateK = (typeof d.maxSampleRate === 'number' && d.maxSampleRate > 0)
             ? ` (${Math.round(d.maxSampleRate / 1000)}kHz)`
@@ -561,8 +563,9 @@ export class MobileUsbDacService {
 
   selectOutputDevice(deviceKey: string): void {
     try {
-      const res = foliaNative.usbSelectOutputDevice(deviceKey || 'auto');
-      this.log(`selectOutputDevice(${deviceKey || 'auto'}) -> ${res}`);
+      const normalized = /^ohaudio\/type:(?:1|7|15|24|26|30)\//.test(deviceKey || '') ? 'auto' : (deviceKey || 'auto');
+      const res = foliaNative.usbSelectOutputDevice(normalized);
+      this.log(`selectOutputDevice(${normalized}) -> ${res}`);
     } catch (err) {
       this.log(`selectOutputDevice err: ${String(err)}`);
     }

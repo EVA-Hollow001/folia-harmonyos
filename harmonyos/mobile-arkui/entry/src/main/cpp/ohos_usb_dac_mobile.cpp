@@ -4767,11 +4767,28 @@ bool EnsureRouteLoaded() {
     return g_route.ok;
 }
 
+bool IsMusicPlaybackDeviceType(int32_t t) {
+    switch (t) {
+        case 2:  // AUDIO_DEVICE_TYPE_SPEAKER
+        case 3:  // AUDIO_DEVICE_TYPE_WIRED_HEADSET
+        case 4:  // AUDIO_DEVICE_TYPE_WIRED_HEADPHONES
+        case 8:  // AUDIO_DEVICE_TYPE_BLUETOOTH_A2DP
+        case 22: // AUDIO_DEVICE_TYPE_USB_HEADSET
+        case 23: // AUDIO_DEVICE_TYPE_DISPLAY_PORT
+        case 25: // AUDIO_DEVICE_TYPE_USB_DEVICE
+        case 27: // AUDIO_DEVICE_TYPE_HDMI
+        case 28: // AUDIO_DEVICE_TYPE_LINE_DIGITAL
+        case 31: // AUDIO_DEVICE_TYPE_NEARLINK
+            return true;
+        default:
+            return false;
+    }
+}
+
 const char* OhosDeviceTypeName(int32_t t) {
     switch (t) {
         case 31: return "星闪耳机";
         case 8: return "蓝牙耳机";
-        case 7: return "蓝牙通话";
         case 22:
         case 25: return "USB 声卡";
         case 3:
@@ -4779,9 +4796,7 @@ const char* OhosDeviceTypeName(int32_t t) {
         case 23:
         case 27:
         case 28: return "数字输出";
-        case 30: return "助听设备";
         case 2: return "本机扬声器";
-        case 1: return "听筒";
         default: return "音频输出";
     }
 }
@@ -4852,7 +4867,7 @@ napi_value ListOutputDevices(napi_env env, napi_callback_info) {
             }
             int32_t tp = 0;
             g_route.getType(d, &tp);
-            if (tp == 0 || tp == 15) continue; // skip invalid / mic
+            if (!IsMusicPlaybackDeviceType(tp)) continue; // skip call/earpiece/hearing-aid/accessory/mic/invalid
             uint32_t id = 0;
             if (g_route.getId) g_route.getId(d, &id);
             char* nmPtr = nullptr; char* dnPtr = nullptr; char* adPtr = nullptr;
@@ -4901,16 +4916,18 @@ napi_value ListOutputDevices(napi_env env, napi_callback_info) {
         }
     };
 
-    OhosDeviceArray* arr1 = nullptr;
-    if (g_route.getDevices(routingMgr, 1, &arr1) == 0 && arr1) {
-        ingestArray(arr1);
-        g_route.releaseDevices(routingMgr, arr1);
-    }
     if (g_route.getAvailableDevices) {
         OhosDeviceArray* arr2 = nullptr;
-        if (g_route.getAvailableDevices(routingMgr, 1, &arr2) == 0 && arr2) {
+        if (g_route.getAvailableDevices(routingMgr, 1 /* AUDIO_DEVICE_USAGE_MEDIA_OUTPUT */, &arr2) == 0 && arr2) {
             ingestArray(arr2);
             g_route.releaseDevices(routingMgr, arr2);
+        }
+    }
+    if (collected.empty()) {
+        OhosDeviceArray* arr1 = nullptr;
+        if (g_route.getDevices(routingMgr, 1 /* AUDIO_DEVICE_FLAG_OUTPUT */, &arr1) == 0 && arr1) {
+            ingestArray(arr1);
+            g_route.releaseDevices(routingMgr, arr1);
         }
     }
 
@@ -4945,7 +4962,6 @@ napi_value SelectOutputDevice(napi_env env, napi_callback_info info) {
     }
     int32_t devType = 1000; // AUDIO_DEVICE_TYPE_DEFAULT
     if (key.find("ohaudio/type:2/") == 0) devType = 2; // SPEAKER
-    else if (key.find("ohaudio/type:1/") == 0) devType = 1; // EARPIECE
     void* sessMgr = nullptr;
     int32_t src = g_route.getSessionMgr(&sessMgr);
     if (src != 0 || !sessMgr) {
