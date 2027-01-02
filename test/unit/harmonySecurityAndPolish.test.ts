@@ -150,8 +150,11 @@ describe('HarmonyOS USB direct live handoff guards', () => {
             expect(cppSrc, `${relPath} should not blanket-skip CT7601 Alt>=3 PCM`).not.toContain('vendorId == 0x2fc6 && a.altSetting >= 3');
             expect(cppSrc, `${relPath} missing Alt 0 reset`).toContain('si0.altsetting = 0;');
             expect(cppSrc, `${relPath} missing CT7601 control delay`).toContain('isComtrue ? 20000 : 10000');
-            expect(cppSrc, `${relPath} missing dynamic kPktsPerUrb`).toContain('const int kPktsPerUrb = (pktsPerSec >= 4000) ? 32 : ((pktsPerSec >= 2000) ? 16 : 8);');
-            expect(cppSrc, `${relPath} missing kNumIsoUrbs = 12`).toContain('const int kNumIsoUrbs = 12;');
+            expect(cppSrc, `${relPath} missing 4KB page cap`).toContain('nominalPktBytes > 3584');
+            expect(cppSrc, `${relPath} missing 128 TRB segment cap`).toContain('128 / kPktsPerUrb');
+            expect(cppSrc, `${relPath} missing USBDEVFS_FORBID_SUSPEND`).toContain('USBDEVFS_FORBID_SUSPEND');
+            expect(cppSrc, `${relPath} missing lastUrbTotalActual`).toContain('lastUrbTotalActual');
+            expect(cppSrc, `${relPath} missing isoPeakAbs`).toContain('isoPeakAbs');
             expect(cppSrc, `${relPath} missing reconnect_at_eof`).toContain('reconnect_at_eof');
             expect(cppSrc, `${relPath} missing reconnect_on_network_error`).toContain('reconnect_on_network_error');
             expect(cppSrc, `${relPath} missing ringAvailBytes`).toContain('ringAvailBytes');

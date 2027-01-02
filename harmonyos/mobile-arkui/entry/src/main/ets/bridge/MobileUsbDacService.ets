@@ -57,6 +57,9 @@ export interface UsbDirectStatus {
   activeAlt: number;
   usbSpeed?: number;
   isHighSpeed?: boolean;
+  usbCaps?: number;
+  urbPkts?: number;
+  urbCount?: number;
   pktsPerSec?: number;
   outEp?: number;
   outInterval?: number;
@@ -81,11 +84,14 @@ export interface UsbDirectStatus {
   lastIsoPktStatus?: number;
   lastIsoActualLen?: number;
   lastIsoReqLen?: number;
+  lastUrbTotalActual?: number;
+  lastUrbTotalReq?: number;
   zeroFillPkts?: number;
   decFramesDecoded?: number;
   decReadErrCount?: number;
   ringAvailBytes?: number;
   pcmPeakAbs?: number;
+  isoPeakAbs?: number;
   underruns: number;
   hwVolumeDb: number | null;
   acClaimed: boolean;

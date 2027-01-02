@@ -506,6 +506,9 @@ struct DirectState {
     std::string isoSampleHex;
     int usbSpeed = -1;
     bool isHighSpeed = false;
+    uint32_t usbCaps = 0;
+    int urbPkts = 0;
+    int urbCount = 0;
     uint32_t pktsPerSec = 0;
     uint8_t outEp = 0;
     uint8_t outInterval = 0;
@@ -531,12 +534,15 @@ struct DirectState {
     std::atomic<int> lastIsoPktStatus{0};
     std::atomic<uint32_t> lastIsoActualLen{0};
     std::atomic<uint32_t> lastIsoReqLen{0};
+    std::atomic<uint32_t> lastUrbTotalActual{0};
+    std::atomic<uint32_t> lastUrbTotalReq{0};
     std::atomic<uint32_t> fbErrCount{0};
     std::atomic<int> lastFbStatus{0};
     std::atomic<uint64_t> zeroFillPkts{0};
     std::atomic<uint64_t> decFramesDecoded{0};
     std::atomic<uint32_t> decReadErrCount{0};
     std::atomic<uint32_t> pcmPeakAbs{0};
+    std::atomic<uint32_t> isoPeakAbs{0};
     std::atomic<bool> isoSampleCaptured{false};
     std::atomic<uint64_t> underruns{0};
     std::atomic<double> fbRateHz{0.0};
@@ -575,6 +581,9 @@ void ResetDirectMetaLocked() {
     g_direct.isoSampleHex.clear();
     g_direct.usbSpeed = -1;
     g_direct.isHighSpeed = false;
+    g_direct.usbCaps = 0;
+    g_direct.urbPkts = 0;
+    g_direct.urbCount = 0;
     g_direct.pktsPerSec = 0;
     g_direct.outEp = 0;
     g_direct.outInterval = 0;
@@ -596,12 +605,15 @@ void ResetDirectMetaLocked() {
     g_direct.lastIsoPktStatus.store(0);
     g_direct.lastIsoActualLen.store(0);
     g_direct.lastIsoReqLen.store(0);
+    g_direct.lastUrbTotalActual.store(0);
+    g_direct.lastUrbTotalReq.store(0);
     g_direct.fbErrCount.store(0);
     g_direct.lastFbStatus.store(0);
     g_direct.zeroFillPkts.store(0);
     g_direct.decFramesDecoded.store(0);
     g_direct.decReadErrCount.store(0);
     g_direct.pcmPeakAbs.store(0);
+    g_direct.isoPeakAbs.store(0);
     g_direct.isoSampleCaptured.store(false);
     g_direct.underruns.store(0);
     g_direct.fbRateHz.store(0.0);
@@ -3126,6 +3138,13 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
     // Determine exact packet rate via USBDEVFS_GET_SPEED (avoid FS UAC2 8x slow-motion)
     {
         int rawUsbSpeed = (fd >= 0) ? ioctl(fd, USBDEVFS_GET_SPEED, nullptr) : -1;
+        uint32_t rawUsbCaps = 0;
+#ifdef USBDEVFS_FORBID_SUSPEND
+        if (fd >= 0) ioctl(fd, USBDEVFS_FORBID_SUSPEND, nullptr);
+#endif
+#ifdef USBDEVFS_GET_CAPABILITIES
+        if (fd >= 0) ioctl(fd, USBDEVFS_GET_CAPABILITIES, &rawUsbCaps);
+#endif
         bool isHighSpeed = DetectUsbHighSpeed(fd, uacVer, chosen, static_cast<uint32_t>(inSr));
         const uint8_t safeInterval = static_cast<uint8_t>(std::max<int>(1, std::min<int>(4, chosen.outInterval)));
         const uint32_t pktsPerSec = isHighSpeed ? (8000u >> (safeInterval - 1)) : 1000u;
@@ -3165,6 +3184,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
             g_direct.fuReadback = fuReadbackStr;
             g_direct.usbSpeed = rawUsbSpeed;
             g_direct.isHighSpeed = isHighSpeed;
+            g_direct.usbCaps = rawUsbCaps;
             g_direct.pktsPerSec = pktsPerSec;
             g_direct.outEp = chosen.outEp;
             g_direct.outInterval = chosen.outInterval;
@@ -3341,10 +3361,21 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
             return;
         }
 
-        // 4) Prepare heap-allocated URBs: ISO OUT (12 x 32/16/8 pkts) + ISO FB (2) + HID IN (1)
-        const int kPktsPerUrb = (pktsPerSec >= 4000) ? 32 : ((pktsPerSec >= 2000) ? 16 : 8);
-        const int kNumIsoUrbs = 12;
+        // 4) Keep every ISO URB strictly inside one 4KB page (<= 3584 B) and total in-flight TRBs <= 128 (< 256 xHCI segment)
         const uint32_t maxFramesPerPkt = std::max<uint32_t>(1, (lockedSr / pktsPerSec) + 4);
+        const size_t nominalPktBytes = std::max<size_t>(frameBytes, static_cast<size_t>((lockedSr + pktsPerSec - 1) / pktsPerSec + 1) * frameBytes);
+        int kPktsPerUrb = (pktsPerSec >= 4000) ? 16 : ((pktsPerSec >= 2000) ? 8 : 4);
+        while (kPktsPerUrb > 4 && static_cast<size_t>(kPktsPerUrb) * nominalPktBytes > 3584) {
+            kPktsPerUrb /= 2;
+        }
+        int kNumIsoUrbs = (pktsPerSec >= 4000) ? (128 / kPktsPerUrb) : 8;
+        if (kNumIsoUrbs > 12) kNumIsoUrbs = 12;
+        if (kNumIsoUrbs < 6) kNumIsoUrbs = 6;
+        {
+            std::lock_guard<std::mutex> lk(g_direct.mu);
+            g_direct.urbPkts = kPktsPerUrb;
+            g_direct.urbCount = kNumIsoUrbs;
+        }
         const size_t maxBytesPerPkt = std::max<size_t>(static_cast<size_t>(maxFramesPerPkt) * frameBytes, chosen.outMaxPacket > 0 ? chosen.outMaxPacket : frameBytes);
         const size_t isoUrbStructSz = sizeof(struct usbdevfs_urb) + sizeof(struct usbdevfs_iso_packet_desc) * kPktsPerUrb;
         struct IsoUrbHolder {
@@ -3434,6 +3465,35 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
                     if (got > 0) {
                         anyAudioBytes = true;
                         ringDrainedAtEof = false;
+                        if (g_direct.generation.load() == myGen) {
+                            uint32_t localIsoPeak = 0;
+                            const size_t step = static_cast<size_t>(subslot) * 8;
+                            for (size_t off = 0; off + subslot <= got; off += step) {
+                                int64_t sv = 0;
+                                if (subslot == 4) {
+                                    uint32_t u = static_cast<uint32_t>(dst[off])
+                                        | (static_cast<uint32_t>(dst[off + 1]) << 8)
+                                        | (static_cast<uint32_t>(dst[off + 2]) << 16)
+                                        | (static_cast<uint32_t>(dst[off + 3]) << 24);
+                                    sv = static_cast<int32_t>(u);
+                                } else if (subslot == 3) {
+                                    uint32_t u = (static_cast<uint32_t>(dst[off]) << 8)
+                                        | (static_cast<uint32_t>(dst[off + 1]) << 16)
+                                        | (static_cast<uint32_t>(dst[off + 2]) << 24);
+                                    sv = static_cast<int32_t>(u);
+                                } else {
+                                    uint16_t u = static_cast<uint16_t>(dst[off]) | (static_cast<uint16_t>(dst[off + 1]) << 8);
+                                    sv = static_cast<int16_t>(u);
+                                }
+                                if (sv < 0) sv = -sv;
+                                uint32_t av = static_cast<uint32_t>(sv > 0xFFFFFFFFLL ? 0xFFFFFFFFLL : sv);
+                                if (av > localIsoPeak) localIsoPeak = av;
+                            }
+                            uint32_t curIsoPeak = g_direct.isoPeakAbs.load();
+                            while (localIsoPeak > curIsoPeak && !g_direct.isoPeakAbs.compare_exchange_weak(curIsoPeak, localIsoPeak)) {
+                                // retry
+                            }
+                        }
                         if (!g_direct.isoSampleCaptured.load(std::memory_order_relaxed)) {
                             bool hasNonZero = false;
                             for (size_t bi = 0; bi < got; bi++) {
@@ -3647,8 +3707,12 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
                         if (rUrb->status != 0) {
                             g_direct.isoUrbErrCount.fetch_add(1);
                         }
+                        uint32_t sumAct = 0;
+                        uint32_t sumReq = 0;
                         for (int p = 0; p < rUrb->number_of_packets; p++) {
                             const auto& pd = rUrb->iso_frame_desc[p];
+                            sumAct += pd.actual_length;
+                            sumReq += pd.length;
                             g_direct.lastIsoActualLen.store(pd.actual_length);
                             g_direct.lastIsoReqLen.store(pd.length);
                             if (pd.status == 0) {
@@ -3658,6 +3722,8 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
                                 g_direct.lastIsoPktStatus.store(pd.status);
                             }
                         }
+                        g_direct.lastUrbTotalActual.store(sumAct);
+                        g_direct.lastUrbTotalReq.store(sumReq);
                     }
                     if (hitIso->hasAudioData && tailAudioInFlight > 0) tailAudioInFlight--;
                     if (ringDrainedAtEof && tailAudioInFlight == 0 && g_direct.ring.IsEofAndEmpty() && g_direct.generation.load() == myGen) {
@@ -5104,6 +5170,9 @@ napi_value GetDirectStatus(napi_env env, napi_callback_info) {
       << ",\"activeAlt\":" << static_cast<int>(g_direct.activeAlt)
       << ",\"usbSpeed\":" << g_direct.usbSpeed
       << ",\"isHighSpeed\":" << (g_direct.isHighSpeed ? "true" : "false")
+      << ",\"usbCaps\":" << g_direct.usbCaps
+      << ",\"urbPkts\":" << g_direct.urbPkts
+      << ",\"urbCount\":" << g_direct.urbCount
       << ",\"pktsPerSec\":" << g_direct.pktsPerSec
       << ",\"outEp\":" << static_cast<int>(g_direct.outEp)
       << ",\"outInterval\":" << static_cast<int>(g_direct.outInterval)
@@ -5128,11 +5197,14 @@ napi_value GetDirectStatus(napi_env env, napi_callback_info) {
       << ",\"lastIsoPktStatus\":" << g_direct.lastIsoPktStatus.load()
       << ",\"lastIsoActualLen\":" << g_direct.lastIsoActualLen.load()
       << ",\"lastIsoReqLen\":" << g_direct.lastIsoReqLen.load()
+      << ",\"lastUrbTotalActual\":" << g_direct.lastUrbTotalActual.load()
+      << ",\"lastUrbTotalReq\":" << g_direct.lastUrbTotalReq.load()
       << ",\"zeroFillPkts\":" << g_direct.zeroFillPkts.load()
       << ",\"decFramesDecoded\":" << g_direct.decFramesDecoded.load()
       << ",\"decReadErrCount\":" << g_direct.decReadErrCount.load()
       << ",\"ringAvailBytes\":" << g_direct.ring.Available()
       << ",\"pcmPeakAbs\":" << g_direct.pcmPeakAbs.load()
+      << ",\"isoPeakAbs\":" << g_direct.isoPeakAbs.load()
       << ",\"underruns\":" << g_direct.underruns.load()
       << ",\"hwVolumeDb\":" << (curRc >= 0 ? std::to_string(static_cast<double>(curDb) / 256.0) : "null")
       << ",\"acClaimed\":" << (acClaimed ? "true" : "false")
