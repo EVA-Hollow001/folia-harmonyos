@@ -69,6 +69,10 @@ export interface UsbDirectStatus {
   bitResolution?: number;
   bmFormats?: number;
   altSummary?: string;
+  acTopoSummary?: string;
+  prevSampleRate?: number;
+  clockValid?: number;
+  mmapErrno?: number;
   fuReadback?: string;
   isoSampleHex?: string;
   isoMemMode?: string;
@@ -94,6 +98,7 @@ export interface UsbDirectStatus {
   ringAvailBytes?: number;
   pcmPeakAbs?: number;
   isoPeakAbs?: number;
+  recentIsoPeakAbs?: number;
   underruns: number;
   hwVolumeDb: number | null;
   acClaimed: boolean;
@@ -617,7 +622,7 @@ export class MobileUsbDacService {
         this.release(true);
         this.emit('usb:acChanged', JSON.stringify({ acClaimed: false, directModeEnabled: this.directModeEnabled }));
         if (this.autoAttachActive) {
-          this.scheduleNextAutoAttach(350);
+          this.scheduleNextAutoAttach(1800);
         }
         return;
       }

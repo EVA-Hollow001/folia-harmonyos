@@ -188,7 +188,11 @@ struct ExclusiveState {
     int uacVersion = 0; // 1 or 2
     int acInterface = -1;
     uint8_t clockId = 0;
+    uint8_t clockSelectorId = 0;
+    uint8_t clockSelectorPin = 1;
     uint8_t featureUnitId = 0;
+    std::vector<uint8_t> allFeatureUnitIds;
+    std::string acTopoSummary;
     int16_t volMinDb = static_cast<int16_t>(-60 * 256);
     int16_t volMaxDb = 0;
     int16_t volResDb = 256;
@@ -503,9 +507,13 @@ struct DirectState {
     uint8_t activeAlt = 0;
     double duration = 0.0;
     std::string altSummary;
+    std::string acTopoSummary;
     std::string fuReadback;
     std::string isoSampleHex;
     std::string isoMemMode;
+    uint32_t prevSampleRate = 0;
+    int clockValid = -1;
+    int mmapErrno = 0;
     int usbSpeed = -1;
     bool isHighSpeed = false;
     uint32_t usbCaps = 0;
@@ -546,6 +554,7 @@ struct DirectState {
     std::atomic<uint32_t> decReadErrCount{0};
     std::atomic<uint32_t> pcmPeakAbs{0};
     std::atomic<uint32_t> isoPeakAbs{0};
+    std::atomic<uint32_t> recentIsoPeakAbs{0};
     std::atomic<bool> isoSampleCaptured{false};
     std::atomic<uint64_t> underruns{0};
     std::atomic<double> fbRateHz{0.0};
@@ -580,9 +589,13 @@ void ResetDirectMetaLocked() {
     g_direct.activeAlt = 0;
     g_direct.duration = 0.0;
     g_direct.altSummary.clear();
+    g_direct.acTopoSummary.clear();
     g_direct.fuReadback.clear();
     g_direct.isoSampleHex.clear();
     g_direct.isoMemMode.clear();
+    g_direct.prevSampleRate = 0;
+    g_direct.clockValid = -1;
+    g_direct.mmapErrno = 0;
     g_direct.usbSpeed = -1;
     g_direct.isHighSpeed = false;
     g_direct.usbCaps = 0;
@@ -619,6 +632,7 @@ void ResetDirectMetaLocked() {
     g_direct.decReadErrCount.store(0);
     g_direct.pcmPeakAbs.store(0);
     g_direct.isoPeakAbs.store(0);
+    g_direct.recentIsoPeakAbs.store(0);
     g_direct.isoSampleCaptured.store(false);
     g_direct.underruns.store(0);
     g_direct.fbRateHz.store(0.0);
@@ -772,7 +786,11 @@ void ParseConfigDescriptor(const std::vector<uint8_t>& buf, ExclusiveState& st) 
     st.uacVersion = 0;
     st.acInterface = -1;
     st.clockId = 0;
+    st.clockSelectorId = 0;
+    st.clockSelectorPin = 1;
     st.featureUnitId = 0;
+    st.allFeatureUnitIds.clear();
+    st.acTopoSummary.clear();
     st.altSettings.clear();
     uint16_t hidDescLenByIface[256] = {0};
     std::vector<HidCandidate> parsedHid;
@@ -780,10 +798,12 @@ void ParseConfigDescriptor(const std::vector<uint8_t>& buf, ExclusiveState& st) 
     uint8_t firstFeatureUnitId = 0;
     struct AcOutTerm { uint8_t id; uint16_t termType; uint8_t sourceId; uint8_t clockId; };
     struct AcInTerm { uint8_t id; uint16_t termType; uint8_t clockId; };
-    struct AcUnit { uint8_t id; uint8_t sourceId; };
+    struct AcUnit { uint8_t id; uint8_t sourceId; uint32_t masterCtrl; };
+    struct AcClkSel { uint8_t id; std::vector<uint8_t> pins; };
     std::vector<AcOutTerm> outTerms;
     std::vector<AcInTerm> inTerms;
     std::vector<AcUnit> featureUnits;
+    std::vector<AcClkSel> clockSelectors;
     std::vector<uint8_t> clockSources;
     std::unordered_map<uint8_t, uint8_t> clockSelectorPrimary;
 
@@ -832,7 +852,13 @@ void ParseConfigDescriptor(const std::vector<uint8_t>& buf, ExclusiveState& st) 
                 } else if (subType == 0x0B && len >= 7) { // CLOCK_SELECTOR
                     uint8_t selId = buf[pos + 3];
                     uint8_t nrIn = buf[pos + 4];
-                    if (nrIn >= 1 && len >= 6) clockSelectorPrimary[selId] = buf[pos + 5];
+                    AcClkSel sel;
+                    sel.id = selId;
+                    for (uint8_t p = 0; p < nrIn && static_cast<size_t>(5 + p) < len; p++) {
+                        sel.pins.push_back(buf[pos + 5 + p]);
+                    }
+                    if (!sel.pins.empty()) clockSelectorPrimary[selId] = sel.pins[0];
+                    clockSelectors.push_back(std::move(sel));
                 } else if (subType == 0x02 && len >= 12) { // UAC2 INPUT_TERMINAL
                     uint8_t tid = buf[pos + 3];
                     uint16_t ttype = static_cast<uint16_t>(buf[pos + 4] | (buf[pos + 5] << 8));
@@ -847,8 +873,18 @@ void ParseConfigDescriptor(const std::vector<uint8_t>& buf, ExclusiveState& st) 
                 } else if (subType == 0x06 && len >= 6) { // FEATURE_UNIT
                     uint8_t fid = buf[pos + 3];
                     uint8_t srcId = buf[pos + 4];
+                    uint32_t mCtrl = 0;
+                    if (len >= 9) {
+                        mCtrl = static_cast<uint32_t>(buf[pos + 5])
+                            | (static_cast<uint32_t>(buf[pos + 6]) << 8)
+                            | (static_cast<uint32_t>(buf[pos + 7]) << 16)
+                            | (static_cast<uint32_t>(buf[pos + 8]) << 24);
+                    }
                     if (firstFeatureUnitId == 0) firstFeatureUnitId = fid;
-                    featureUnits.push_back(AcUnit{fid, srcId});
+                    featureUnits.push_back(AcUnit{fid, srcId, mCtrl});
+                    if (std::find(st.allFeatureUnitIds.begin(), st.allFeatureUnitIds.end(), fid) == st.allFeatureUnitIds.end()) {
+                        st.allFeatureUnitIds.push_back(fid);
+                    }
                 }
             } else {
                 if (subType == 0x03 && len >= 9) { // UAC1 OUTPUT_TERMINAL
@@ -859,8 +895,12 @@ void ParseConfigDescriptor(const std::vector<uint8_t>& buf, ExclusiveState& st) 
                 } else if (subType == 0x06 && len >= 6) {
                     uint8_t fid = buf[pos + 3];
                     uint8_t srcId = buf[pos + 4];
+                    uint32_t mCtrl = (len >= 7) ? static_cast<uint32_t>(buf[pos + 6]) : 0;
                     if (firstFeatureUnitId == 0) firstFeatureUnitId = fid;
-                    featureUnits.push_back(AcUnit{fid, srcId});
+                    featureUnits.push_back(AcUnit{fid, srcId, mCtrl});
+                    if (std::find(st.allFeatureUnitIds.begin(), st.allFeatureUnitIds.end(), fid) == st.allFeatureUnitIds.end()) {
+                        st.allFeatureUnitIds.push_back(fid);
+                    }
                 }
             }
         } else if (type == 0x24 && curClass == 0x01 && curSubClass == 0x02 && curAltIdx >= 0 && len >= 4) {
@@ -945,7 +985,13 @@ void ParseConfigDescriptor(const std::vector<uint8_t>& buf, ExclusiveState& st) 
             if (cs == cid) return cid;
         }
         auto it = clockSelectorPrimary.find(cid);
-        if (it != clockSelectorPrimary.end()) return it->second;
+        if (it != clockSelectorPrimary.end()) {
+            if (st.clockSelectorId == 0) {
+                st.clockSelectorId = cid;
+                st.clockSelectorPin = 1;
+            }
+            return it->second;
+        }
         return cid;
     };
     auto isPlaybackOutTerminal = [](uint16_t tt) -> bool {
@@ -987,6 +1033,41 @@ void ParseConfigDescriptor(const std::vector<uint8_t>& buf, ExclusiveState& st) 
     }
     if (st.featureUnitId == 0) st.featureUnitId = firstFeatureUnitId;
     if (st.clockId == 0) st.clockId = firstClockId;
+
+    {
+        std::ostringstream ts;
+        ts << "cfg=" << buf.size() << " cs=[";
+        for (size_t i = 0; i < clockSources.size(); i++) {
+            if (i > 0) ts << ',';
+            ts << static_cast<int>(clockSources[i]);
+        }
+        ts << "] csel=[";
+        for (size_t i = 0; i < clockSelectors.size(); i++) {
+            if (i > 0) ts << ',';
+            ts << static_cast<int>(clockSelectors[i].id) << ':';
+            for (size_t p = 0; p < clockSelectors[i].pins.size(); p++) {
+                if (p > 0) ts << '/';
+                ts << static_cast<int>(clockSelectors[i].pins[p]);
+            }
+        }
+        ts << "] fu=[";
+        for (size_t i = 0; i < featureUnits.size(); i++) {
+            if (i > 0) ts << ',';
+            ts << static_cast<int>(featureUnits[i].id) << "(c=0x" << std::hex << featureUnits[i].masterCtrl << std::dec << ')';
+        }
+        ts << "] it=[";
+        for (size_t i = 0; i < inTerms.size(); i++) {
+            if (i > 0) ts << ',';
+            ts << static_cast<int>(inTerms[i].id) << ":0x" << std::hex << inTerms[i].termType << std::dec << "(c=" << static_cast<int>(inTerms[i].clockId) << ')';
+        }
+        ts << "] ot=[";
+        for (size_t i = 0; i < outTerms.size(); i++) {
+            if (i > 0) ts << ',';
+            ts << static_cast<int>(outTerms[i].id) << ":0x" << std::hex << outTerms[i].termType << std::dec << "(s=" << static_cast<int>(outTerms[i].sourceId) << ",c=" << static_cast<int>(outTerms[i].clockId) << ')';
+        }
+        ts << ']';
+        st.acTopoSummary = ts.str();
+    }
 
     for (auto& hc : parsedHid) {
         if (hc.descLen == 0 && hc.ifaceId >= 0 && hc.ifaceId < 256) {
@@ -2761,7 +2842,11 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
     int uacVer = 0;
     int acIface = -1;
     uint8_t clockId = 0;
+    uint8_t clockSelId = 0;
+    uint8_t clockSelPin = 1;
     uint8_t featureUnitId = 0;
+    std::vector<uint8_t> allFuIds;
+    std::string acTopoSnap;
     uint8_t hidEp = 0;
     uint16_t hidMaxPkt = 8;
     std::string devName;
@@ -2832,7 +2917,11 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
         uacVer = g_st.uacVersion;
         acIface = g_st.acInterface;
         clockId = g_st.clockId;
+        clockSelId = g_st.clockSelectorId;
+        clockSelPin = g_st.clockSelectorPin > 0 ? g_st.clockSelectorPin : 1;
         featureUnitId = g_st.featureUnitId;
+        allFuIds = g_st.allFeatureUnitIds;
+        acTopoSnap = g_st.acTopoSummary;
         hidEp = g_st.hidEp;
         hidMaxPkt = g_st.hidMaxPacket > 0 ? g_st.hidMaxPacket : 8;
         devName = g_st.deviceName;
@@ -2908,7 +2997,10 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
         g_st.activeAsInterface = chosen.ifaceId;
     }
 
-    // Standard UAC2 sequence: Alt 0 -> lock clock -> Alt N -> re-verify clock (UAC1: Alt 0 -> Alt N -> lock EP clock)
+    // Standard UAC2 sequence: Alt 0 -> read prevSr -> select clock pin -> lock clock + poll CS_CLOCK_VALID -> Alt N -> verify clock (UAC1: Alt 0 -> Alt N -> lock EP clock)
+    uint32_t prevSr = 0;
+    int clockValid = -1;
+    bool rateChanged = true;
     {
         struct usbdevfs_setinterface si0;
         si0.interface = static_cast<unsigned int>(chosen.ifaceId);
@@ -2916,6 +3008,29 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
         ioctl(fd, USBDEVFS_SETINTERFACE, &si0);
         usleep(isComtrue ? 20000 : 10000);
     }
+
+    auto pollClockValid = [&]() {
+        if (uacVer != 2 || clockId == 0 || acIface < 0) return;
+        uint16_t wIndex = static_cast<uint16_t>((clockId << 8) | (acIface & 0xFF));
+        for (int tries = 0; tries < 10; tries++) {
+            uint8_t vb = 0;
+            int vRc = UsbControl(fd, 0xA1, 0x01, 0x0200, wIndex, &vb, 1, 100);
+            if (vRc < 0) {
+                if (errno == EPIPE) {
+                    clockValid = -1;
+                    return;
+                }
+                usleep(20000);
+                continue;
+            }
+            if (vRc >= 1 && vb != 0) {
+                clockValid = 1;
+                return;
+            }
+            clockValid = 0;
+            usleep(20000);
+        }
+    };
 
     auto lockUac2Clock = [&]() -> bool {
         uint8_t rateBytes[4] = {
@@ -2926,7 +3041,8 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
         };
         uint16_t wIndex = static_cast<uint16_t>((clockId << 8) | (acIface & 0xFF));
         int sRc = UsbControl(fd, 0x21, 0x01, 0x0100, wIndex, rateBytes, 4, 200);
-        usleep(isComtrue ? 20000 : 5000);
+        usleep(isComtrue ? (rateChanged ? 80000 : 25000) : 10000);
+        pollClockValid();
         uint8_t rb[4] = {0};
         int gRc = UsbControl(fd, 0xA1, 0x01, 0x0100, wIndex, rb, 4, 200);
         if (gRc >= 4) {
@@ -2958,6 +3074,21 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
     };
 
     if (uacVer == 2 && clockId != 0 && acIface >= 0) {
+        uint16_t clkIdx = static_cast<uint16_t>((clockId << 8) | (acIface & 0xFF));
+        uint8_t prevBuf[4] = {0};
+        if (UsbControl(fd, 0xA1, 0x01, 0x0100, clkIdx, prevBuf, 4, 150) >= 4) {
+            prevSr = static_cast<uint32_t>(prevBuf[0])
+                | (static_cast<uint32_t>(prevBuf[1]) << 8)
+                | (static_cast<uint32_t>(prevBuf[2]) << 16)
+                | (static_cast<uint32_t>(prevBuf[3]) << 24);
+            rateChanged = (prevSr != static_cast<uint32_t>(inSr));
+        }
+        if (clockSelId != 0) {
+            uint16_t selIdx = static_cast<uint16_t>((clockSelId << 8) | (acIface & 0xFF));
+            uint8_t pin = clockSelPin;
+            UsbControl(fd, 0x21, 0x01, 0x0100, selIdx, &pin, 1, 200);
+            usleep(isComtrue ? 10000 : 2000);
+        }
         if (!lockUac2Clock()) {
             cleanupFf();
             releaseAudioIfaces(true);
@@ -2983,7 +3114,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
             maybeRestartHid();
             return;
         }
-        usleep(isComtrue ? 20000 : 10000);
+        usleep(isComtrue ? 30000 : 10000);
     }
     {
         std::lock_guard<std::mutex> lk(g_st.mu);
@@ -3009,6 +3140,10 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
             }
         } else {
             lockedSr = verifySr;
+            pollClockValid();
+        }
+        if (isComtrue && rateChanged) {
+            usleep(60000);
         }
     } else {
         uint8_t rateBytes[3] = {
@@ -3202,6 +3337,15 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
                 << '(' << cachedVolPct << "%,m=" << (cachedVolMuted ? 1 : 0) << ')';
             fuReadbackStr = fus.str();
         }
+        if (allFuIds.size() > 1) {
+            for (uint8_t otherFu : allFuIds) {
+                if (otherFu == featureUnitId || otherFu == 0) continue;
+                usleep(ctlDelayUs);
+                uint8_t um = 0;
+                uint16_t otherIdx = static_cast<uint16_t>((otherFu << 8) | (acIface & 0xFF));
+                UsbControl(fd, 0x21, 0x01, 0x0100, otherIdx, &um, 1, 80);
+            }
+        }
     }
 
     {
@@ -3259,7 +3403,10 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
             g_direct.activeAlt = chosen.altSetting;
             g_direct.duration = durSec;
             g_direct.altSummary = altSum.str();
+            g_direct.acTopoSummary = acTopoSnap;
             g_direct.fuReadback = fuReadbackStr;
+            g_direct.prevSampleRate = prevSr;
+            g_direct.clockValid = clockValid;
             g_direct.usbSpeed = rawUsbSpeed;
             g_direct.isHighSpeed = isHighSpeed;
             g_direct.usbCaps = rawUsbCaps;
@@ -3476,6 +3623,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
         };
         std::vector<IsoUrbHolder*> isoSlots(kNumIsoUrbs, nullptr);
         bool usingMmap = false;
+        int mmapErrno = 0;
         std::string isoMemMode = "heap";
         if ((rawUsbCaps & USBDEVFS_CAP_MMAP) != 0 && fd >= 0) {
             usingMmap = true;
@@ -3485,6 +3633,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
                 h->urb = reinterpret_cast<struct usbdevfs_urb*>(h->urbMem.data());
                 void* mp = mmap(nullptr, slotMapBytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
                 if (mp == MAP_FAILED || !mp) {
+                    mmapErrno = errno;
                     usingMmap = false;
                     isoSlots[i] = h;
                     break;
@@ -3531,6 +3680,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
         {
             std::lock_guard<std::mutex> lk(g_direct.mu);
             g_direct.isoMemMode = isoMemMode;
+            g_direct.mmapErrno = mmapErrno;
         }
 
         const int kNumFbUrbs = (chosen.fbEp != 0) ? 2 : 0;
@@ -3567,6 +3717,8 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
         const double srMaxClamp = static_cast<double>(lockedSr) * 1.01;
         bool ringDrainedAtEof = false;
         int tailAudioInFlight = 0;
+        uint32_t winPeak = 0;
+        uint32_t winPkts = 0;
 
         auto submitIso = [&](IsoUrbHolder* h) -> bool {
             struct usbdevfs_urb* urb = h->urb;
@@ -3636,6 +3788,10 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
                             while (localIsoPeak > curIsoPeak && !g_direct.isoPeakAbs.compare_exchange_weak(curIsoPeak, localIsoPeak)) {
                                 // retry
                             }
+                            if (localIsoPeak > winPeak) winPeak = localIsoPeak;
+                            if (g_direct.recentIsoPeakAbs.load(std::memory_order_relaxed) == 0 && localIsoPeak > 0) {
+                                g_direct.recentIsoPeakAbs.store(localIsoPeak);
+                            }
                         }
                         if (!g_direct.isoSampleCaptured.load(std::memory_order_relaxed)) {
                             bool hasNonZero = false;
@@ -3677,6 +3833,12 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
             if (anyAudioBytes) tailAudioInFlight++;
             if (g_direct.generation.load() == myGen) {
                 g_direct.isoPacketsSent.fetch_add(kPktsPerUrb);
+                winPkts += static_cast<uint32_t>(kPktsPerUrb);
+                if (winPkts >= std::max<uint32_t>(1, pktsPerSec / 2)) {
+                    g_direct.recentIsoPeakAbs.store(winPeak);
+                    winPeak = 0;
+                    winPkts = 0;
+                }
             }
             return true;
         };
@@ -4045,7 +4207,11 @@ void CloseExclusiveLocked() {
     g_st.uacVersion = 0;
     g_st.acInterface = -1;
     g_st.clockId = 0;
+    g_st.clockSelectorId = 0;
+    g_st.clockSelectorPin = 1;
     g_st.featureUnitId = 0;
+    g_st.allFeatureUnitIds.clear();
+    g_st.acTopoSummary.clear();
     g_st.sampleRates.clear();
     g_st.altSettings.clear();
     g_st.hidMappings.clear();
@@ -5359,6 +5525,10 @@ napi_value GetDirectStatus(napi_env env, napi_callback_info) {
       << ",\"bitResolution\":" << static_cast<int>(g_direct.bitResolution)
       << ",\"bmFormats\":" << g_direct.bmFormats
       << ",\"altSummary\":\"" << EscapeJson(g_direct.altSummary) << "\""
+      << ",\"acTopoSummary\":\"" << EscapeJson(g_direct.acTopoSummary) << "\""
+      << ",\"prevSampleRate\":" << g_direct.prevSampleRate
+      << ",\"clockValid\":" << g_direct.clockValid
+      << ",\"mmapErrno\":" << g_direct.mmapErrno
       << ",\"fuReadback\":\"" << EscapeJson(g_direct.fuReadback) << "\""
       << ",\"isoSampleHex\":\"" << EscapeJson(g_direct.isoSampleHex) << "\""
       << ",\"isoMemMode\":\"" << EscapeJson(g_direct.isoMemMode) << "\""
@@ -5384,6 +5554,7 @@ napi_value GetDirectStatus(napi_env env, napi_callback_info) {
       << ",\"ringAvailBytes\":" << g_direct.ring.Available()
       << ",\"pcmPeakAbs\":" << g_direct.pcmPeakAbs.load()
       << ",\"isoPeakAbs\":" << g_direct.isoPeakAbs.load()
+      << ",\"recentIsoPeakAbs\":" << g_direct.recentIsoPeakAbs.load()
       << ",\"underruns\":" << g_direct.underruns.load()
       << ",\"hwVolumeDb\":" << (curRc >= 0 ? std::to_string(static_cast<double>(curDb) / 256.0) : "null")
       << ",\"acClaimed\":" << (acClaimed ? "true" : "false")
