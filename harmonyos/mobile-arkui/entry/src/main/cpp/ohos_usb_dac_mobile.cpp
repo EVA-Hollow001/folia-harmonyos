@@ -534,6 +534,8 @@ struct DirectState {
     std::atomic<bool> eofReached{false};
     std::atomic<bool> seekPending{false};
     std::atomic<int64_t> seekTargetUs{0};
+    std::atomic<bool> seeking{false};
+    std::atomic<int64_t> activeSeekTargetUs{-1};
     std::atomic<uint64_t> framesSent{0};
     std::atomic<uint64_t> isoPacketsSent{0};
     std::atomic<uint64_t> isoUrbsCompleted{0};
@@ -612,6 +614,8 @@ void ResetDirectMetaLocked() {
     g_direct.paused.store(false);
     g_direct.eofReached.store(false);
     g_direct.seekPending.store(false);
+    g_direct.seeking.store(false);
+    g_direct.activeSeekTargetUs.store(-1);
     g_direct.framesSent.store(0);
     g_direct.isoPacketsSent.store(0);
     g_direct.isoUrbsCompleted.store(0);
@@ -3422,8 +3426,8 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
             g_direct.framesSent.store(static_cast<uint64_t>(std::max(0.0, startSec) * lockedSr));
         }
 
-        // Ring buffer ~3.0s capacity (clamped 512KB..6MB, strictly aligned to frameBytes)
-        const size_t ringCapRaw = std::min<size_t>(6 * 1024 * 1024, std::max<size_t>(512 * 1024, static_cast<size_t>(lockedSr) * frameBytes * 3));
+        // Ring buffer ~5.0s capacity (clamped 512KB..8MB, strictly aligned to frameBytes)
+        const size_t ringCapRaw = std::min<size_t>(8 * 1024 * 1024, std::max<size_t>(512 * 1024, static_cast<size_t>(lockedSr) * frameBytes * 5));
         const size_t ringCap = (ringCapRaw / frameBytes) * frameBytes;
         g_direct.ring.Reset(ringCap, frameBytes);
 
@@ -3479,10 +3483,24 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
             std::vector<uint8_t> packBuf;
             bool readEof = false;
             int consecReadErr = 0;
+            const size_t seekResumePrebuf = static_cast<size_t>(lockedSr) * frameBytes * 8 / 100; // ~80ms
+            bool awaitingSeekPrebuf = false;
+            auto maybeFinishSeekPrebuf = [&] {
+                if (awaitingSeekPrebuf && !g_direct.seekPending.load() && (g_direct.ring.Available() >= seekResumePrebuf || readEof)) {
+                    awaitingSeekPrebuf = false;
+                    g_direct.seeking.store(false);
+                    g_direct.activeSeekTargetUs.store(-1);
+                }
+            };
             while (!decStop.load() && !aborted()) {
                 if (g_direct.seekPending.exchange(false)) {
                     int64_t tUs = g_direct.seekTargetUs.load();
                     if (tUs < 0) tUs = 0;
+                    g_direct.activeSeekTargetUs.store(tUs);
+                    g_direct.seeking.store(true);
+                    g_direct.ring.ClearData();
+                    g_direct.eofReached.store(false);
+                    g_direct.framesSent.store(static_cast<uint64_t>((static_cast<double>(tUs) / 1000000.0) * lockedSr));
                     g_ff.avformat_seek_file(fmt, -1, INT64_MIN, tUs, tUs, 0);
                     g_ff.avcodec_flush_buffers(decCtx);
                     g_direct.ring.ClearData();
@@ -3490,8 +3508,10 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
                     consecReadErr = 0;
                     g_direct.eofReached.store(false);
                     g_direct.framesSent.store(static_cast<uint64_t>((static_cast<double>(tUs) / 1000000.0) * lockedSr));
+                    awaitingSeekPrebuf = true;
                 }
                 if (readEof) {
+                    maybeFinishSeekPrebuf();
                     if (g_direct.loopFile.load()) {
                         while (!decStop.load() && !aborted() && !g_direct.seekPending.load() && g_direct.loopFile.load() && g_direct.ring.Available() > 0) {
                             usleep(5000);
@@ -3528,9 +3548,11 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
                             if (!packBuf.empty()) {
                                 recordPcmStats(packBuf);
                                 g_direct.ring.WriteBlocking(packBuf.data(), packBuf.size(), decStop, g_direct.seekPending);
+                                maybeFinishSeekPrebuf();
                             }
                         }
                         readEof = true;
+                        maybeFinishSeekPrebuf();
                         if (!g_direct.loopFile.load()) g_direct.ring.SetEof();
                         continue;
                     }
@@ -3562,12 +3584,15 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
                                 if (!g_direct.ring.WriteBlocking(packBuf.data(), packBuf.size(), decStop, g_direct.seekPending)) {
                                     break;
                                 }
+                                maybeFinishSeekPrebuf();
                             }
                         }
                     }
                 }
                 g_ff.av_packet_unref(pkt);
             }
+            g_direct.seeking.store(false);
+            g_direct.activeSeekTargetUs.store(-1);
         });
 
         // Prebuffer ~120ms (or EOF for very short tracks) before submitting ISO stream
@@ -3733,7 +3758,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
             double curHz = g_direct.fbRateHz.load();
             if (curHz < srMinClamp || curHz > srMaxClamp) curHz = static_cast<double>(lockedSr);
             const double framesPerPktF = curHz / static_cast<double>(pktsPerSec);
-            const bool isPaused = g_direct.paused.load();
+            const bool isPausedOrSeeking = g_direct.paused.load() || g_direct.seeking.load();
 
             size_t outOff = 0;
             bool anyAudioBytes = false;
@@ -3753,7 +3778,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
                     frames = static_cast<uint32_t>(pktBytes / frameBytes);
                 }
                 uint8_t* dst = h->bufPtr + outOff;
-                if (isPaused) {
+                if (isPausedOrSeeking) {
                     memset(dst, 0, pktBytes);
                 } else {
                     size_t got = g_direct.ring.ReadNonBlocking(dst, pktBytes);
@@ -5460,7 +5485,27 @@ napi_value DirectSeek(napi_env env, napi_callback_info info) {
     double sec = 0.0;
     if (argc >= 1) napi_get_value_double(env, argv[0], &sec);
     if (!std::isfinite(sec) || sec < 0.0) sec = 0.0;
-    g_direct.seekTargetUs.store(static_cast<int64_t>(sec * 1000000.0));
+    const int64_t targetUs = static_cast<int64_t>(sec * 1000000.0);
+    if (g_direct.seekPending.load() || g_direct.seeking.load()) {
+        int64_t curTarget = g_direct.seekPending.load() ? g_direct.seekTargetUs.load() : g_direct.activeSeekTargetUs.load();
+        const int64_t diffUs = (targetUs >= curTarget) ? (targetUs - curTarget) : (curTarget - targetUs);
+        if (curTarget >= 0 && diffUs < 150000) {
+            std::ostringstream o;
+            o << "{\"ok\":true,\"coalesced\":true,\"targetSec\":" << sec << "}";
+            return MakeString(env, o.str());
+        }
+    }
+    uint32_t srSnap = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_direct.mu);
+        srSnap = g_direct.lockedSampleRate;
+    }
+    g_direct.seekTargetUs.store(targetUs);
+    g_direct.seeking.store(true);
+    if (srSnap > 0) {
+        g_direct.framesSent.store(static_cast<uint64_t>(sec * static_cast<double>(srSnap)));
+    }
+    g_direct.ring.ClearData();
     g_direct.seekPending.store(true);
     g_direct.ring.NotifySeek();
     std::ostringstream o;

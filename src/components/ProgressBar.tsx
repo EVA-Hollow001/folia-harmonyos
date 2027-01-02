@@ -65,6 +65,7 @@ const ProgressBar: React.FC<ProgressBarProps> = ({
     chorusMarker = true,
 }) => {
     const isLine = variant === 'line';
+    const thumbSize = isLine ? 10 : 12;
     const showModButtons = !isLine && !hideModButtons;
     const hasVisibleModButtons = useHasFoliumProgressButtons(collapsed);
     const shouldStackModButtons = showModButtons && stackModButtons && hasVisibleModButtons;
@@ -217,73 +218,75 @@ const ProgressBar: React.FC<ProgressBarProps> = ({
 
     const trackEl = (
         <div
-            className={`relative flex-1 ${shouldStackModButtons ? 'min-w-[48px]' : 'min-w-[32px]'} flex items-center group bg-[var(--folium-progress-track)] transition-transform duration-150 ${isLine ? 'h-[3px]' : 'h-1.5'} ${edgeStyle === 'rounded' ? 'rounded-sm md:rounded-full' : ''} ${disabled ? 'cursor-not-allowed opacity-60' : 'cursor-pointer'} ${isDragging ? 'scale-y-[1.75]' : ''}`}
-            data-folium-part="progress.track"
-            style={isDragging ? { boxShadow: '0 0 0 3px color-mix(in srgb, var(--folium-progress-fill) 20%, transparent), 0 0 14px color-mix(in srgb, var(--folium-progress-fill) 45%, transparent)' } : undefined}
+            className={`relative flex-1 ${shouldStackModButtons ? 'min-w-[48px]' : 'min-w-[32px]'} flex items-center ${isLine ? 'h-3 -my-[4.5px]' : 'h-4 -my-1'}`}
         >
             <div
-                ref={progressRef}
-                className={`absolute top-0 left-0 h-full pointer-events-none bg-[var(--folium-progress-fill)] ${edgeStyle === 'rounded' ? 'rounded-sm md:rounded-full' : ''}`}
-                data-folium-part="progress.fill"
-                style={{
-                    width: '100%',
-                    clipPath: edgeStyle === 'square'
-                        ? 'inset(0 100% 0 0)'
-                        : 'inset(0 100% 0 0 round 999px)',
-                    willChange: 'clip-path',
-                }}
-            />
-            {chorusFraction !== null && (
-                // The chorus start: a thin tick in the fill colour that stands a little proud of
-                // the track, so it shows ahead of the fill and its ends still show once filled.
-                <div
-                    className={`absolute top-1/2 w-0.5 -translate-x-1/2 -translate-y-1/2 rounded-full pointer-events-none bg-[var(--folium-progress-fill)] opacity-50 ${isLine ? 'h-[7px]' : 'h-2.5'}`}
-                    style={{ left: `${(chorusFraction * 100).toFixed(3)}%` }}
-                    data-chorus-marker=""
-                />
-            )}
-            <div
-                ref={thumbRef}
-                className="absolute inset-0 pointer-events-none"
-                style={{ transform: 'translateX(0%)', willChange: 'transform' }}
+                className={`relative w-full flex items-center group bg-[var(--folium-progress-track)] transition-[height,box-shadow] duration-150 ease-out ${isLine ? (isDragging ? 'h-[5px]' : 'h-[3px]') : (isDragging ? 'h-2' : 'h-1.5')} ${edgeStyle === 'rounded' ? 'rounded-full' : ''} ${disabled ? 'cursor-not-allowed opacity-60' : 'cursor-pointer'}`}
+                data-folium-part="progress.track"
+                style={isDragging ? { boxShadow: '0 0 8px color-mix(in srgb, var(--folium-progress-fill) 22%, transparent)' } : undefined}
             >
                 <div
-                    className="absolute top-1/2 left-0 w-3 h-3 -translate-x-1/2 -translate-y-1/2 rounded-full opacity-0 bg-[var(--folium-progress-fill)]"
-                    data-folium-part="progress.thumb"
-                />
-                {/* 拖动/滑动时跟随当前位置的光晕圆点：按下的瞬间放大，松手淡出。 */}
-                <div
-                    aria-hidden="true"
-                    className="absolute top-1/2 left-0 pointer-events-none rounded-full bg-[var(--folium-progress-fill)]"
+                    ref={progressRef}
+                    className={`absolute top-0 left-0 h-full pointer-events-none bg-[var(--folium-progress-fill)] ${edgeStyle === 'rounded' ? 'rounded-full' : ''}`}
+                    data-folium-part="progress.fill"
                     style={{
-                        width: 12,
-                        height: 12,
-                        transform: `translate(-50%, -50%) scale(${isDragging ? 1.2 : 0.6})`,
-                        opacity: isDragging ? 1 : 0,
-                        transition: 'transform 150ms ease, opacity 150ms ease',
-                        boxShadow: '0 0 0 4px color-mix(in srgb, var(--folium-progress-fill) 22%, transparent), 0 0 14px var(--folium-progress-fill)',
+                        width: '100%',
+                        clipPath: edgeStyle === 'square'
+                            ? 'inset(0 100% 0 0)'
+                            : 'inset(0 100% 0 0 round 999px)',
+                        willChange: 'clip-path',
                     }}
                 />
+                {chorusFraction !== null && (
+                    <div
+                        className={`absolute top-1/2 w-0.5 -translate-x-1/2 -translate-y-1/2 rounded-full pointer-events-none bg-[var(--folium-progress-fill)] opacity-50 ${isLine ? 'h-[7px]' : 'h-2.5'}`}
+                        style={{ left: `${(chorusFraction * 100).toFixed(3)}%` }}
+                        data-chorus-marker=""
+                    />
+                )}
+                <div
+                    ref={thumbRef}
+                    className="absolute inset-0 pointer-events-none"
+                    style={{ transform: 'translateX(0%)', willChange: 'transform' }}
+                >
+                    <div
+                        className="absolute top-1/2 left-0 w-3 h-3 -translate-x-1/2 -translate-y-1/2 rounded-full opacity-0 bg-[var(--folium-progress-fill)]"
+                        data-folium-part="progress.thumb"
+                    />
+                    {/* 拖动/滑动时跟随当前位置的圆形指示点：不被轨道缩放拉伸，边缘利落无裁切。 */}
+                    <div
+                        aria-hidden="true"
+                        className="absolute top-1/2 left-0 pointer-events-none rounded-full bg-[var(--folium-progress-fill)]"
+                        style={{
+                            width: thumbSize,
+                            height: thumbSize,
+                            transform: `translate(-50%, -50%) scale(${isDragging ? 1 : 0.45})`,
+                            opacity: isDragging ? 1 : 0,
+                            transition: 'transform 160ms cubic-bezier(0.22, 1, 0.36, 1), opacity 140ms ease',
+                            boxShadow: '0 1px 4px rgba(0, 0, 0, 0.32), 0 0 0 2px color-mix(in srgb, var(--folium-progress-fill) 24%, transparent)',
+                        }}
+                    />
+                </div>
+                <input
+                    ref={inputRef}
+                    type="range"
+                    min={0} max={duration || 100}
+                    step={0.1}
+                    disabled={disabled}
+                    defaultValue={0}
+                    onPointerDown={handleSeekStart}
+                    onPointerUp={handleSeekEnd}
+                    onPointerCancel={handleSeekCancel}
+                    onInput={handleInput}
+                    onChange={() => { }} // React requires this
+                    onClick={(e) => e.stopPropagation()}
+                    // 触屏横向滑 seek：禁止浏览器把手势当滚动/缩放而触发 pointercancel；长按也不弹菜单打断拖动。
+                    onContextMenu={(e) => e.preventDefault()}
+                    className={`absolute w-full opacity-0 touch-none select-none ${isLine ? 'inset-x-0 -top-2 h-[calc(100%+16px)]' : 'inset-x-0 -top-3 h-[calc(100%+24px)]'} ${disabled ? 'cursor-not-allowed' : 'cursor-pointer'}`}
+                />
+                <SongNoteMarks duration={duration} onSeek={onSeek} disabled={disabled} />
+                <FoliumProgressLayers ctx={foliumCtx} />
             </div>
-            <input
-                ref={inputRef}
-                type="range"
-                min={0} max={duration || 100}
-                step={0.1}
-                disabled={disabled}
-                defaultValue={0}
-                onPointerDown={handleSeekStart}
-                onPointerUp={handleSeekEnd}
-                onPointerCancel={handleSeekCancel}
-                onInput={handleInput}
-                onChange={() => { }} // React requires this
-                onClick={(e) => e.stopPropagation()}
-                // 触屏横向滑 seek：禁止浏览器把手势当滚动/缩放而触发 pointercancel；长按也不弹菜单打断拖动。
-                onContextMenu={(e) => e.preventDefault()}
-                className={`absolute w-full opacity-0 touch-none select-none ${isLine ? 'inset-x-0 -top-1.5 h-[calc(100%+12px)]' : 'inset-x-0 -top-3 h-[calc(100%+24px)]'} ${disabled ? 'cursor-not-allowed' : 'cursor-pointer'}`}
-            />
-            <SongNoteMarks duration={duration} onSeek={onSeek} disabled={disabled} />
-            <FoliumProgressLayers ctx={foliumCtx} />
         </div>
     );
 
@@ -309,7 +312,7 @@ const ProgressBar: React.FC<ProgressBarProps> = ({
                 data-folium-part="progress.root"
                 style={rootStyle}
             >
-                <div className="flex items-center gap-2.5 w-full min-w-0">
+                <div className="flex items-center gap-2.5 w-full min-w-0 py-0.5">
                     {timeEl}
                     {trackEl}
                     {durationEl}
@@ -326,7 +329,7 @@ const ProgressBar: React.FC<ProgressBarProps> = ({
 
     return (
         <div
-            className={`flex items-center w-full min-w-0 select-none ${isLine ? 'gap-2 overflow-hidden' : (hideModButtons ? 'gap-2 overflow-hidden' : 'gap-1.5 sm:gap-3 overflow-x-auto sm:overflow-hidden hide-scrollbar')}`}
+            className={`flex items-center w-full min-w-0 select-none ${isLine ? 'gap-2 overflow-visible' : (hideModButtons ? 'gap-2 overflow-visible' : 'gap-1.5 sm:gap-3 overflow-x-auto sm:overflow-visible py-1 -my-1 hide-scrollbar')}`}
             data-folium-part="progress.root"
             style={rootStyle}
         >

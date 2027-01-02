@@ -97,6 +97,7 @@ export class MobileHifiService {
   private lastLoggedUnderruns: number = 0;
   private lastLoggedZeroPkts: number = 0;
   private lastLoggedIsoErrs: number = 0;
+  private lastSpikeLogAt: number = 0;
   private pendingLoads: number = 0;
   private activeEntryId: number = 0;
   private pendingSeekSec: number = -1;
@@ -326,6 +327,7 @@ export class MobileHifiService {
     this.lastLoggedUnderruns = 0;
     this.lastLoggedZeroPkts = 0;
     this.lastLoggedIsoErrs = 0;
+    this.lastSpikeLogAt = 0;
     this.directPollTimer = setInterval(() => {
       if (!this.directActive || !this.usbDac) {
         this.stopDirectPoll();
@@ -441,10 +443,13 @@ export class MobileHifiService {
         const shouldLogPeriodic = this.directStatsTicks === 7
           || this.directStatsTicks === 20
           || (this.directStatsTicks > 20 && (this.directStatsTicks - 20) % 30 === 0);
-        const shouldLogSpike = (st.underruns - this.lastLoggedUnderruns) >= 20
+        const nowMs = Date.now();
+        const hasSpike = (st.underruns - this.lastLoggedUnderruns) >= 20
           || (zeroPktsNow - this.lastLoggedZeroPkts) >= 20
           || (isoErrs > this.lastLoggedIsoErrs);
+        const shouldLogSpike = hasSpike && (nowMs - this.lastSpikeLogAt >= 2000);
         if (this.onDebugLog && (shouldLogPeriodic || shouldLogSpike)) {
+          if (shouldLogSpike) this.lastSpikeLogAt = nowMs;
           this.lastLoggedUnderruns = st.underruns;
           this.lastLoggedZeroPkts = zeroPktsNow;
           this.lastLoggedIsoErrs = isoErrs;

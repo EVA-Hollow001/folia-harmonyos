@@ -26,8 +26,12 @@ interface ParsedContentRange {
 }
 
 const MAX_CONCURRENT_CONNS = 16;
-const MAX_PENDING_BYTES = 8 * 1024 * 1024;
+const MAX_PENDING_BYTES = 12 * 1024 * 1024;
 const CHUNK_SIZE = 4 * 1024 * 1024;
+const SEEK_PROBE_CHUNK_SIZE = 256 * 1024;
+const INITIAL_HEAD_CHUNK_SIZE = 512 * 1024;
+const RAMP_CHUNK_SIZE = 2 * 1024 * 1024;
+const PREFETCH_LOW_WATER = 1 * 1024 * 1024;
 
 /**
  * 本地 HTTPS -> HTTP 流式 Range 代理（127.0.0.1:18931..18945）。
@@ -363,6 +367,8 @@ export class MobileHifiHttpProxy {
       resolvedHeaders[bk[i]] = baseHeaders[bk[i]];
     }
     let retryTimer: number = -1;
+    let waitingForNextChunk = false;
+    let pendingNextChunkIndex = 0;
 
     const clearRetryTimer = (): void => {
       if (retryTimer >= 0) {
@@ -371,6 +377,7 @@ export class MobileHifiHttpProxy {
       }
     };
     const cleanupAll = (): void => {
+      waitingForNextChunk = false;
       clearRetryTimer();
       cleanup();
     };
@@ -478,6 +485,7 @@ export class MobileHifiHttpProxy {
             cleanupAll();
           }).finally(() => {
             pendingBytes = Math.max(0, pendingBytes - byteLen);
+            maybeTriggerNextChunk();
           });
         }
       }
@@ -514,12 +522,19 @@ export class MobileHifiHttpProxy {
       return dst;
     };
 
+    const getChunkSize = (chunkIndex: number): number => {
+      if (chunkIndex === 0) return rangeStart > 0 ? SEEK_PROBE_CHUNK_SIZE : INITIAL_HEAD_CHUNK_SIZE;
+      if (chunkIndex === 1) return RAMP_CHUNK_SIZE;
+      return CHUNK_SIZE;
+    };
+
     const buildChunkHeaders = (base: Record<string, string>, chunkIndex: number): Record<string, string> => {
       const reqHeaders = copyHeaders(base);
       if (allowChunkChain && !disableRangeFallback) {
+        const curChunkSize = getChunkSize(chunkIndex);
         const endByte = totalSize > 0
-          ? Math.min(totalSize - 1, chunkStart + CHUNK_SIZE - 1)
-          : (chunkStart + CHUNK_SIZE - 1);
+          ? Math.min(totalSize - 1, chunkStart + curChunkSize - 1)
+          : (chunkStart + curChunkSize - 1);
         reqHeaders['Range'] = `bytes=${chunkStart}-${endByte}`;
       } else if (chunkIndex === 0 && parsed.range && !disableRangeFallback) {
         reqHeaders['Range'] = parsed.range;
@@ -528,6 +543,14 @@ export class MobileHifiHttpProxy {
         reqHeaders['Range'] = 'bytes=0-0';
       }
       return reqHeaders;
+    };
+
+    const maybeTriggerNextChunk = (): void => {
+      if (!waitingForNextChunk || state.closed) return;
+      if (pendingBytes > PREFETCH_LOW_WATER) return;
+      waitingForNextChunk = false;
+      const nextIdx = pendingNextChunkIndex;
+      runChunkAttempt(resolvedUrl, resolvedHeaders, nextIdx, 0);
     };
 
     const runChunkAttempt = (targetUrl: string, headersNoRange: Record<string, string>, chunkIndex: number, hop: number): void => {
@@ -575,11 +598,9 @@ export class MobileHifiHttpProxy {
             });
             return;
           }
-          sendChain = sendChain.then(() => {
-            if (!state.closed) {
-              runChunkAttempt(resolvedUrl, resolvedHeaders, chunkIndex + 1, 0);
-            }
-          });
+          waitingForNextChunk = true;
+          pendingNextChunkIndex = chunkIndex + 1;
+          maybeTriggerNextChunk();
           return;
         }
         // Transient upstream error during chunk N > 0
@@ -699,6 +720,7 @@ export class MobileHifiHttpProxy {
           cleanupAll();
         }).finally(() => {
           pendingBytes = Math.max(0, pendingBytes - byteLen);
+          maybeTriggerNextChunk();
         });
       });
 
