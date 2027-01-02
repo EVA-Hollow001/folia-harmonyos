@@ -71,6 +71,7 @@ export interface UsbDirectStatus {
   altSummary?: string;
   fuReadback?: string;
   isoSampleHex?: string;
+  isoMemMode?: string;
   fbRateHz: number;
   fbPackets: number;
   fbErrCount?: number;
@@ -82,6 +83,7 @@ export interface UsbDirectStatus {
   isoPktErrCount?: number;
   lastIsoUrbStatus?: number;
   lastIsoPktStatus?: number;
+  lastIsoStartFrame?: number;
   lastIsoActualLen?: number;
   lastIsoReqLen?: number;
   lastUrbTotalActual?: number;

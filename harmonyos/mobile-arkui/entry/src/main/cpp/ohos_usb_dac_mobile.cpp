@@ -17,6 +17,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -504,6 +505,7 @@ struct DirectState {
     std::string altSummary;
     std::string fuReadback;
     std::string isoSampleHex;
+    std::string isoMemMode;
     int usbSpeed = -1;
     bool isHighSpeed = false;
     uint32_t usbCaps = 0;
@@ -532,6 +534,7 @@ struct DirectState {
     std::atomic<uint64_t> isoPktErrCount{0};
     std::atomic<int> lastIsoUrbStatus{0};
     std::atomic<int> lastIsoPktStatus{0};
+    std::atomic<int> lastIsoStartFrame{0};
     std::atomic<uint32_t> lastIsoActualLen{0};
     std::atomic<uint32_t> lastIsoReqLen{0};
     std::atomic<uint32_t> lastUrbTotalActual{0};
@@ -579,6 +582,7 @@ void ResetDirectMetaLocked() {
     g_direct.altSummary.clear();
     g_direct.fuReadback.clear();
     g_direct.isoSampleHex.clear();
+    g_direct.isoMemMode.clear();
     g_direct.usbSpeed = -1;
     g_direct.isHighSpeed = false;
     g_direct.usbCaps = 0;
@@ -603,6 +607,7 @@ void ResetDirectMetaLocked() {
     g_direct.isoPktErrCount.store(0);
     g_direct.lastIsoUrbStatus.store(0);
     g_direct.lastIsoPktStatus.store(0);
+    g_direct.lastIsoStartFrame.store(0);
     g_direct.lastIsoActualLen.store(0);
     g_direct.lastIsoReqLen.store(0);
     g_direct.lastUrbTotalActual.store(0);
@@ -1978,6 +1983,9 @@ void PackFrameToPcm(void* frame, uint8_t targetSubslot, uint8_t outChannels, std
 #ifndef USBDEVFS_GET_SPEED
 #define USBDEVFS_GET_SPEED _IO('U', 31)
 #endif
+#ifndef USBDEVFS_CAP_MMAP
+#define USBDEVFS_CAP_MMAP 0x20
+#endif
 
 bool DetectUsbHighSpeed(int fd, int uacVersion, const AltSettingInfo& a, uint32_t sampleRate) {
     if (fd >= 0) {
@@ -2053,31 +2061,40 @@ bool ApplyHwVolumeLocked(int percent, bool hasMutedArg, bool muted, int& rcMaste
     auto sendMute = [&](bool m) -> bool {
         uint8_t muteByte = m ? 1 : 0;
         rcMuteOut = UsbControl(g_st.fd, 0x21, 0x01, 0x0100, wIndex, &muteByte, 1, 80);
-        if (rcMuteOut < 0) {
-            errnoMuteOut = errno;
-            if (errnoMuteOut == EBUSY || errnoMuteOut == EACCES || errnoMuteOut == EPERM) {
-                if (!g_st.acClaimed.load()) g_st.acKernelBusy.store(true);
-                return false;
-            }
-            if (errnoMuteOut == ENODEV || errnoMuteOut == ESHUTDOWN || errnoMuteOut == EBADF || errnoMuteOut == ENXIO) {
-                g_st.hidDisconnected.store(true);
-                SetHidMode("disconnected");
-                return false;
-            }
-            if (errnoMuteOut == ETIMEDOUT) {
-                return false;
-            }
+        if (rcMuteOut >= 0) {
+            errnoMuteOut = 0;
+            return true;
         }
-        if (!m) {
+        errnoMuteOut = errno;
+        if (errnoMuteOut == EBUSY || errnoMuteOut == EACCES || errnoMuteOut == EPERM) {
+            if (!g_st.acClaimed.load()) g_st.acKernelBusy.store(true);
+            return false;
+        }
+        if (errnoMuteOut == ENODEV || errnoMuteOut == ESHUTDOWN || errnoMuteOut == EBADF || errnoMuteOut == ENXIO) {
+            g_st.hidDisconnected.store(true);
+            SetHidMode("disconnected");
+            return false;
+        }
+        if (errnoMuteOut == ETIMEDOUT) {
+            return false;
+        }
+        if (errnoMuteOut == EPIPE) {
             if (g_st.vendorId == 0x2fc6) usleep(2000);
             int r1 = UsbControl(g_st.fd, 0x21, 0x01, 0x0101, wIndex, &muteByte, 1, 80);
             int e1 = (r1 < 0) ? errno : 0;
+            int r2 = -1;
             if (!(r1 < 0 && (e1 == EBUSY || e1 == ETIMEDOUT || e1 == ENODEV || e1 == ESHUTDOWN || e1 == EBADF))) {
                 if (g_st.vendorId == 0x2fc6) usleep(2000);
-                UsbControl(g_st.fd, 0x21, 0x01, 0x0102, wIndex, &muteByte, 1, 80);
+                r2 = UsbControl(g_st.fd, 0x21, 0x01, 0x0102, wIndex, &muteByte, 1, 80);
             }
+            if (r1 >= 0 || r2 >= 0) {
+                rcMuteOut = std::max(r1, r2);
+                errnoMuteOut = 0;
+                return true;
+            }
+            return false;
         }
-        return true;
+        return false;
     };
     if (wantMuteCmd && shouldMute) {
         if (!sendMute(true)) return false;
@@ -2304,20 +2321,27 @@ bool ApplyHwVolumeUnlocked(const HwVolSnapshot& snap, int percent, bool hasMuted
     auto sendMute = [&](bool m) -> bool {
         uint8_t muteByte = m ? 1 : 0;
         rcMuteOut = UsbControl(snap.fd, 0x21, 0x01, 0x0100, wIndex, &muteByte, 1, 80);
-        if (rcMuteOut < 0) {
-            errnoMuteOut = errno;
-            return false;
+        if (rcMuteOut >= 0) {
+            errnoMuteOut = 0;
+            return true;
         }
-        if (!m) {
+        errnoMuteOut = errno;
+        if (errnoMuteOut == EPIPE) {
             if (snap.vendorId == 0x2fc6) usleep(2000);
             int r1 = UsbControl(snap.fd, 0x21, 0x01, 0x0101, wIndex, &muteByte, 1, 80);
             int e1 = (r1 < 0) ? errno : 0;
+            int r2 = -1;
             if (!(r1 < 0 && (e1 == EBUSY || e1 == ETIMEDOUT || e1 == ENODEV || e1 == ESHUTDOWN || e1 == EBADF))) {
                 if (snap.vendorId == 0x2fc6) usleep(2000);
-                UsbControl(snap.fd, 0x21, 0x01, 0x0102, wIndex, &muteByte, 1, 80);
+                r2 = UsbControl(snap.fd, 0x21, 0x01, 0x0102, wIndex, &muteByte, 1, 80);
+            }
+            if (r1 >= 0 || r2 >= 0) {
+                rcMuteOut = std::max(r1, r2);
+                errnoMuteOut = 0;
+                return true;
             }
         }
-        return true;
+        return false;
     };
     if (wantMuteCmd && shouldMute) sendMute(true);
     int16_t dbVal = (snap.vendorId == 0x2fc6 || snap.volMinDb < 0) ? snap.volMinDb : static_cast<int16_t>(0x8000);
@@ -2402,7 +2426,7 @@ void SysVolWorkerLoop() {
             return e == ENODEV || e == EBADF || e == ESHUTDOWN || e == ENXIO;
         };
         const bool initialSync = !wasAcClaimed;
-        bool wantMuteArg = initialSync || (curMuted != prevMuted) || !curMuted;
+        bool wantMuteArg = initialSync || (curMuted != prevMuted);
         if (initialSync) {
             wasAcClaimed = true;
             prevLevel = curLevel;
@@ -2884,38 +2908,16 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
         g_st.activeAsInterface = chosen.ifaceId;
     }
 
+    // Standard UAC2 sequence: Alt 0 -> lock clock -> Alt N -> re-verify clock (UAC1: Alt 0 -> Alt N -> lock EP clock)
     {
         struct usbdevfs_setinterface si0;
         si0.interface = static_cast<unsigned int>(chosen.ifaceId);
         si0.altsetting = 0;
         ioctl(fd, USBDEVFS_SETINTERFACE, &si0);
         usleep(isComtrue ? 20000 : 10000);
-
-        struct usbdevfs_setinterface si;
-        si.interface = static_cast<unsigned int>(chosen.ifaceId);
-        si.altsetting = static_cast<unsigned int>(chosen.altSetting);
-        if (ioctl(fd, USBDEVFS_SETINTERFACE, &si) != 0) {
-            int e = errno;
-            if (e == ENODEV || e == ESHUTDOWN || e == EBADF || e == ENXIO) {
-                bool firstDisc = !g_st.hidDisconnected.exchange(true);
-                SetHidMode("disconnected");
-                if (firstDisc) EmitUsbDisconnected(e, devName);
-            }
-            setDiagForMe("failed", "SETINTERFACE alt=" + std::to_string(chosen.altSetting) + " errno=" + std::to_string(e));
-            cleanupFf();
-            releaseAudioIfaces(true);
-            maybeRestartHid();
-            return;
-        }
-        usleep(isComtrue ? 20000 : 10000);
-    }
-    {
-        std::lock_guard<std::mutex> lk(g_st.mu);
-        g_st.activeAltSetting = chosen.altSetting;
     }
 
-    // Lock hardware sample rate via UAC2 Clock Source SET_CUR + GET_CUR readback (unlocked!)
-    if (uacVer == 2 && clockId != 0 && acIface >= 0) {
+    auto lockUac2Clock = [&]() -> bool {
         uint8_t rateBytes[4] = {
             static_cast<uint8_t>(inSr & 0xFF),
             static_cast<uint8_t>((inSr >> 8) & 0xFF),
@@ -2950,10 +2952,63 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
         }
         if (lockedSr != static_cast<uint32_t>(inSr)) {
             setDiagForMe("failed", "UAC2 clock lock mismatch: want=" + std::to_string(inSr) + " got=" + std::to_string(lockedSr) + " setRc=" + std::to_string(sRc) + " getRc=" + std::to_string(gRc));
+            return false;
+        }
+        return true;
+    };
+
+    if (uacVer == 2 && clockId != 0 && acIface >= 0) {
+        if (!lockUac2Clock()) {
             cleanupFf();
             releaseAudioIfaces(true);
             maybeRestartHid();
             return;
+        }
+    }
+
+    {
+        struct usbdevfs_setinterface si;
+        si.interface = static_cast<unsigned int>(chosen.ifaceId);
+        si.altsetting = static_cast<unsigned int>(chosen.altSetting);
+        if (ioctl(fd, USBDEVFS_SETINTERFACE, &si) != 0) {
+            int e = errno;
+            if (e == ENODEV || e == ESHUTDOWN || e == EBADF || e == ENXIO) {
+                bool firstDisc = !g_st.hidDisconnected.exchange(true);
+                SetHidMode("disconnected");
+                if (firstDisc) EmitUsbDisconnected(e, devName);
+            }
+            setDiagForMe("failed", "SETINTERFACE alt=" + std::to_string(chosen.altSetting) + " errno=" + std::to_string(e));
+            cleanupFf();
+            releaseAudioIfaces(true);
+            maybeRestartHid();
+            return;
+        }
+        usleep(isComtrue ? 20000 : 10000);
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_st.mu);
+        g_st.activeAltSetting = chosen.altSetting;
+    }
+
+    if (uacVer == 2 && clockId != 0 && acIface >= 0) {
+        uint16_t wIndex = static_cast<uint16_t>((clockId << 8) | (acIface & 0xFF));
+        uint8_t rb[4] = {0};
+        int gRc = UsbControl(fd, 0xA1, 0x01, 0x0100, wIndex, rb, 4, 200);
+        uint32_t verifySr = (gRc >= 4)
+            ? (static_cast<uint32_t>(rb[0])
+                | (static_cast<uint32_t>(rb[1]) << 8)
+                | (static_cast<uint32_t>(rb[2]) << 16)
+                | (static_cast<uint32_t>(rb[3]) << 24))
+            : lockedSr;
+        if (verifySr != static_cast<uint32_t>(inSr)) {
+            if (!lockUac2Clock()) {
+                cleanupFf();
+                releaseAudioIfaces(true);
+                maybeRestartHid();
+                return;
+            }
+        } else {
+            lockedSr = verifySr;
         }
     } else {
         uint8_t rateBytes[3] = {
@@ -3048,12 +3103,24 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
             cachedVolPct = g_sysVol.lastPercent.load();
             cachedVolMuted = g_sysVol.lastMuted.load();
         }
+        auto sendFuMute = [&](uint8_t mb) {
+            int mr = UsbControl(fd, 0x21, 0x01, 0x0100, fuIdx, &mb, 1, 80);
+            if (mr < 0 && errno == EPIPE) {
+                usleep(ctlDelayUs);
+                int r1 = UsbControl(fd, 0x21, 0x01, 0x0101, fuIdx, &mb, 1, 80);
+                int e1 = (r1 < 0) ? errno : 0;
+                if (!(r1 < 0 && (e1 == EBUSY || e1 == ETIMEDOUT || e1 == ENODEV || e1 == ESHUTDOWN || e1 == EBADF))) {
+                    usleep(ctlDelayUs);
+                    UsbControl(fd, 0x21, 0x01, 0x0102, fuIdx, &mb, 1, 80);
+                }
+            }
+        };
         if (hasCachedVol) {
             int pct = std::max(0, std::min(100, cachedVolPct));
             bool shouldMute = cachedVolMuted || (pct == 0);
             uint8_t muteByte = shouldMute ? 1 : 0;
             if (shouldMute) {
-                UsbControl(fd, 0x21, 0x01, 0x0100, fuIdx, &muteByte, 1, 80);
+                sendFuMute(muteByte);
                 usleep(ctlDelayUs);
             }
             int16_t dbVal = (snapVendorId == 0x2fc6 || qMin < 0) ? qMin : static_cast<int16_t>(0x8000);
@@ -3082,38 +3149,49 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
             }
             if (!shouldMute) {
                 usleep(ctlDelayUs);
-                UsbControl(fd, 0x21, 0x01, 0x0100, fuIdx, &muteByte, 1, 80);
-                usleep(ctlDelayUs);
-                UsbControl(fd, 0x21, 0x01, 0x0101, fuIdx, &muteByte, 1, 80);
-                usleep(ctlDelayUs);
-                UsbControl(fd, 0x21, 0x01, 0x0102, fuIdx, &muteByte, 1, 80);
+                sendFuMute(muteByte);
             }
             if (rM >= 0 || rL >= 0 || rR >= 0) {
                 g_st.volCurDb.store(dbVal);
                 g_st.volCurRc.store(2);
             }
         } else {
-            uint8_t zeroMute = 0;
-            UsbControl(fd, 0x21, 0x01, 0x0100, fuIdx, &zeroMute, 1, 80);
-            usleep(ctlDelayUs);
-            UsbControl(fd, 0x21, 0x01, 0x0101, fuIdx, &zeroMute, 1, 80);
-            usleep(ctlDelayUs);
-            UsbControl(fd, 0x21, 0x01, 0x0102, fuIdx, &zeroMute, 1, 80);
+            sendFuMute(0);
         }
         {
             uint8_t getCurReq = (uacVer == 2) ? 0x01 : 0x81;
             int mVals[3] = { -1, -1, -1 };
             int vVals[3] = { -99999, -99999, -99999 };
-            for (uint16_t ch = 0; ch < 3; ch++) {
-                usleep(ctlDelayUs);
-                uint8_t mb = 0;
-                if (UsbControl(fd, 0xA1, getCurReq, static_cast<uint16_t>(0x0100 + ch), fuIdx, &mb, 1, 80) >= 1) {
-                    mVals[ch] = static_cast<int>(mb);
+            usleep(ctlDelayUs);
+            uint8_t mb0 = 0;
+            if (UsbControl(fd, 0xA1, getCurReq, 0x0100, fuIdx, &mb0, 1, 80) >= 1) {
+                mVals[0] = static_cast<int>(mb0);
+            } else {
+                for (uint16_t ch = 1; ch < 3; ch++) {
+                    usleep(ctlDelayUs);
+                    uint8_t mb = 0;
+                    if (UsbControl(fd, 0xA1, getCurReq, static_cast<uint16_t>(0x0100 + ch), fuIdx, &mb, 1, 80) >= 1) {
+                        mVals[ch] = static_cast<int>(mb);
+                    }
                 }
+            }
+            usleep(ctlDelayUs);
+            uint8_t vb0[2] = {0, 0};
+            if (UsbControl(fd, 0xA1, getCurReq, 0x0200, fuIdx, vb0, 2, 80) >= 2) {
+                vVals[0] = static_cast<int>(static_cast<int16_t>(vb0[0] | (vb0[1] << 8)));
+            }
+            usleep(ctlDelayUs);
+            uint8_t vb1[2] = {0, 0};
+            int rv1 = UsbControl(fd, 0xA1, getCurReq, 0x0201, fuIdx, vb1, 2, 80);
+            int ev1 = (rv1 < 0) ? errno : 0;
+            if (rv1 >= 2) {
+                vVals[1] = static_cast<int>(static_cast<int16_t>(vb1[0] | (vb1[1] << 8)));
+            }
+            if (rv1 >= 2 || ev1 != EPIPE) {
                 usleep(ctlDelayUs);
-                uint8_t vb[2] = {0, 0};
-                if (UsbControl(fd, 0xA1, getCurReq, static_cast<uint16_t>(0x0200 + ch), fuIdx, vb, 2, 80) >= 2) {
-                    vVals[ch] = static_cast<int>(static_cast<int16_t>(vb[0] | (vb[1] << 8)));
+                uint8_t vb2[2] = {0, 0};
+                if (UsbControl(fd, 0xA1, getCurReq, 0x0202, fuIdx, vb2, 2, 80) >= 2) {
+                    vVals[2] = static_cast<int>(static_cast<int16_t>(vb2[0] | (vb2[1] << 8)));
                 }
             }
             std::ostringstream fus;
@@ -3376,22 +3454,83 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
             g_direct.urbPkts = kPktsPerUrb;
             g_direct.urbCount = kNumIsoUrbs;
         }
-        const size_t maxBytesPerPkt = std::max<size_t>(static_cast<size_t>(maxFramesPerPkt) * frameBytes, chosen.outMaxPacket > 0 ? chosen.outMaxPacket : frameBytes);
+        size_t actualMaxPerPkt = static_cast<size_t>(maxFramesPerPkt) * frameBytes;
+        if (chosen.outMaxPacket > 0 && actualMaxPerPkt > chosen.outMaxPacket) {
+            actualMaxPerPkt = chosen.outMaxPacket;
+        }
+        long sysPage = sysconf(_SC_PAGESIZE);
+        const size_t pageSz = (sysPage >= 4096) ? static_cast<size_t>(sysPage) : 4096;
+        const size_t minSlotBytes = std::max<size_t>(actualMaxPerPkt * static_cast<size_t>(kPktsPerUrb), frameBytes * static_cast<size_t>(kPktsPerUrb));
+        const size_t slotMapBytes = ((minSlotBytes + pageSz - 1) / pageSz) * pageSz;
         const size_t isoUrbStructSz = sizeof(struct usbdevfs_urb) + sizeof(struct usbdevfs_iso_packet_desc) * kPktsPerUrb;
         struct IsoUrbHolder {
             std::vector<uint8_t> urbMem;
             std::vector<uint8_t> dataBuf;
+            uint8_t* mmapPtr = nullptr;
+            size_t mmapLen = 0;
+            uint8_t* bufPtr = nullptr;
+            size_t bufCap = 0;
             struct usbdevfs_urb* urb = nullptr;
             bool inFlight = false;
             bool hasAudioData = false;
         };
         std::vector<IsoUrbHolder*> isoSlots(kNumIsoUrbs, nullptr);
-        for (int i = 0; i < kNumIsoUrbs; i++) {
-            auto* h = new IsoUrbHolder();
-            h->urbMem.assign(isoUrbStructSz, 0);
-            h->dataBuf.assign(maxBytesPerPkt * kPktsPerUrb, 0);
-            h->urb = reinterpret_cast<struct usbdevfs_urb*>(h->urbMem.data());
-            isoSlots[i] = h;
+        bool usingMmap = false;
+        std::string isoMemMode = "heap";
+        if ((rawUsbCaps & USBDEVFS_CAP_MMAP) != 0 && fd >= 0) {
+            usingMmap = true;
+            for (int i = 0; i < kNumIsoUrbs; i++) {
+                auto* h = new IsoUrbHolder();
+                h->urbMem.assign(isoUrbStructSz, 0);
+                h->urb = reinterpret_cast<struct usbdevfs_urb*>(h->urbMem.data());
+                void* mp = mmap(nullptr, slotMapBytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+                if (mp == MAP_FAILED || !mp) {
+                    usingMmap = false;
+                    isoSlots[i] = h;
+                    break;
+                }
+                h->mmapPtr = static_cast<uint8_t*>(mp);
+                h->mmapLen = slotMapBytes;
+                h->bufPtr = h->mmapPtr;
+                h->bufCap = slotMapBytes;
+                memset(h->bufPtr, 0, slotMapBytes);
+                isoSlots[i] = h;
+            }
+            if (!usingMmap) {
+                for (int i = 0; i < kNumIsoUrbs; i++) {
+                    if (isoSlots[i] && isoSlots[i]->mmapPtr) {
+                        munmap(isoSlots[i]->mmapPtr, isoSlots[i]->mmapLen);
+                        isoSlots[i]->mmapPtr = nullptr;
+                        isoSlots[i]->mmapLen = 0;
+                    }
+                    if (!isoSlots[i]) {
+                        auto* h = new IsoUrbHolder();
+                        h->urbMem.assign(isoUrbStructSz, 0);
+                        h->urb = reinterpret_cast<struct usbdevfs_urb*>(h->urbMem.data());
+                        isoSlots[i] = h;
+                    }
+                    isoSlots[i]->dataBuf.assign(slotMapBytes, 0);
+                    isoSlots[i]->bufPtr = isoSlots[i]->dataBuf.data();
+                    isoSlots[i]->bufCap = isoSlots[i]->dataBuf.size();
+                }
+                isoMemMode = "heap";
+            } else {
+                isoMemMode = "mmap";
+            }
+        } else {
+            for (int i = 0; i < kNumIsoUrbs; i++) {
+                auto* h = new IsoUrbHolder();
+                h->urbMem.assign(isoUrbStructSz, 0);
+                h->dataBuf.assign(slotMapBytes, 0);
+                h->bufPtr = h->dataBuf.data();
+                h->bufCap = h->dataBuf.size();
+                h->urb = reinterpret_cast<struct usbdevfs_urb*>(h->urbMem.data());
+                isoSlots[i] = h;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(g_direct.mu);
+            g_direct.isoMemMode = isoMemMode;
         }
 
         const int kNumFbUrbs = (chosen.fbEp != 0) ? 2 : 0;
@@ -3436,7 +3575,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
             urb->endpoint = chosen.outEp;
             urb->flags = USBDEVFS_URB_ISO_ASAP;
             urb->number_of_packets = kPktsPerUrb;
-            urb->buffer = h->dataBuf.data();
+            urb->buffer = h->bufPtr;
             urb->usercontext = h;
 
             double curHz = g_direct.fbRateHz.load();
@@ -3457,7 +3596,11 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
                     frames = chosen.outMaxPacket / static_cast<uint32_t>(frameBytes);
                     pktBytes = static_cast<size_t>(frames) * frameBytes;
                 }
-                uint8_t* dst = h->dataBuf.data() + outOff;
+                if (outOff + pktBytes > h->bufCap) {
+                    pktBytes = ((h->bufCap - outOff) / frameBytes) * frameBytes;
+                    frames = static_cast<uint32_t>(pktBytes / frameBytes);
+                }
+                uint8_t* dst = h->bufPtr + outOff;
                 if (isPaused) {
                     memset(dst, 0, pktBytes);
                 } else {
@@ -3527,6 +3670,8 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
             }
             h->hasAudioData = anyAudioBytes;
             urb->buffer_length = static_cast<int>(outOff);
+            std::atomic_thread_fence(std::memory_order_release);
+            __sync_synchronize();
             if (ioctl(fd, USBDEVFS_SUBMITURB, urb) < 0) return false;
             h->inFlight = true;
             if (anyAudioBytes) tailAudioInFlight++;
@@ -3578,6 +3723,27 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
         bool submittedAny = false;
         for (int i = 0; i < kNumIsoUrbs && !aborted(); i++) {
             if (!submitIso(isoSlots[i])) {
+                if (i == 0 && usingMmap) {
+                    for (int s = 0; s < kNumIsoUrbs; s++) {
+                        if (isoSlots[s] && isoSlots[s]->mmapPtr) {
+                            munmap(isoSlots[s]->mmapPtr, isoSlots[s]->mmapLen);
+                            isoSlots[s]->mmapPtr = nullptr;
+                            isoSlots[s]->mmapLen = 0;
+                        }
+                        isoSlots[s]->dataBuf.assign(slotMapBytes, 0);
+                        isoSlots[s]->bufPtr = isoSlots[s]->dataBuf.data();
+                        isoSlots[s]->bufCap = isoSlots[s]->dataBuf.size();
+                    }
+                    usingMmap = false;
+                    {
+                        std::lock_guard<std::mutex> lk(g_direct.mu);
+                        g_direct.isoMemMode = "heap-fb";
+                    }
+                    if (submitIso(isoSlots[0])) {
+                        submittedAny = true;
+                        continue;
+                    }
+                }
                 setDiagForMe("failed", "initial ISO submit failed errno=" + std::to_string(errno));
                 break;
             }
@@ -3704,6 +3870,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
                     if (g_direct.generation.load() == myGen) {
                         g_direct.isoUrbsCompleted.fetch_add(1);
                         g_direct.lastIsoUrbStatus.store(rUrb->status);
+                        g_direct.lastIsoStartFrame.store(rUrb->start_frame);
                         if (rUrb->status != 0) {
                             g_direct.isoUrbErrCount.fetch_add(1);
                         }
@@ -3789,7 +3956,14 @@ stream_done:
             for (IsoUrbHolder* h : isoSlots) if (h && h->inFlight && rp == h->urb) h->inFlight = false;
         }
         for (IsoUrbHolder* h : isoSlots) {
-            if (h && (!h->inFlight || fdGone)) delete h;
+            if (h && (!h->inFlight || fdGone)) {
+                if (h->mmapPtr) {
+                    munmap(h->mmapPtr, h->mmapLen);
+                    h->mmapPtr = nullptr;
+                    h->mmapLen = 0;
+                }
+                delete h;
+            }
         }
         for (FbUrbHolder* h : fbSlots) {
             if (h && (!h->inFlight || fdGone)) delete h;
@@ -4349,6 +4523,9 @@ napi_value RequestUsbPermission(napi_env env, napi_callback_info info) {
 
 
 std::string FinishOpenExclusiveLocked(napi_env env, napi_value jsHidCb, const std::string& devName, const std::string& prodName, uint16_t vendorId, uint16_t productId, int32_t fd, bool claimAc) {
+#ifdef USBDEVFS_FORBID_SUSPEND
+    if (fd >= 0) ioctl(fd, USBDEVFS_FORBID_SUSPEND, nullptr);
+#endif
     g_st.acKernelBusy.store(false);
     g_st.keepAcClaimed.store(claimAc);
     g_st.cfgDescRc = -999;
@@ -5184,6 +5361,7 @@ napi_value GetDirectStatus(napi_env env, napi_callback_info) {
       << ",\"altSummary\":\"" << EscapeJson(g_direct.altSummary) << "\""
       << ",\"fuReadback\":\"" << EscapeJson(g_direct.fuReadback) << "\""
       << ",\"isoSampleHex\":\"" << EscapeJson(g_direct.isoSampleHex) << "\""
+      << ",\"isoMemMode\":\"" << EscapeJson(g_direct.isoMemMode) << "\""
       << ",\"fbRateHz\":" << g_direct.fbRateHz.load()
       << ",\"fbPackets\":" << g_direct.fbPackets.load()
       << ",\"fbErrCount\":" << g_direct.fbErrCount.load()
@@ -5195,6 +5373,7 @@ napi_value GetDirectStatus(napi_env env, napi_callback_info) {
       << ",\"isoPktErrCount\":" << g_direct.isoPktErrCount.load()
       << ",\"lastIsoUrbStatus\":" << g_direct.lastIsoUrbStatus.load()
       << ",\"lastIsoPktStatus\":" << g_direct.lastIsoPktStatus.load()
+      << ",\"lastIsoStartFrame\":" << g_direct.lastIsoStartFrame.load()
       << ",\"lastIsoActualLen\":" << g_direct.lastIsoActualLen.load()
       << ",\"lastIsoReqLen\":" << g_direct.lastIsoReqLen.load()
       << ",\"lastUrbTotalActual\":" << g_direct.lastUrbTotalActual.load()
