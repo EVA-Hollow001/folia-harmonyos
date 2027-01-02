@@ -159,6 +159,11 @@ describe('HarmonyOS USB direct live handoff guards', () => {
             expect(cppSrc, `${relPath} missing isoPktErrCount`).toContain('isoPktErrCount');
             expect(cppSrc, `${relPath} missing altSummary`).toContain('altSummary');
             expect(cppSrc, `${relPath} missing pcmPeakAbs`).toContain('pcmPeakAbs');
+            expect(cppSrc, `${relPath} missing fuReadback`).toContain('fuReadback');
+            expect(cppSrc, `${relPath} missing isoSampleHex`).toContain('isoSampleHex');
+            expect(cppSrc, `${relPath} missing pendingSeq wakeup`).toContain('g_sysVol.pendingSeq++;');
+            expect(cppSrc, `${relPath} missing 0x0101 unmute`).toContain('0x0101');
+            expect(cppSrc, `${relPath} missing 0x0102 unmute`).toContain('0x0102');
         }
         const proxySrc = readFileSync(resolve(process.cwd(), 'harmonyos/mobile-arkui/entry/src/main/ets/bridge/MobileHifiHttpProxy.ets'), 'utf8');
         expect(proxySrc).toContain('CHUNK_SIZE');

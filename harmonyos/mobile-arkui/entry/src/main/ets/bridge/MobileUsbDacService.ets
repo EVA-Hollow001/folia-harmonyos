@@ -66,6 +66,8 @@ export interface UsbDirectStatus {
   bitResolution?: number;
   bmFormats?: number;
   altSummary?: string;
+  fuReadback?: string;
+  isoSampleHex?: string;
   fbRateHz: number;
   fbPackets: number;
   fbErrCount?: number;
@@ -927,6 +929,7 @@ export class MobileUsbDacService {
       const raw = muted === undefined
         ? foliaNative.usbSetHardwareVolume(safe)
         : foliaNative.usbSetHardwareVolume(safe, muted);
+      this.log(`setHwVol pct=${safe} muted=${String(muted)} -> ${raw}`);
       return JSON.parse(raw) as RawHwVolResult;
     } catch (err) {
       return { ok: false, supported: false, error: String(err) };

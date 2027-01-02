@@ -501,6 +501,8 @@ struct DirectState {
     uint8_t activeAlt = 0;
     double duration = 0.0;
     std::string altSummary;
+    std::string fuReadback;
+    std::string isoSampleHex;
     int usbSpeed = -1;
     bool isHighSpeed = false;
     uint32_t pktsPerSec = 0;
@@ -534,6 +536,7 @@ struct DirectState {
     std::atomic<uint64_t> decFramesDecoded{0};
     std::atomic<uint32_t> decReadErrCount{0};
     std::atomic<uint32_t> pcmPeakAbs{0};
+    std::atomic<bool> isoSampleCaptured{false};
     std::atomic<uint64_t> underruns{0};
     std::atomic<double> fbRateHz{0.0};
     std::atomic<uint32_t> fbPackets{0};
@@ -567,6 +570,8 @@ void ResetDirectMetaLocked() {
     g_direct.activeAlt = 0;
     g_direct.duration = 0.0;
     g_direct.altSummary.clear();
+    g_direct.fuReadback.clear();
+    g_direct.isoSampleHex.clear();
     g_direct.usbSpeed = -1;
     g_direct.isHighSpeed = false;
     g_direct.pktsPerSec = 0;
@@ -596,6 +601,7 @@ void ResetDirectMetaLocked() {
     g_direct.decFramesDecoded.store(0);
     g_direct.decReadErrCount.store(0);
     g_direct.pcmPeakAbs.store(0);
+    g_direct.isoSampleCaptured.store(false);
     g_direct.underruns.store(0);
     g_direct.fbRateHz.store(0.0);
     g_direct.fbPackets.store(0);
@@ -2049,9 +2055,14 @@ bool ApplyHwVolumeLocked(int percent, bool hasMutedArg, bool muted, int& rcMaste
                 return false;
             }
         }
-        if (!m && rcMuteOut < 0 && errnoMuteOut == EPIPE) {
-            UsbControl(g_st.fd, 0x21, 0x01, 0x0101, wIndex, &muteByte, 1, 80);
-            UsbControl(g_st.fd, 0x21, 0x01, 0x0102, wIndex, &muteByte, 1, 80);
+        if (!m) {
+            if (g_st.vendorId == 0x2fc6) usleep(2000);
+            int r1 = UsbControl(g_st.fd, 0x21, 0x01, 0x0101, wIndex, &muteByte, 1, 80);
+            int e1 = (r1 < 0) ? errno : 0;
+            if (!(r1 < 0 && (e1 == EBUSY || e1 == ETIMEDOUT || e1 == ENODEV || e1 == ESHUTDOWN || e1 == EBADF))) {
+                if (g_st.vendorId == 0x2fc6) usleep(2000);
+                UsbControl(g_st.fd, 0x21, 0x01, 0x0102, wIndex, &muteByte, 1, 80);
+            }
         }
         return true;
     };
@@ -2088,18 +2099,17 @@ bool ApplyHwVolumeLocked(int percent, bool hasMutedArg, bool muted, int& rcMaste
     }
     int rcLeft = -1;
     int rcRight = -1;
-    const bool needChVol = (g_st.vendorId == 0x2fc6)
-        ? (rcMasterOut < 0 && errnoMasterOut == EPIPE)
-        : (rcMasterOut >= 0 || errnoMasterOut == EPIPE);
-    if (needChVol) {
+    if (rcMasterOut >= 0 || errnoMasterOut == EPIPE) {
+        if (g_st.vendorId == 0x2fc6) usleep(2000);
         rcLeft = UsbControl(g_st.fd, 0x21, 0x01, 0x0201, wIndex, buf, 2, 80);
         int leftErr = (rcLeft < 0) ? errno : 0;
         if (!(rcLeft < 0 && (leftErr == EBUSY || leftErr == ETIMEDOUT || leftErr == ENODEV || leftErr == ESHUTDOWN || leftErr == EBADF))) {
+            if (g_st.vendorId == 0x2fc6) usleep(2000);
             rcRight = UsbControl(g_st.fd, 0x21, 0x01, 0x0202, wIndex, buf, 2, 80);
         }
     }
     if (wantMuteCmd && !shouldMute) {
-        if (g_st.vendorId == 0x2fc6) usleep(3000);
+        if (g_st.vendorId == 0x2fc6) usleep(2000);
         if (!sendMute(false)) return false;
     }
     dbOut = dbVal;
@@ -2285,9 +2295,14 @@ bool ApplyHwVolumeUnlocked(const HwVolSnapshot& snap, int percent, bool hasMuted
             errnoMuteOut = errno;
             return false;
         }
-        if (!m && rcMuteOut < 0 && errnoMuteOut == EPIPE) {
-            UsbControl(snap.fd, 0x21, 0x01, 0x0101, wIndex, &muteByte, 1, 80);
-            UsbControl(snap.fd, 0x21, 0x01, 0x0102, wIndex, &muteByte, 1, 80);
+        if (!m) {
+            if (snap.vendorId == 0x2fc6) usleep(2000);
+            int r1 = UsbControl(snap.fd, 0x21, 0x01, 0x0101, wIndex, &muteByte, 1, 80);
+            int e1 = (r1 < 0) ? errno : 0;
+            if (!(r1 < 0 && (e1 == EBUSY || e1 == ETIMEDOUT || e1 == ENODEV || e1 == ESHUTDOWN || e1 == EBADF))) {
+                if (snap.vendorId == 0x2fc6) usleep(2000);
+                UsbControl(snap.fd, 0x21, 0x01, 0x0102, wIndex, &muteByte, 1, 80);
+            }
         }
         return true;
     };
@@ -2308,18 +2323,17 @@ bool ApplyHwVolumeUnlocked(const HwVolSnapshot& snap, int percent, bool hasMuted
     rcMasterOut = UsbControl(snap.fd, 0x21, 0x01, 0x0200, wIndex, vbuf, 2, 80);
     if (rcMasterOut < 0) errnoMasterOut = errno;
     int rcL = -1, rcR = -1;
-    const bool needChVol = (snap.vendorId == 0x2fc6)
-        ? (rcMasterOut < 0 && errnoMasterOut == EPIPE)
-        : (rcMasterOut >= 0 || errnoMasterOut == EPIPE);
-    if (needChVol) {
+    if (rcMasterOut >= 0 || errnoMasterOut == EPIPE) {
+        if (snap.vendorId == 0x2fc6) usleep(2000);
         rcL = UsbControl(snap.fd, 0x21, 0x01, 0x0201, wIndex, vbuf, 2, 80);
         int errL = (rcL < 0) ? errno : 0;
-        if (rcL >= 0 || errL == EPIPE) {
+        if (!(rcL < 0 && (errL == EBUSY || errL == ETIMEDOUT || errL == ENODEV || errL == ESHUTDOWN || errL == EBADF))) {
+            if (snap.vendorId == 0x2fc6) usleep(2000);
             rcR = UsbControl(snap.fd, 0x21, 0x01, 0x0202, wIndex, vbuf, 2, 80);
         }
     }
     if (wantMuteCmd && !shouldMute) {
-        if (snap.vendorId == 0x2fc6) usleep(3000);
+        if (snap.vendorId == 0x2fc6) usleep(2000);
         sendMute(false);
     }
     return (rcMasterOut >= 0 || rcL >= 0 || rcR >= 0);
@@ -2375,7 +2389,7 @@ void SysVolWorkerLoop() {
             return e == ENODEV || e == EBADF || e == ESHUTDOWN || e == ENXIO;
         };
         const bool initialSync = !wasAcClaimed;
-        bool muteChanged = initialSync || (curMuted != prevMuted);
+        bool wantMuteArg = initialSync || (curMuted != prevMuted) || !curMuted;
         if (initialSync) {
             wasAcClaimed = true;
             prevLevel = curLevel;
@@ -2411,7 +2425,7 @@ void SysVolWorkerLoop() {
 
         int rcM = -1, errM = 0, rcMu = 0, errMu = 0;
         int16_t dbVal = 0;
-        bool applyOk = ApplyHwVolumeUnlocked(snap, curPct, muteChanged, curMuted, rcM, errM, rcMu, errMu, dbVal);
+        bool applyOk = ApplyHwVolumeUnlocked(snap, curPct, wantMuteArg, curMuted, rcM, errM, rcMu, errMu, dbVal);
         int fatalErr = 0;
         bool firstDisc = false;
         bool shouldEmit = false;
@@ -2498,6 +2512,10 @@ void EnsureSysVolMonitorStarted() {
 }
 
 void NotifySysVolAcChanged() {
+    {
+        std::lock_guard<std::mutex> lk(g_sysVol.mu);
+        g_sysVol.pendingSeq++;
+    }
     g_sysVol.cv.notify_one();
 }
 
@@ -2947,6 +2965,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
     int16_t qRes = static_cast<int16_t>((snapVendorId == 0x2fc6) ? 128 : 256);
     int16_t qCur = 0;
     int qRangeRc = -999, qCurRc = -999;
+    std::string fuReadbackStr;
     if (featureUnitId != 0 && acIface >= 0) {
         uint16_t fuIdx = static_cast<uint16_t>((featureUnitId << 8) | (acIface & 0xFF));
         const useconds_t ctlDelayUs = isComtrue ? 5000 : 1000;
@@ -3009,6 +3028,11 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
             cachedVolPct = g_st.cachedVolPercent;
             cachedVolMuted = g_st.cachedVolMuted;
         }
+        if (!hasCachedVol && g_sysVol.loaded.load() && g_sysVol.lastPercent.load() >= 0) {
+            hasCachedVol = true;
+            cachedVolPct = g_sysVol.lastPercent.load();
+            cachedVolMuted = g_sysVol.lastMuted.load();
+        }
         if (hasCachedVol) {
             int pct = std::max(0, std::min(100, cachedVolPct));
             bool shouldMute = cachedVolMuted || (pct == 0);
@@ -3032,29 +3056,58 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
             int rM = UsbControl(fd, 0x21, 0x01, 0x0200, fuIdx, vbuf, 2, 80);
             int mErr = (rM < 0) ? errno : 0;
             int rL = -1, rR = -1;
-            const bool needChVol = isComtrue ? (rM < 0 && mErr == EPIPE) : (rM >= 0 || mErr == EPIPE);
-            if (needChVol) {
+            if (!(rM < 0 && (mErr == EBUSY || mErr == ETIMEDOUT || mErr == ENODEV || mErr == ESHUTDOWN || mErr == EBADF))) {
                 usleep(ctlDelayUs);
                 rL = UsbControl(fd, 0x21, 0x01, 0x0201, fuIdx, vbuf, 2, 80);
                 int lErr = (rL < 0) ? errno : 0;
-                if (rL >= 0 || lErr == EPIPE) {
+                if (!(rL < 0 && (lErr == EBUSY || lErr == ETIMEDOUT || lErr == ENODEV || lErr == ESHUTDOWN || lErr == EBADF))) {
                     usleep(ctlDelayUs);
                     rR = UsbControl(fd, 0x21, 0x01, 0x0202, fuIdx, vbuf, 2, 80);
                 }
             }
             if (!shouldMute) {
                 usleep(ctlDelayUs);
-                int muRc = UsbControl(fd, 0x21, 0x01, 0x0100, fuIdx, &muteByte, 1, 80);
-                int muErr = (muRc < 0) ? errno : 0;
-                if (muRc < 0 && muErr == EPIPE) {
-                    UsbControl(fd, 0x21, 0x01, 0x0101, fuIdx, &muteByte, 1, 80);
-                    UsbControl(fd, 0x21, 0x01, 0x0102, fuIdx, &muteByte, 1, 80);
-                }
+                UsbControl(fd, 0x21, 0x01, 0x0100, fuIdx, &muteByte, 1, 80);
+                usleep(ctlDelayUs);
+                UsbControl(fd, 0x21, 0x01, 0x0101, fuIdx, &muteByte, 1, 80);
+                usleep(ctlDelayUs);
+                UsbControl(fd, 0x21, 0x01, 0x0102, fuIdx, &muteByte, 1, 80);
             }
             if (rM >= 0 || rL >= 0 || rR >= 0) {
                 g_st.volCurDb.store(dbVal);
                 g_st.volCurRc.store(2);
             }
+        } else {
+            uint8_t zeroMute = 0;
+            UsbControl(fd, 0x21, 0x01, 0x0100, fuIdx, &zeroMute, 1, 80);
+            usleep(ctlDelayUs);
+            UsbControl(fd, 0x21, 0x01, 0x0101, fuIdx, &zeroMute, 1, 80);
+            usleep(ctlDelayUs);
+            UsbControl(fd, 0x21, 0x01, 0x0102, fuIdx, &zeroMute, 1, 80);
+        }
+        {
+            uint8_t getCurReq = (uacVer == 2) ? 0x01 : 0x81;
+            int mVals[3] = { -1, -1, -1 };
+            int vVals[3] = { -99999, -99999, -99999 };
+            for (uint16_t ch = 0; ch < 3; ch++) {
+                usleep(ctlDelayUs);
+                uint8_t mb = 0;
+                if (UsbControl(fd, 0xA1, getCurReq, static_cast<uint16_t>(0x0100 + ch), fuIdx, &mb, 1, 80) >= 1) {
+                    mVals[ch] = static_cast<int>(mb);
+                }
+                usleep(ctlDelayUs);
+                uint8_t vb[2] = {0, 0};
+                if (UsbControl(fd, 0xA1, getCurReq, static_cast<uint16_t>(0x0200 + ch), fuIdx, vb, 2, 80) >= 2) {
+                    vVals[ch] = static_cast<int>(static_cast<int16_t>(vb[0] | (vb[1] << 8)));
+                }
+            }
+            std::ostringstream fus;
+            fus << "fu=" << static_cast<int>(featureUnitId)
+                << " m=" << mVals[0] << '/' << mVals[1] << '/' << mVals[2]
+                << " v=" << vVals[0] << '/' << vVals[1] << '/' << vVals[2]
+                << " cached=" << (hasCachedVol ? 1 : 0)
+                << '(' << cachedVolPct << "%,m=" << (cachedVolMuted ? 1 : 0) << ')';
+            fuReadbackStr = fus.str();
         }
     }
 
@@ -3106,6 +3159,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
             g_direct.activeAlt = chosen.altSetting;
             g_direct.duration = durSec;
             g_direct.altSummary = altSum.str();
+            g_direct.fuReadback = fuReadbackStr;
             g_direct.usbSpeed = rawUsbSpeed;
             g_direct.isHighSpeed = isHighSpeed;
             g_direct.pktsPerSec = pktsPerSec;
@@ -3377,6 +3431,19 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
                     if (got > 0) {
                         anyAudioBytes = true;
                         ringDrainedAtEof = false;
+                        if (!g_direct.isoSampleCaptured.load(std::memory_order_relaxed)) {
+                            bool hasNonZero = false;
+                            for (size_t bi = 0; bi < got; bi++) {
+                                if (dst[bi] != 0) { hasNonZero = true; break; }
+                            }
+                            if (hasNonZero && !g_direct.isoSampleCaptured.exchange(true)) {
+                                std::string hex = HexStr(dst, std::min<size_t>(got, 12));
+                                std::lock_guard<std::mutex> lk(g_direct.mu);
+                                if (g_direct.generation.load() == myGen) {
+                                    g_direct.isoSampleHex = hex;
+                                }
+                            }
+                        }
                     } else if (g_direct.generation.load() == myGen) {
                         g_direct.zeroFillPkts.fetch_add(1);
                     }
@@ -4937,6 +5004,8 @@ napi_value GetDirectStatus(napi_env env, napi_callback_info) {
       << ",\"bitResolution\":" << static_cast<int>(g_direct.bitResolution)
       << ",\"bmFormats\":" << g_direct.bmFormats
       << ",\"altSummary\":\"" << EscapeJson(g_direct.altSummary) << "\""
+      << ",\"fuReadback\":\"" << EscapeJson(g_direct.fuReadback) << "\""
+      << ",\"isoSampleHex\":\"" << EscapeJson(g_direct.isoSampleHex) << "\""
       << ",\"fbRateHz\":" << g_direct.fbRateHz.load()
       << ",\"fbPackets\":" << g_direct.fbPackets.load()
       << ",\"fbErrCount\":" << g_direct.fbErrCount.load()
