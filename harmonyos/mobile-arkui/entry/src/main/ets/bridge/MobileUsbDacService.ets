@@ -1,8 +1,19 @@
 import { usbManager } from '@kit.BasicServicesKit';
 import { BusinessError } from '@kit.BasicServicesKit';
+import { audio } from '@kit.AudioKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
-import foliaNative from 'libfolia_native.so';
+import foliaNative, { UacOpenResult, UacPollStateResult } from 'libfolia_native.so';
+
+export interface DirectUacStats {
+  actualRateHz: number;
+  feedbackRateHz: number;
+  underruns: number;
+  packetsSent: number;
+  activeAlt: number;
+  subslotSize: number;
+  bitResolution: number;
+}
 
 export interface UsbHidInterfaceInfo {
   id: number;
@@ -275,6 +286,39 @@ export class MobileUsbDacService {
   private cachedAcClaimed: boolean = false;
   private cachedSysVolLoaded: boolean = false;
   private onDirectModeChanged: ((enabled: boolean) => void) | null = null;
+  private onDirectUnplugged: (() => void) | null = null;
+  private cacheDir: string = '';
+  private directUacActive: boolean = false;
+  private directFifoPath: string = '';
+  private directSupportedRates: number[] = [];
+  private directUacPollTimer: number = -1;
+  private directUacPollTick: number = 0;
+  private lastUacLoggedUnderruns: number = 0;
+  private uacVersion: number = 2;
+  private uacFeatureUnitId: number = -1;
+  private uacHasHwVol: boolean = false;
+  private uacMinDb: number = -64.0;
+  private uacMaxDb: number = 0.0;
+  private uacResDb: number = 0.5;
+  private uacCurrentDb: number = -12.0;
+  private uacMuted: boolean = false;
+  private uacActiveAlt: number = 0;
+  private uacSubslotSize: number = 4;
+  private uacBitResolution: number = 32;
+  private uacHidMonitor: boolean = false;
+  private uacActualRateHz: number = 48000;
+  private uacFeedbackRateHz: number = 48000;
+  private uacUnderruns: number = 0;
+  private uacPacketsSent: number = 0;
+  private uacStreaming: boolean = false;
+  private uacProductName: string = '';
+  private cachedDeviceList: UsbDacListResponse | null = null;
+  private cachedDeviceListMs: number = 0;
+  private sysVolMgr: audio.AudioVolumeManager | null = null;
+  private sysVolStarted: boolean = false;
+  private sysVolMin: number = 0;
+  private sysVolMax: number = 15;
+  private sysVolLevel: number = 8;
 
   constructor(emit: (event: string, dataJson: string) => void, onDebugLog?: (line: string) => void) {
     this.emit = emit;
@@ -285,7 +329,17 @@ export class MobileUsbDacService {
     this.onDirectModeChanged = cb;
   }
 
-  initPrefs(filesDir: string): void {
+  setOnDirectUnplugged(cb: (() => void) | null): void {
+    this.onDirectUnplugged = cb;
+  }
+
+  initPrefs(filesDir: string, cacheDir: string = ''): void {
+    if (cacheDir) {
+      this.cacheDir = cacheDir;
+    } else if (filesDir && !this.cacheDir) {
+      this.cacheDir = filesDir;
+    }
+    this.initSystemVolumeMonitor();
     if (!filesDir) return;
     this.prefsPath = `${filesDir}/ohos-usb-dac-prefs.json`;
     let f: fs.File | null = null;
@@ -346,7 +400,243 @@ export class MobileUsbDacService {
     return this.directModeEnabled;
   }
 
+  private initSystemVolumeMonitor(): void {
+    if (this.sysVolStarted) return;
+    this.sysVolStarted = true;
+    try {
+      if (canIUse('SystemCapability.Multimedia.Audio.Core')) {
+        if (canIUse('SystemCapability.Multimedia.Audio.Volume')) {
+          // @SuppressWarnings syscap
+          const mgr = audio.getAudioManager();
+          const vm = mgr.getVolumeManager();
+          this.sysVolMgr = vm;
+          // @SuppressWarnings syscap
+          const musicUsage = audio.StreamUsage.STREAM_USAGE_MUSIC;
+          try {
+            const minV = vm.getMinVolumeByStream(musicUsage);
+            const maxV = vm.getMaxVolumeByStream(musicUsage);
+            const curV = vm.getVolumeByStream(musicUsage);
+            this.sysVolMin = minV;
+            this.sysVolMax = Math.max(minV + 1, maxV);
+            this.sysVolLevel = curV;
+          } catch {
+            // keep defaults
+          }
+          vm.on('streamVolumeChange', musicUsage, (event: audio.StreamVolumeEvent) => {
+            if (event.streamUsage !== musicUsage) return;
+            this.sysVolLevel = event.volume;
+            const span = Math.max(1, this.sysVolMax - this.sysVolMin);
+            const pct = Math.max(0, Math.min(100, Math.round(((event.volume - this.sysVolMin) / span) * 100)));
+            if (this.directUacActive && this.uacHasHwVol) {
+              const muted = pct <= 0;
+              const r = this.setHardwareVolume(pct, muted);
+              this.log(`sys-volume -> Sonora UAC ${pct}% muted=${String(muted)} level=${event.volume}/${this.sysVolMax} ok=${String(r.ok)} db=${String(r.dbVal ?? 0)}`);
+              this.emit('usb:sysVol', JSON.stringify({
+                'percent': pct,
+                'muted': muted,
+                'level': event.volume,
+                'max': this.sysVolMax,
+              }));
+            }
+          });
+        }
+      }
+    } catch (err) {
+      this.log(`sys-volume monitor init failed: ${String(err)}`);
+    }
+  }
+
+  private mapPercentToUacDb(percent: number): number {
+    const safePct = Math.max(0, Math.min(100, percent));
+    const span = Math.max(0.5, this.uacMaxDb - this.uacMinDb);
+    let db = this.uacMinDb + (span * safePct) / 100.0;
+    if (this.uacResDb > 0) {
+      db = Math.round(db / this.uacResDb) * this.uacResDb;
+    }
+    return Math.max(this.uacMinDb, Math.min(this.uacMaxDb, db));
+  }
+
+  private mapUacDbToPercent(db: number): number {
+    const span = Math.max(0.5, this.uacMaxDb - this.uacMinDb);
+    const pct = Math.round(((db - this.uacMinDb) / span) * 100);
+    return Math.max(0, Math.min(100, pct));
+  }
+
+  isDirectUacReady(): boolean {
+    return this.directUacActive && this.directFifoPath.length > 0;
+  }
+
+  getDirectFifoPath(): string {
+    return this.directUacActive ? this.directFifoPath : '';
+  }
+
+  getDirectSupportedRates(): number[] {
+    return this.directSupportedRates.slice();
+  }
+
+  configureDirectStream(sampleRateHz: number, channels: number, inputBits: number): number {
+    if (!this.directUacActive) return 0;
+    try {
+      const res = foliaNative.uacConfigureStream(sampleRateHz, channels, inputBits);
+      if (res.ok) {
+        this.uacActualRateHz = res.actualRateHz > 0 ? res.actualRateHz : this.uacActualRateHz;
+        this.uacActiveAlt = res.altSetting > 0 ? res.altSetting : this.uacActiveAlt;
+        this.uacSubslotSize = res.subslotSize > 0 ? res.subslotSize : this.uacSubslotSize;
+        this.uacBitResolution = res.bitResolution > 0 ? res.bitResolution : this.uacBitResolution;
+      }
+      this.log(`uacConfigureStream(${sampleRateHz}Hz, ${channels}ch, ${inputBits}b) -> ok=${String(res.ok)} actual=${res.actualRateHz} alt=${res.altSetting} sub=${res.subslotSize}B/${res.bitResolution}b`);
+      return res.actualRateHz;
+    } catch (err) {
+      this.log(`uacConfigureStream err: ${String(err)}`);
+      return 0;
+    }
+  }
+
+  setDirectStreaming(playing: boolean): void {
+    if (!this.directUacActive) return;
+    try {
+      this.uacStreaming = playing;
+      foliaNative.uacSetStreaming(playing);
+    } catch {
+      // ignore
+    }
+  }
+
+  flushDirectPcm(): void {
+    if (!this.directUacActive) return;
+    try {
+      foliaNative.uacFlushPcm();
+    } catch {
+      // ignore
+    }
+  }
+
+  unblockDirectFifo(discard: boolean = false, durationMs: number = 220): void {
+    if (!this.directUacActive) return;
+    try {
+      foliaNative.uacUnblockFifo(discard, durationMs);
+    } catch {
+      // ignore
+    }
+  }
+
+  setExclusiveAudioSession(active: boolean): boolean {
+    try {
+      return foliaNative.uacSetExclusiveSession(active);
+    } catch (err) {
+      this.log(`uacSetExclusiveSession(${String(active)}) err: ${String(err)}`);
+      return false;
+    }
+  }
+
+  getDirectUacStats(): DirectUacStats {
+    return {
+      actualRateHz: this.uacActualRateHz,
+      feedbackRateHz: this.uacFeedbackRateHz,
+      underruns: this.uacUnderruns,
+      packetsSent: this.uacPacketsSent,
+      activeAlt: this.uacActiveAlt,
+      subslotSize: this.uacSubslotSize,
+      bitResolution: this.uacBitResolution,
+    };
+  }
+
+  private startDirectUacPoll(): void {
+    this.stopDirectUacPoll();
+    this.directUacPollTick = 0;
+    this.lastUacLoggedUnderruns = 0;
+    this.directUacPollTimer = setInterval(() => {
+      if (!this.directUacActive) {
+        this.stopDirectUacPoll();
+        return;
+      }
+      this.directUacPollTick += 1;
+      try {
+        const s: UacPollStateResult = foliaNative.uacPollState();
+        if (s.unplugged || !s.active) {
+          this.log('Sonora UAC unplugged -> releasing & notifying');
+          const cb = this.onDirectUnplugged;
+          this.release(true);
+          if (cb) {
+            try { cb(); } catch { /* ignore */ }
+          }
+          if (this.autoAttachActive) {
+            this.scheduleNextAutoAttach(1800);
+          }
+          return;
+        }
+        this.uacActualRateHz = s.actualRateHz;
+        this.uacFeedbackRateHz = s.feedbackRateHz;
+        this.uacUnderruns = s.underruns;
+        this.uacPacketsSent = s.packetsSent;
+        this.uacStreaming = s.streaming;
+        if (this.uacHasHwVol && Math.abs(s.currentDb - this.uacCurrentDb) >= 0.05) {
+          this.uacCurrentDb = s.currentDb;
+          const pct = this.mapUacDbToPercent(s.currentDb);
+          this.emit('usb:sysVol', JSON.stringify({
+            'percent': pct,
+            'muted': this.uacMuted || pct <= 0,
+            'level': this.sysVolLevel,
+            'max': this.sysVolMax,
+          }));
+        }
+        const urJump = s.underruns - this.lastUacLoggedUnderruns;
+        if ((s.streaming && this.directUacPollTick % 16 === 0) || urJump >= 10) {
+          this.lastUacLoggedUnderruns = s.underruns;
+          this.log(`Sonora UAC stats: rate=${s.actualRateHz}Hz alt=${this.uacActiveAlt}(${this.uacSubslotSize}B/${this.uacBitResolution}b) fb=${s.feedbackRateHz}Hz pkts=${s.packetsSent} ur=${s.underruns} db=${s.currentDb.toFixed(1)}`);
+        }
+        if (Array.isArray(s.pendingHidEvents)) {
+          for (let i = 0; i < s.pendingHidEvents.length; i++) {
+            const evName = s.pendingHidEvents[i];
+            let mapped = '';
+            if (evName === 'play_pause') mapped = 'toggle-play';
+            else if (evName === 'next') mapped = 'next';
+            else if (evName === 'prev') mapped = 'previous';
+            else if (evName === 'mute') mapped = 'toggle-mute';
+            if (mapped) {
+              const full: UsbLastHidEvent = {
+                action: mapped,
+                deviceName: this.openDeviceName,
+                source: 'usb-hid',
+                at: Date.now(),
+              };
+              this.lastHidEvent = full;
+              this.log(`HID key (sonora-uac): action=${mapped}`);
+              this.emit('usb:hid', JSON.stringify(full));
+            }
+          }
+        }
+      } catch {
+        // ignore poll error
+      }
+    }, 250);
+  }
+
+  private stopDirectUacPoll(): void {
+    if (this.directUacPollTimer >= 0) {
+      clearInterval(this.directUacPollTimer);
+      this.directUacPollTimer = -1;
+    }
+  }
+
+  private closeSonoraUac(): void {
+    this.stopDirectUacPoll();
+    if (this.directUacActive) {
+      try { foliaNative.uacClose(); } catch { /* ignore */ }
+      this.directUacActive = false;
+      this.directFifoPath = '';
+      this.directSupportedRates = [];
+      this.uacStreaming = false;
+      this.uacHasHwVol = false;
+      this.uacHidMonitor = false;
+      this.cachedAcClaimed = false;
+    }
+  }
+
   isOpen(): boolean {
+    if (this.directUacActive) {
+      return true;
+    }
     try {
       const st = JSON.parse(foliaNative.usbGetStatus()) as RawNativeStatus;
       this.cachedAcClaimed = st.acClaimed === true;
@@ -358,6 +648,10 @@ export class MobileUsbDacService {
   }
 
   isAcClaimed(): boolean {
+    if (this.directUacActive) {
+      this.cachedAcClaimed = true;
+      return true;
+    }
     try {
       const st = JSON.parse(foliaNative.usbGetStatus()) as RawNativeStatus;
       this.cachedAcClaimed = st.acClaimed === true;
@@ -371,11 +665,11 @@ export class MobileUsbDacService {
   }
 
   isDirectAudioActive(): boolean {
-    return this.directModeEnabled && !this.acYieldedForWeb && this.openDeviceName.length > 0 && this.cachedAcClaimed;
+    return this.directModeEnabled && !this.acYieldedForWeb && this.openDeviceName.length > 0 && (this.directUacActive || this.cachedAcClaimed);
   }
 
   isSysVolActive(): boolean {
-    return this.isDirectAudioActive() && this.cachedSysVolLoaded;
+    return this.isDirectAudioActive() && (this.directUacActive || this.cachedSysVolLoaded);
   }
 
   private pickPreferredDevice(devices: UsbAudioDeviceInfo[], requirePermission: boolean, requireHidOrDirect: boolean): UsbAudioDeviceInfo | null {
@@ -492,12 +786,23 @@ export class MobileUsbDacService {
     }
   }
 
-  listDevices(): UsbDacListResponse {
+  listDevices(forceRefresh: boolean = false): UsbDacListResponse {
+    const now = Date.now();
+    // Avoid 3-second usb_service GetDevices IPC storms while Sonora UAC owns the device
+    if (!forceRefresh && this.directUacActive && this.cachedDeviceList !== null) {
+      return this.cachedDeviceList;
+    }
+    if (!forceRefresh && this.cachedDeviceList !== null && now - this.cachedDeviceListMs < 2500) {
+      return this.cachedDeviceList;
+    }
     try {
       const raw = foliaNative.usbListAudioDevices();
       const parsed = JSON.parse(raw) as RawNativeUsbList;
       if (parsed.rc === 14400004 || parsed.rc === 88080389) {
-        return { ok: true, totalUsb: 0, devices: [] };
+        const emptyRes: UsbDacListResponse = { ok: true, totalUsb: 0, devices: [] };
+        this.cachedDeviceList = emptyRes;
+        this.cachedDeviceListMs = now;
+        return emptyRes;
       }
       if (parsed.ok === true && Array.isArray(parsed.devices)) {
         // Refresh hasPermission via ArkTS so newly granted rights reflect immediately
@@ -509,16 +814,22 @@ export class MobileUsbDacService {
             // keep native flag
           }
         }
-        return {
+        const okRes: UsbDacListResponse = {
           ok: true,
           totalUsb: Number(parsed.totalUsb ?? out.length),
           devices: out,
         };
+        this.cachedDeviceList = okRes;
+        this.cachedDeviceListMs = now;
+        return okRes;
       }
     } catch (err) {
       this.log(`native list fallback: ${String(err)}`);
     }
-    return this.listDevicesViaArkTs();
+    const fallbackRes = this.listDevicesViaArkTs();
+    this.cachedDeviceList = fallbackRes;
+    this.cachedDeviceListMs = now;
+    return fallbackRes;
   }
 
   listOutputDevices(): MobileOutputDevice[] {
@@ -678,6 +989,94 @@ export class MobileUsbDacService {
       this.handleNativeHidJson(eventJson);
     };
     const wantAc = this.directModeEnabled && !this.acYieldedForWeb;
+    if (wantAc && this.directUacActive && this.openDeviceName === deviceName) {
+      return {
+        ok: true,
+        alreadyOpen: true,
+        hidClaimed: this.uacHidMonitor,
+        hidMode: 'sonora-uac',
+        deviceName,
+        productName: this.uacProductName,
+      };
+    }
+
+    // Strategy 0 (PRIMARY): Sonora UsbUacDirectEngine (mpv ao=pcm FIFO + async ISO OUT + Feedback IN + HID)
+    if (wantAc && this.cacheDir.length > 0) {
+      try {
+        const devs = usbManager.getDevices();
+        let target: usbManager.USBDevice | null = null;
+        for (let i = 0; i < devs.length; i++) {
+          if (devs[i].name === deviceName) {
+            target = devs[i];
+            break;
+          }
+        }
+        if (target) {
+          this.closeSonoraUac();
+          try { foliaNative.usbDirectStop(); } catch { /* ignore */ }
+          try { foliaNative.usbCloseExclusive(); } catch { /* ignore */ }
+          this.closeArkPipe();
+          this.openDeviceName = '';
+
+          const pipe = usbManager.connectDevice(target);
+          const rawDesc = usbManager.getRawDescriptor(pipe);
+          const fd = usbManager.getFileDescriptor(pipe);
+          if (rawDesc && rawDesc.length >= 18 && fd >= 0) {
+            const descCopy = new ArrayBuffer(rawDesc.byteLength);
+            new Uint8Array(descCopy).set(rawDesc);
+            const fifoPath = `${this.cacheDir}/folia_uac_pcm.fifo`;
+            const res: UacOpenResult = foliaNative.uacOpen(fd, descCopy, fifoPath);
+            if (res.ok === true) {
+              this.arkPipe = pipe;
+              this.directUacActive = true;
+              this.directFifoPath = fifoPath;
+              this.directSupportedRates = res.supportedRates.length > 0
+                ? res.supportedRates.slice()
+                : [44100, 48000, 88200, 96000, 176400, 192000];
+              this.uacVersion = res.uacVersion;
+              this.uacFeatureUnitId = res.featureUnitId;
+              this.uacHasHwVol = res.hasHardwareVolume;
+              this.uacMinDb = res.minDb;
+              this.uacMaxDb = res.maxDb;
+              this.uacResDb = res.resDb > 0 ? res.resDb : 0.5;
+              this.uacCurrentDb = res.currentDb;
+              this.uacMuted = false;
+              this.uacActiveAlt = res.activeAltSetting;
+              this.uacSubslotSize = res.subslotSize > 0 ? res.subslotSize : 4;
+              this.uacBitResolution = res.bitResolution > 0 ? res.bitResolution : 24;
+              this.uacHidMonitor = res.hasHidMonitor;
+              this.uacProductName = target.productName ?? '';
+              this.openDeviceName = deviceName;
+              this.cachedAcClaimed = true;
+              this.lastError = '';
+              this.startDirectUacPoll();
+              this.log(`openExclusive(sonora-uac) ok dev=${deviceName} fd=${fd} ver=${res.uacVersion} fu=${res.featureUnitId} hwVol=${String(res.hasHardwareVolume)} range=[${res.minDb}..${res.maxDb}/${res.resDb}] cur=${res.currentDb} alt=${res.activeAltSetting} sub=${res.subslotSize}B/${res.bitResolution}b rates=[${this.directSupportedRates.join(',')}] hid=${String(res.hasHidMonitor)}`);
+              return {
+                ok: true,
+                hidClaimed: this.uacHidMonitor,
+                hidMode: 'sonora-uac',
+                deviceName,
+                productName: this.uacProductName,
+              };
+            }
+            this.log(`openExclusive(sonora-uac) failed: ${res.message}, falling back to legacy`);
+          } else {
+            this.log(`openExclusive(sonora-uac) invalid desc/fd=${fd}, falling back to legacy`);
+          }
+          try { usbManager.closePipe(pipe); } catch { /* ignore */ }
+        }
+      } catch (err) {
+        this.log(`openExclusive(sonora-uac) threw: ${String(err)}, falling back to legacy`);
+        this.closeSonoraUac();
+        this.closeArkPipe();
+      }
+    }
+
+    if (this.directUacActive) {
+      this.closeSonoraUac();
+      this.closeArkPipe();
+      this.openDeviceName = '';
+    }
     if (this.arkPipe !== null && (this.openDeviceName !== deviceName || this.cachedAcClaimed === false)) {
       try { foliaNative.usbCloseExclusive(); } catch { /* ignore */ }
       this.closeArkPipe();
@@ -836,12 +1235,18 @@ export class MobileUsbDacService {
       if (this.onDirectModeChanged) {
         try { this.onDirectModeChanged(false); } catch { /* ignore */ }
       }
-      for (let waited = 0; waited < 250; waited += 25) {
-        const ds = this.getDirectStatus();
-        if (!ds || (!ds.asClaimed && ds.state !== 'playing' && ds.state !== 'starting')) break;
-        await new Promise<void>((r: () => void) => { setTimeout(r, 25); });
+      if (this.directUacActive) {
+        this.closeSonoraUac();
+        this.closeArkPipe();
+        this.openDeviceName = '';
+      } else {
+        for (let waited = 0; waited < 250; waited += 25) {
+          const ds = this.getDirectStatus();
+          if (!ds || (!ds.asClaimed && ds.state !== 'playing' && ds.state !== 'starting')) break;
+          await new Promise<void>((r: () => void) => { setTimeout(r, 25); });
+        }
+        try { foliaNative.usbClaimAudioControl(false); } catch { /* ignore */ }
       }
-      try { foliaNative.usbClaimAudioControl(false); } catch { /* ignore */ }
       this.emit('usb:acChanged', JSON.stringify({ acClaimed: false, directModeEnabled: false }));
       return {
         'ok': true,
@@ -882,7 +1287,11 @@ export class MobileUsbDacService {
     this.directModeEnabled = true;
     this.savePrefs();
     if (forWebActive) {
-      if (this.isAcClaimed()) {
+      if (this.directUacActive) {
+        this.closeSonoraUac();
+        this.closeArkPipe();
+        this.openDeviceName = '';
+      } else if (this.isAcClaimed()) {
         try { foliaNative.usbClaimAudioControl(false); } catch { /* ignore */ }
         this.cachedAcClaimed = false;
       }
@@ -929,6 +1338,7 @@ export class MobileUsbDacService {
         try { this.onDirectModeChanged(false); } catch { /* ignore */ }
       }
     }
+    this.closeSonoraUac();
     try { foliaNative.usbDirectStop(); } catch { /* ignore */ }
     try { foliaNative.usbCloseExclusive(); } catch { /* ignore */ }
     this.closeArkPipe();
@@ -937,6 +1347,44 @@ export class MobileUsbDacService {
   }
 
   setHardwareVolume(percent: number, muted?: boolean): RawHwVolResult {
+    if (this.directUacActive) {
+      if (!this.uacHasHwVol) {
+        return { ok: false, supported: false, acClaimed: true, error: 'device has no writable Feature Unit' };
+      }
+      try {
+        const safe = Math.max(0, Math.min(100, Math.round(percent)));
+        if (muted !== undefined && muted !== this.uacMuted) {
+          foliaNative.uacSetHardwareMute(muted);
+          this.uacMuted = muted;
+        }
+        const targetDb = this.mapPercentToUacDb(safe);
+        if (Math.abs(targetDb - this.uacCurrentDb) < 0.1 && muted === undefined) {
+          return {
+            ok: true,
+            supported: true,
+            acClaimed: true,
+            percent: safe,
+            muted: this.uacMuted,
+            dbVal: Math.round(this.uacCurrentDb * 256),
+          };
+        }
+        const res = foliaNative.uacSetHardwareVolumeDb(targetDb);
+        if (res.ok) {
+          this.uacCurrentDb = res.appliedDb;
+          this.log(`setHwVol(sonora-uac) pct=${safe} muted=${String(this.uacMuted)} db=${res.appliedDb.toFixed(1)}dB`);
+        }
+        return {
+          ok: res.ok,
+          supported: true,
+          acClaimed: true,
+          percent: safe,
+          muted: this.uacMuted,
+          dbVal: Math.round(res.appliedDb * 256),
+        };
+      } catch (err) {
+        return { ok: false, supported: true, acClaimed: true, error: String(err) };
+      }
+    }
     try {
       const safe = Math.max(0, Math.min(100, Math.round(percent)));
       const raw = muted === undefined
@@ -976,6 +1424,20 @@ export class MobileUsbDacService {
   }
 
   claimAudioControl(claim: boolean): boolean {
+    if (!claim && this.directUacActive) {
+      this.closeSonoraUac();
+      this.closeArkPipe();
+      this.openDeviceName = '';
+      this.cachedAcClaimed = false;
+      return false;
+    }
+    if (claim && !this.directUacActive && this.directModeEnabled && !this.acYieldedForWeb && this.openDeviceName) {
+      const reopened = this.openExclusive(this.openDeviceName);
+      if (reopened.ok === true && this.directUacActive) {
+        this.cachedAcClaimed = true;
+        return true;
+      }
+    }
     try {
       const raw = foliaNative.usbClaimAudioControl(claim);
       const parsed = JSON.parse(raw) as Record<string, Object>;
@@ -988,6 +1450,35 @@ export class MobileUsbDacService {
   }
 
   getDirectStatus(): UsbDirectStatus | null {
+    if (this.directUacActive) {
+      const snap: UsbDirectStatus = {
+        state: this.uacStreaming ? 'playing' : 'paused',
+        timePos: 0,
+        duration: 0,
+        paused: !this.uacStreaming,
+        eofReached: false,
+        codec: 'mpv-pcm',
+        inSampleRate: this.uacActualRateHz,
+        inFormat: 's32',
+        inChannels: 2,
+        inBits: 32,
+        lockedSampleRate: this.uacActualRateHz,
+        outFormat: `s${this.uacSubslotSize * 8}`,
+        outBits: this.uacSubslotSize * 8,
+        activeAlt: this.uacActiveAlt,
+        subslotSize: this.uacSubslotSize,
+        bitResolution: this.uacBitResolution,
+        fbRateHz: this.uacFeedbackRateHz,
+        fbPackets: this.uacPacketsSent,
+        isoPacketsSent: this.uacPacketsSent,
+        underruns: this.uacUnderruns,
+        hwVolumeDb: this.uacHasHwVol ? Math.round(this.uacCurrentDb * 256) : null,
+        acClaimed: true,
+        asClaimed: true,
+        lastDirectError: '',
+      };
+      return snap;
+    }
     try {
       return JSON.parse(foliaNative.usbGetDirectStatus()) as UsbDirectStatus;
     } catch {
@@ -996,6 +1487,51 @@ export class MobileUsbDacService {
   }
 
   getStatusSnapshot(): Record<string, Object | boolean | number | string | null> {
+    if (this.directUacActive) {
+      const curPct = this.mapUacDbToPercent(this.uacCurrentDb);
+      return {
+        'directModeEnabled': this.directModeEnabled,
+        'usbLibLoaded': true,
+        'open': true,
+        'deviceName': this.openDeviceName,
+        'productName': this.uacProductName,
+        'uacVersion': this.uacVersion,
+        'acClaimed': true,
+        'acClaimErrno': 0,
+        'lastSetVolRc': this.uacHasHwVol ? 2 : -1,
+        'lastSetVolErrno': 0,
+        'hasFeatureUnit': this.uacHasHwVol,
+        'volMinDb': Math.round(this.uacMinDb * 256),
+        'volMaxDb': Math.round(this.uacMaxDb * 256),
+        'volCurDb': Math.round(this.uacCurrentDb * 256),
+        'volCurRc': this.uacHasHwVol ? 2 : -1,
+        'sysVolLoaded': true,
+        'sysVolRegistered': this.sysVolMgr !== null,
+        'sysVolLevel': this.sysVolLevel,
+        'sysVolMax': this.sysVolMax,
+        'sysVolPercent': curPct,
+        'sysVolMuted': this.uacMuted,
+        'sysVolCbCount': 0,
+        'sysVolApplyCount': 0,
+        'hidClaimed': this.uacHidMonitor,
+        'hidEndpoint': 0,
+        'hidUsageCount': 0,
+        'hidMode': 'sonora-uac',
+        'hidEventCount': 0,
+        'hidReadCalls': 0,
+        'hidPacketCount': this.uacPacketsSent,
+        'hidErrorCount': 0,
+        'hidLastErrno': 0,
+        'hidDisconnected': false,
+        'hidKernelRebound': false,
+        'hidLastRawHex': '',
+        'ffReady': true,
+        'ffError': '',
+        'direct': this.getDirectStatus() as Object | null,
+        'lastHidEvent': this.lastHidEvent as Object | null,
+        'error': this.lastError,
+      };
+    }
     let st: RawNativeStatus = {};
     let probe: RawNativeProbeResult = {};
     try { st = JSON.parse(foliaNative.usbGetStatus()) as RawNativeStatus; } catch { /* ignore */ }
@@ -1105,6 +1641,28 @@ export class MobileUsbDacService {
       } else if (claim) {
         this.acYieldedForWeb = false;
       }
+      if (!claim && this.directUacActive) {
+        this.closeSonoraUac();
+        this.closeArkPipe();
+        this.openDeviceName = '';
+        this.cachedAcClaimed = false;
+        this.log(`claimAudioControl(false, forWeb=${String(forWeb)}) -> released sonora-uac`);
+        this.emit('usb:acChanged', JSON.stringify({ acClaimed: false, directModeEnabled: this.directModeEnabled }));
+        const relRes: Record<string, Object> = { 'ok': true, 'acClaimed': false };
+        return relRes as Object;
+      }
+      if (claim && !this.directUacActive && this.directModeEnabled && !this.acYieldedForWeb && this.openDeviceName) {
+        const reopened = this.openExclusive(this.openDeviceName);
+        if (reopened.ok === true && this.directUacActive) {
+          this.log(`claimAudioControl(true) -> opened sonora-uac`);
+          this.emit('usb:acChanged', JSON.stringify({ acClaimed: true, directModeEnabled: this.directModeEnabled }));
+          if (this.onDirectModeChanged) {
+            try { this.onDirectModeChanged(true); } catch { /* ignore */ }
+          }
+          const okRes: Record<string, Object> = { 'ok': true, 'acClaimed': true };
+          return okRes as Object;
+        }
+      }
       try {
         const crRaw = foliaNative.usbClaimAudioControl(claim);
         const cr = JSON.parse(crRaw) as Record<string, Object>;
@@ -1131,6 +1689,9 @@ export class MobileUsbDacService {
 
   private tryAutoAttach(): void {
     try {
+      if (this.directUacActive) {
+        return;
+      }
       const direct = this.getDirectStatus();
       if (direct && (direct.state === 'starting' || direct.state === 'playing')) {
         return;

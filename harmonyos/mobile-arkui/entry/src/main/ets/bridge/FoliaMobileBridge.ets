@@ -197,7 +197,7 @@ export class FoliaMobileBridge {
     };
     this.ws = new MobileSocketBridge(emitFn);
     this.usbDac = new MobileUsbDacService(emitFn, this.onDebugLog ?? undefined);
-    this.usbDac.initPrefs(context.filesDir);
+    this.usbDac.initPrefs(context.filesDir, context.cacheDir);
     this.usbDac.startAutoAttach();
     this.hifiProxy = new MobileHifiHttpProxy(this.onDebugLog ?? undefined);
     this.hifi = new MobileHifiService(emitFn, this.onDebugLog ?? undefined, this.usbDac);
@@ -207,6 +207,9 @@ export class FoliaMobileBridge {
       } else {
         this.hifi.handleDirectModeDisabled();
       }
+    });
+    this.usbDac.setOnDirectUnplugged(() => {
+      this.hifi.handleDirectUnplugged();
     });
     this.hifi.setOnPlaybackIdle(() => {
       this.scheduleBgStopIfIdle();
@@ -717,17 +720,8 @@ export class FoliaMobileBridge {
           }
           req.url = localPath;
           req.sourceKind = 'local';
-        } else if (req.url && req.url.toLowerCase().startsWith('https://')) {
-          const proxyPort = await this.hifiProxy.ensureStarted();
-          if (proxyPort > 0) {
-            const mapped = this.hifiProxy.registerStream(req.url, req.headers);
-            if (this.onDebugLog) {
-              this.onDebugLog(`[FoliaHifiProxy] mapped https -> ${mapped}`);
-            }
-            req.url = mapped;
-            req.headers = undefined;
-          }
         }
+        // Upgraded native-HTTPS libmpv.so handles https:// directly with OpenSSL TLS + 64MB cache
         const ok = this.hifi.load(req);
         if (ok && req.paused !== true) {
           this.cancelBgStopTimer();
@@ -772,12 +766,6 @@ export class FoliaMobileBridge {
           }
           req.url = localPath;
           req.sourceKind = 'local';
-        } else if (req.url && req.url.toLowerCase().startsWith('https://')) {
-          const proxyPort = await this.hifiProxy.ensureStarted();
-          if (proxyPort > 0) {
-            req.url = this.hifiProxy.registerStream(req.url, req.headers);
-            req.headers = undefined;
-          }
         }
         const ok = this.hifi.preloadNext(req);
         this.resolveCall(callId, { ok: true, data: ok });

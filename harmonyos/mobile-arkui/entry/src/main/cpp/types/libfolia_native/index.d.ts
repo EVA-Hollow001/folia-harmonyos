@@ -37,3 +37,69 @@ export const usbDirectStop: () => string;
 export const usbGetDirectStatus: () => string;
 export const usbListOutputDevices: () => string;
 export const usbSelectOutputDevice: (deviceKey: string) => string;
+
+export interface UacOpenResult {
+  ok: boolean;
+  message: string;
+  uacVersion: number;
+  featureUnitId: number;
+  clockSourceId: number;
+  hasHardwareVolume: boolean;
+  minDb: number;
+  maxDb: number;
+  resDb: number;
+  currentDb: number;
+  activeAltSetting: number;
+  subslotSize: number;
+  bitResolution: number;
+  hasHidMonitor: boolean;
+  supportedRates: number[];
+}
+
+export interface UacStreamConfigResult {
+  ok: boolean;
+  actualRateHz: number;
+  altSetting: number;
+  subslotSize: number;
+  bitResolution: number;
+  message: string;
+}
+
+export interface UacHwVolSetResult {
+  ok: boolean;
+  appliedDb: number;
+}
+
+export interface UacHwVolGetResult {
+  ok: boolean;
+  currentDb: number;
+  minDb: number;
+  maxDb: number;
+  resDb: number;
+}
+
+export interface UacPollStateResult {
+  active: boolean;
+  unplugged: boolean;
+  streaming: boolean;
+  actualRateHz: number;
+  currentDb: number;
+  minDb: number;
+  maxDb: number;
+  underruns: number;
+  packetsSent: number;
+  feedbackRateHz: number;
+  pendingHidEvents: string[];
+}
+
+export const uacOpen: (fd: number, rawDesc: ArrayBuffer, fifoPath: string) => UacOpenResult;
+export const uacConfigureStream: (sampleRateHz: number, channels: number, inputBits: number) => UacStreamConfigResult;
+export const uacSetStreaming: (playing: boolean) => void;
+export const uacFlushPcm: () => void;
+export const uacUnblockFifo: (discard: boolean, durationMs: number) => void;
+export const uacSetHardwareVolumeDb: (db: number) => UacHwVolSetResult;
+export const uacGetHardwareVolumeDb: () => UacHwVolGetResult;
+export const uacSetHardwareMute: (muted: boolean) => boolean;
+export const uacPollState: () => UacPollStateResult;
+export const uacClose: () => void;
+export const uacSetExclusiveSession: (active: boolean) => boolean;

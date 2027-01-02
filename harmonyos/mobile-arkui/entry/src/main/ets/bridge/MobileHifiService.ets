@@ -104,6 +104,9 @@ export class MobileHifiService {
   private seekInFlight: boolean = false;
   private nextReq: MobileHifiLoadReq | null = null;
   private liveVolumeOverride: boolean = false;
+  private initializedDirectUsb: boolean = false;
+  private initializedFifoPath: string = '';
+  private lastDirectConfiguredRateHz: number = 0;
   private seq: number = 0;
   private clockSeq: number = 0;
   private lastClockTickAt: number = 0;
@@ -154,10 +157,64 @@ export class MobileHifiService {
     this.onPlaybackIdle = cb;
   }
 
+  private unblockFifoIfDirect(discard: boolean, durationMs: number = 220): void {
+    if (this.initializedDirectUsb && this.usbDac) {
+      this.usbDac.unblockDirectFifo(discard, durationMs);
+    }
+  }
+
+  private selectTargetRate(detectedRateHz: number): number {
+    const supported = this.usbDac ? this.usbDac.getDirectSupportedRates() : [];
+    if (supported.length === 0) return detectedRateHz > 0 ? detectedRateHz : 48000;
+    if (supported.indexOf(detectedRateHz) >= 0) return detectedRateHz;
+    const is441 = (detectedRateHz % 11025) === 0;
+    let best = supported[0];
+    let bestDiff = 100000000;
+    for (let i = 0; i < supported.length; i++) {
+      const r = supported[i];
+      const sameFam = ((r % 11025) === 0) === is441;
+      const diff = Math.abs(r - detectedRateHz) + (sameFam ? 0 : 500000);
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        best = r;
+      }
+    }
+    return best;
+  }
+
+  private syncDirectUsbSampleRate(detectedRateHz: number): void {
+    if (!this.initializedDirectUsb || detectedRateHz <= 0 || !this.usbDac || !this.usbDac.isDirectUacReady()) return;
+    const matched = this.selectTargetRate(detectedRateHz);
+    if (matched <= 0) return;
+    if (matched !== this.lastDirectConfiguredRateHz) {
+      const actual = this.usbDac.configureDirectStream(matched, 2, 32);
+      const lockedRate = actual > 0 ? actual : matched;
+      this.lastDirectConfiguredRateHz = lockedRate;
+      const stats = this.usbDac.getDirectUacStats();
+      if (this.onDebugLog) {
+        this.onDebugLog(`[FoliaHifi] Sonora UAC rate locked: in=${detectedRateHz}Hz -> dac=${lockedRate}Hz (alt=${stats.activeAlt}, ${stats.subslotSize}B/${stats.bitResolution}b)`);
+      }
+      this.state.currentAo = 'usb-direct';
+      this.state.audioOutParams = {
+        samplerate: lockedRate,
+        channelCount: 2,
+        channels: 'stereo',
+        format: 's32',
+      };
+      if (this.handle && detectedRateHz !== lockedRate) {
+        this.unblockFifoIfDirect(true, 220);
+        foliaNative.mpvSetPropAsync(this.handle, 'audio-samplerate', String(lockedRate));
+      }
+    }
+  }
+
   handleDirectModeEnabled(): void {
-    if (this.directActive || this.directStarting) return;
-    if (!this.usbDac || !this.usbDac.isDirectModeEnabled() || !this.usbDac.isOpen()) return;
+    if (this.directActive || this.directStarting || this.initializedDirectUsb) return;
+    if (!this.usbDac || !this.usbDac.isDirectModeEnabled()) return;
     if (!this.wantsUsbDirect(this.config.audioDevice)) return;
+    if (!this.usbDac.isDirectUacReady()) {
+      return;
+    }
     const req = this.lastLoadReq;
     if (!req || !req.url) return;
     if (this.state.status !== 'playing' && this.state.status !== 'paused' && this.state.status !== 'loading') return;
@@ -165,65 +222,70 @@ export class MobileHifiService {
     const resumePos = Math.max(0, this.state.positionSec);
     const resumePaused = this.state.paused;
     const resumeLoop = this.state.loopFile;
-    const mySeq = ++this.handoffSeq;
-    this.directStarting = true;
-    this.nextReq = null;
-    this.state.next = null;
-    this.pendingSeekSec = -1;
-    this.seekInFlight = false;
     if (this.onDebugLog) {
-      this.onDebugLog(`[FoliaHifi] live handoff ohaudio/mpv -> usb-direct track=${req.trackKey} pos=${resumePos.toFixed(2)}s paused=${String(resumePaused)}`);
+      this.onDebugLog(`[FoliaHifi] live handoff ohaudio/mpv -> mpv-sonora-uac track=${req.trackKey} pos=${resumePos.toFixed(2)}s paused=${String(resumePaused)}`);
     }
-    if (this.handle) {
-      foliaNative.mpvCommand(this.handle, ['stop']);
-    }
-    void (async (): Promise<void> => {
-      await new Promise<void>((r: () => void) => { setTimeout(r, 80); });
-      if (this.handoffSeq !== mySeq || !this.directStarting) return;
-      if (!this.usbDac || !this.usbDac.isDirectModeEnabled() || !this.usbDac.isOpen()) {
-        this.directStarting = false;
-        this.loadMpvFallbackWithRelease(req, resumePos, resumePaused, resumeLoop, mySeq, true);
-        return;
-      }
-      const handoffReq: MobileHifiLoadReq = {
-        trackKey: req.trackKey,
-        songKey: req.songKey,
-        sourceKind: req.sourceKind,
-        localSourceKey: req.localSourceKey,
-        localAudioId: req.localAudioId,
-        url: req.url,
-        headers: req.headers,
-        startSec: resumePos,
-        paused: resumePaused,
-        loopFile: resumeLoop,
-      };
-      const hdrJson = handoffReq.headers ? JSON.stringify(handoffReq.headers) : '';
-      const okDirect = this.usbDac.directPlayUrl(handoffReq.url, hdrJson, resumePos);
-      if (okDirect) {
-        this.directStarting = false;
-        this.directActive = true;
-        this.lastDirectReq = handoffReq;
-        this.lastLoadReq = handoffReq;
-        this.state.currentAo = 'usb-direct';
-        this.state.positionSec = resumePos;
-        this.state.paused = resumePaused;
-        this.state.loopFile = resumeLoop;
-        this.state.status = 'loading';
-        this.usbDac.directSetLoop(resumeLoop);
-        if (resumePaused) this.usbDac.directSetPaused(true);
-        this.pushState();
-        this.startDirectPoll();
-        return;
-      }
-      this.directStarting = false;
-      if (this.onDebugLog) {
-        this.onDebugLog('[FoliaHifi] live handoff to usb-direct failed, releasing AC and resuming ohaudio/mpv');
-      }
-      this.loadMpvFallbackWithRelease(req, resumePos, resumePaused, resumeLoop, mySeq, true);
-    })();
+    this.load({
+      trackKey: req.trackKey,
+      songKey: req.songKey,
+      sourceKind: req.sourceKind,
+      localSourceKey: req.localSourceKey,
+      localAudioId: req.localAudioId,
+      url: req.url,
+      headers: req.headers,
+      startSec: resumePos,
+      paused: resumePaused,
+      loopFile: resumeLoop,
+    });
   }
 
   handleDirectModeDisabled(): void {
+    if (this.initializedDirectUsb) {
+      const fallbackReq = this.lastLoadReq;
+      const resumePos = Math.max(0, this.state.positionSec);
+      const resumePaused = this.state.paused;
+      const resumeLoop = this.state.loopFile;
+      const wasActive = this.state.status === 'playing' || this.state.status === 'loading' || this.state.status === 'paused';
+      if (this.usbDac) {
+        this.usbDac.setDirectStreaming(false);
+        this.usbDac.unblockDirectFifo(true, 400);
+        this.usbDac.setExclusiveAudioSession(false);
+      }
+      if (this.handle) {
+        foliaNative.mpvDestroy(this.handle);
+        this.handle = null;
+      }
+      this.initializedDirectUsb = false;
+      this.initializedFifoPath = '';
+      this.lastDirectConfiguredRateHz = 0;
+      if (wasActive && fallbackReq && fallbackReq.url) {
+        if (this.onDebugLog) {
+          this.onDebugLog(`[FoliaHifi] live handoff mpv-sonora-uac -> ohaudio/mpv track=${fallbackReq.trackKey} pos=${resumePos.toFixed(2)}s paused=${String(resumePaused)}`);
+        }
+        this.loadMpvFallback({
+          trackKey: fallbackReq.trackKey,
+          songKey: fallbackReq.songKey,
+          sourceKind: fallbackReq.sourceKind,
+          localSourceKey: fallbackReq.localSourceKey,
+          localAudioId: fallbackReq.localAudioId,
+          url: fallbackReq.url,
+          headers: fallbackReq.headers,
+          startSec: resumePos,
+          paused: resumePaused,
+          loopFile: resumeLoop,
+        });
+        return;
+      }
+      if (wasActive) {
+        this.state.status = 'idle';
+        this.state.paused = true;
+        this.pushState();
+        if (this.onPlaybackIdle) {
+          try { this.onPlaybackIdle(); } catch { /* ignore */ }
+        }
+      }
+      return;
+    }
     if (!this.directActive && !this.directStarting) return;
     const fallbackReq = this.lastDirectReq ?? this.lastLoadReq;
     const resumePos = Math.max(0, this.state.positionSec);
@@ -521,35 +583,111 @@ export class MobileHifiService {
     return base;
   }
 
-  private ensureEngine(): boolean {
-    if (this.handle) return true;
+  handleDirectUnplugged(): void {
+    if (!this.initializedDirectUsb) return;
+    if (this.onDebugLog) {
+      this.onDebugLog(`[FoliaHifi] Sonora UAC unplugged -> pausing & tearing down ao=pcm mpv pos=${this.state.positionSec.toFixed(2)}s`);
+    }
+    if (this.usbDac) {
+      this.usbDac.setDirectStreaming(false);
+      this.usbDac.setExclusiveAudioSession(false);
+    }
+    if (this.handle) {
+      foliaNative.mpvDestroy(this.handle);
+      this.handle = null;
+    }
+    this.initializedDirectUsb = false;
+    this.initializedFifoPath = '';
+    this.lastDirectConfiguredRateHz = 0;
+    this.state.processRunning = false;
+    this.state.paused = true;
+    if (this.state.status === 'playing' || this.state.status === 'loading') {
+      this.state.status = 'paused';
+    }
+    this.state.currentAo = 'ohaudio';
+    this.pushState();
+    this.pushClock('pause');
+    if (this.onPlaybackIdle) {
+      try { this.onPlaybackIdle(); } catch { /* ignore */ }
+    }
+  }
+
+  private ensureEngine(wantDirectUsb: boolean = false): boolean {
+    const fifoPath = wantDirectUsb && this.usbDac ? this.usbDac.getDirectFifoPath() : '';
+    const effectiveDirect = wantDirectUsb && fifoPath.length > 0;
+    if (this.handle) {
+      if (this.initializedDirectUsb === effectiveDirect && (!effectiveDirect || this.initializedFifoPath === fifoPath)) {
+        return true;
+      }
+      if (this.initializedDirectUsb && this.usbDac) {
+        this.usbDac.setDirectStreaming(false);
+        this.usbDac.unblockDirectFifo(true, 400);
+      }
+      foliaNative.mpvDestroy(this.handle);
+      this.handle = null;
+      this.initializedDirectUsb = false;
+      this.initializedFifoPath = '';
+      this.lastDirectConfiguredRateHz = 0;
+    }
     const h: Object | null = foliaNative.mpvCreate();
     if (!h) {
       console.error('[FoliaHifi] mpvCreate returned null');
       return false;
     }
     this.handle = h;
-    foliaNative.mpvSetOption(h, 'ao', 'ohaudio');
-    foliaNative.mpvSetOption(h, 'audio-client-name', 'Folia Mobile HiFi');
-    foliaNative.mpvSetOption(h, 'idle', 'yes');
-    foliaNative.mpvSetOption(h, 'keep-open', 'yes');
-    foliaNative.mpvSetOption(h, 'volume-max', '150');
-    foliaNative.mpvSetOption(h, 'tls-verify', 'no');
-    foliaNative.mpvSetOption(h, 'network-timeout', '20');
     foliaNative.mpvSetOption(h, 'video', 'no');
     foliaNative.mpvSetOption(h, 'vid', 'no');
+    foliaNative.mpvSetOption(h, 'vo', 'null');
     foliaNative.mpvSetOption(h, 'audio-display', 'no');
-    foliaNative.mpvSetOption(h, 'replaygain', mapReplayGainToMpv(this.config.replayGainMode));
-    foliaNative.mpvSetOption(h, 'volume', String(this.computeEffectiveVolume()));
-    foliaNative.mpvSetOption(h, 'mute', this.config.muted ? 'yes' : 'no');
+    foliaNative.mpvSetOption(h, 'audio-client-name', 'Folia-HiFi');
+    foliaNative.mpvSetOption(h, 'tls-verify', 'no');
+    foliaNative.mpvSetOption(h, 'network-timeout', '20');
+    foliaNative.mpvSetOption(h, 'cache', 'yes');
+    foliaNative.mpvSetOption(h, 'demuxer-max-bytes', '67108864');
+    foliaNative.mpvSetOption(h, 'demuxer-max-back-bytes', '16777216');
+    foliaNative.mpvSetOption(h, 'gapless-audio', 'yes');
+    foliaNative.mpvSetOption(h, 'idle', 'yes');
+    foliaNative.mpvSetOption(h, 'keep-open', 'yes');
+    foliaNative.mpvSetOption(h, 'terminal', 'no');
+    if (effectiveDirect && this.usbDac) {
+      foliaNative.mpvSetOption(h, 'ao', 'pcm');
+      foliaNative.mpvSetOption(h, 'ao-pcm-file', fifoPath);
+      foliaNative.mpvSetOption(h, 'ao-pcm-waveheader', 'no');
+      foliaNative.mpvSetOption(h, 'audio-buffer', '0.04');
+      foliaNative.mpvSetOption(h, 'audio-channels', 'stereo');
+      foliaNative.mpvSetOption(h, 'audio-format', 's32');
+      foliaNative.mpvSetOption(h, 'audio-samplerate', '0');
+      foliaNative.mpvSetOption(h, 'audio-exclusive', 'yes');
+      foliaNative.mpvSetOption(h, 'audio-pitch-correction', 'no');
+      foliaNative.mpvSetOption(h, 'dither-depth', 'no');
+      foliaNative.mpvSetOption(h, 'replaygain', 'no');
+      foliaNative.mpvSetOption(h, 'volume', '100');
+      foliaNative.mpvSetOption(h, 'mute', 'no');
+      const supported = this.usbDac.getDirectSupportedRates();
+      const initRate = supported.indexOf(48000) >= 0 ? 48000 : (supported.length > 0 ? supported[0] : 48000);
+      const actualInit = this.usbDac.configureDirectStream(initRate, 2, 32);
+      this.lastDirectConfiguredRateHz = actualInit > 0 ? actualInit : initRate;
+    } else {
+      foliaNative.mpvSetOption(h, 'ao', 'ohaudio');
+      foliaNative.mpvSetOption(h, 'volume-max', '150');
+      foliaNative.mpvSetOption(h, 'audio-exclusive', this.config.exclusive ? 'yes' : 'no');
+      foliaNative.mpvSetOption(h, 'replaygain', mapReplayGainToMpv(this.config.replayGainMode));
+      foliaNative.mpvSetOption(h, 'volume', String(this.computeEffectiveVolume()));
+      foliaNative.mpvSetOption(h, 'mute', this.config.muted ? 'yes' : 'no');
+    }
 
     const rc: number = foliaNative.mpvInit(h, (eventJson: string) => {
       this.handleMpvEvent(eventJson);
     });
-    console.info(`[FoliaHifi] mpvInit rc=${rc}`);
+    if (this.onDebugLog) {
+      this.onDebugLog(`[FoliaHifi] mpv initialized ao=${effectiveDirect ? 'pcm-sonora-uac' : 'ohaudio'} cache=64MB rc=${rc}`);
+    }
     if (rc < 0) {
       foliaNative.mpvDestroy(h);
       this.handle = null;
+      this.initializedDirectUsb = false;
+      this.initializedFifoPath = '';
+      this.lastDirectConfiguredRateHz = 0;
       this.state.processRunning = false;
       this.state.status = 'error';
       this.state.errorCode = 'MPV_SPAWN_FAILED';
@@ -557,14 +695,17 @@ export class MobileHifiService {
       return false;
     }
 
+    this.initializedDirectUsb = effectiveDirect;
+    this.initializedFifoPath = effectiveDirect ? fifoPath : '';
     this.state.processRunning = true;
-    this.state.currentAo = 'ohaudio';
+    this.state.currentAo = effectiveDirect ? 'usb-direct' : 'ohaudio';
     foliaNative.mpvObserve(h, 1, 'time-pos');
     foliaNative.mpvObserve(h, 2, 'duration');
     foliaNative.mpvObserve(h, 3, 'pause');
     foliaNative.mpvObserve(h, 4, 'eof-reached');
     foliaNative.mpvObserve(h, 5, 'audio-out-params');
     foliaNative.mpvObserve(h, 6, 'audio-params');
+    foliaNative.mpvObserve(h, 7, 'paused-for-cache');
     return true;
   }
 
@@ -640,6 +781,11 @@ export class MobileHifiService {
       }
       if (type === 'playback-restart') {
         this.seekInFlight = false;
+        if (this.initializedDirectUsb) {
+          const outSr = this.state.audioOutParams?.samplerate ?? 0;
+          const inSr = this.state.audioParams?.samplerate ?? 0;
+          this.syncDirectUsbSampleRate(outSr > 0 ? outSr : inSr);
+        }
         this.pushClock('seek');
         return;
       }
@@ -668,6 +814,10 @@ export class MobileHifiService {
           }
         } else if (name === 'eof-reached' && data === true) {
           this.lastLoadReq = null;
+          if (this.initializedDirectUsb && this.usbDac) {
+            this.usbDac.setDirectStreaming(false);
+            this.usbDac.setExclusiveAudioSession(false);
+          }
           if (this.state.durationSec !== null && this.state.durationSec > 0) {
             this.state.positionSec = this.state.durationSec;
           }
@@ -679,9 +829,15 @@ export class MobileHifiService {
           }
         } else if (name === 'audio-params' && data && typeof data === 'object') {
           this.state.audioParams = this.parseAudioParams(data);
+          if (this.initializedDirectUsb && this.state.audioParams.samplerate > 0 && !(this.state.audioOutParams && this.state.audioOutParams.samplerate > 0)) {
+            this.syncDirectUsbSampleRate(this.state.audioParams.samplerate);
+          }
           this.pushState();
         } else if (name === 'audio-out-params' && data && typeof data === 'object') {
           this.state.audioOutParams = this.parseAudioParams(data);
+          if (this.initializedDirectUsb && this.state.audioOutParams.samplerate > 0) {
+            this.syncDirectUsbSampleRate(this.state.audioOutParams.samplerate);
+          }
           this.pushState();
         }
       } else if (type === 'file-loaded') {
@@ -690,12 +846,21 @@ export class MobileHifiService {
         if (this.onDebugLog) {
           this.onDebugLog(`[FoliaHifi] file-loaded track=${this.state.trackKey ?? ''}`);
         }
+        if (this.initializedDirectUsb) {
+          const outSr = this.state.audioOutParams?.samplerate ?? 0;
+          const inSr = this.state.audioParams?.samplerate ?? 0;
+          this.syncDirectUsbSampleRate(outSr > 0 ? outSr : inSr);
+        }
         if (this.pendingSeekSec >= 0 && this.handle) {
           const targetSeek = this.pendingSeekSec;
           this.pendingSeekSec = -1;
           this.seekInFlight = true;
           this.state.positionSec = targetSeek;
-          foliaNative.mpvCommand(this.handle, ['seek', String(targetSeek), 'absolute']);
+          this.unblockFifoIfDirect(true, 260);
+          if (this.initializedDirectUsb && this.usbDac) {
+            this.usbDac.flushDirectPcm();
+          }
+          foliaNative.mpvCommand(this.handle, ['seek', targetSeek.toFixed(3), 'absolute', 'exact']);
         }
         this.pushState();
         this.pushClock('load');
@@ -828,12 +993,19 @@ export class MobileHifiService {
       this.usbDac.setHardwareVolume(pct, cfg.muted);
     }
     if (this.handle) {
-      const effVol = (cfg.forceLiveVolume || this.liveVolumeOverride)
-        ? Math.max(0, Math.min(100, Math.round(this.config.volume ?? 100)))
-        : this.computeEffectiveVolume();
-      foliaNative.mpvSetPropAsync(this.handle, 'volume', String(effVol));
-      foliaNative.mpvSetPropAsync(this.handle, 'mute', this.config.muted ? 'yes' : 'no');
-      foliaNative.mpvSetPropAsync(this.handle, 'replaygain', mapReplayGainToMpv(this.config.replayGainMode));
+      if (this.initializedDirectUsb) {
+        this.unblockFifoIfDirect(false, 180);
+        foliaNative.mpvSetPropAsync(this.handle, 'volume', '100');
+        foliaNative.mpvSetPropAsync(this.handle, 'mute', 'no');
+        foliaNative.mpvSetPropAsync(this.handle, 'replaygain', 'no');
+      } else {
+        const effVol = (cfg.forceLiveVolume || this.liveVolumeOverride)
+          ? Math.max(0, Math.min(100, Math.round(this.config.volume ?? 100)))
+          : this.computeEffectiveVolume();
+        foliaNative.mpvSetPropAsync(this.handle, 'volume', String(effVol));
+        foliaNative.mpvSetPropAsync(this.handle, 'mute', this.config.muted ? 'yes' : 'no');
+        foliaNative.mpvSetPropAsync(this.handle, 'replaygain', mapReplayGainToMpv(this.config.replayGainMode));
+      }
     }
     this.pushState();
   }
@@ -855,6 +1027,49 @@ export class MobileHifiService {
     this.pendingSeekSec = -1;
     this.seekInFlight = false;
     const allowUsbDirect = this.wantsUsbDirect(this.config.audioDevice);
+    if (allowUsbDirect && this.usbDac && this.usbDac.isDirectModeEnabled() && this.usbDac.isDirectUacReady() && req.url) {
+      if (!this.ensureEngine(true) || !this.handle) return false;
+      this.pendingLoads += 1;
+      if (this.onDebugLog) {
+        this.onDebugLog(`[FoliaHifi] starting mpv-sonora-uac track=${req.trackKey} pos=${(req.startSec ?? 0).toFixed(2)}s`);
+      }
+      this.state.currentAo = 'usb-direct';
+      this.state.trackKey = req.trackKey;
+      this.state.songKey = req.songKey ?? req.trackKey;
+      this.state.sourceKind = req.sourceKind ?? 'navidrome';
+      this.state.localSourceKey = req.localSourceKey ?? null;
+      this.state.status = 'loading';
+      this.state.errorCode = null;
+      this.state.positionSec = req.startSec ?? 0;
+      this.state.paused = req.paused === true;
+      this.state.loopFile = req.loopFile === true;
+      this.pushState();
+
+      this.usbDac.setExclusiveAudioSession(true);
+      this.unblockFifoIfDirect(true, 320);
+      this.usbDac.flushDirectPcm();
+      this.usbDac.setDirectStreaming(req.paused !== true);
+
+      const pairs: string[] = [];
+      if (req.headers) {
+        const keys = Object.keys(req.headers);
+        for (let i = 0; i < keys.length; i++) {
+          pairs.push(`${keys[i]}: ${req.headers[keys[i]]}`);
+        }
+      }
+      foliaNative.mpvSetPropAsync(this.handle, 'audio-samplerate', '0');
+      foliaNative.mpvSetPropAsync(this.handle, 'volume', '100');
+      foliaNative.mpvSetPropAsync(this.handle, 'mute', 'no');
+      foliaNative.mpvSetPropStringList(this.handle, 'http-header-fields', pairs);
+      foliaNative.mpvSetPropAsync(this.handle, 'loop-file', req.loopFile ? 'inf' : 'no');
+      foliaNative.mpvSetPropAsync(this.handle, 'pause', req.paused ? 'yes' : 'no');
+      if (req.startSec && req.startSec > 0.2) {
+        foliaNative.mpvCommand(this.handle, ['loadfile', req.url, 'replace', '-1', `start=${req.startSec}`]);
+      } else {
+        foliaNative.mpvCommand(this.handle, ['loadfile', req.url, 'replace']);
+      }
+      return true;
+    }
     if (allowUsbDirect && this.usbDac && this.usbDac.isDirectModeEnabled() && this.usbDac.isOpen() && req.url) {
       if (this.handle) {
         foliaNative.mpvCommand(this.handle, ['stop']);
@@ -905,7 +1120,7 @@ export class MobileHifiService {
   }
 
   private loadMpvFallback(req: MobileHifiLoadReq): boolean {
-    if (!this.ensureEngine() || !this.handle) return false;
+    if (!this.ensureEngine(false) || !this.handle) return false;
     this.pendingLoads += 1;
     if (this.onDebugLog) {
       this.onDebugLog(`[FoliaHifi] starting ohaudio/mpv track=${req.trackKey} pos=${(req.startSec ?? 0).toFixed(2)}s`);
@@ -971,6 +1186,11 @@ export class MobileHifiService {
     if (this.handle) {
       this.state.paused = false;
       this.state.status = 'playing';
+      if (this.initializedDirectUsb && this.usbDac) {
+        this.usbDac.setExclusiveAudioSession(true);
+        this.unblockFifoIfDirect(false, 220);
+        this.usbDac.setDirectStreaming(true);
+      }
       foliaNative.mpvSetPropAsync(this.handle, 'pause', 'no');
       this.pushState();
       this.pushClock('resume');
@@ -990,7 +1210,14 @@ export class MobileHifiService {
     if (this.handle) {
       this.state.paused = true;
       if (this.state.status === 'playing') this.state.status = 'paused';
+      if (this.initializedDirectUsb && this.usbDac) {
+        this.unblockFifoIfDirect(false, 250);
+        this.usbDac.setDirectStreaming(false);
+      }
       foliaNative.mpvSetPropAsync(this.handle, 'pause', 'yes');
+      if (this.initializedDirectUsb && this.usbDac) {
+        this.usbDac.setExclusiveAudioSession(false);
+      }
       this.pushState();
       this.pushClock('pause');
     }
@@ -1011,7 +1238,13 @@ export class MobileHifiService {
         this.pendingSeekSec = safe;
       } else {
         this.seekInFlight = true;
-        foliaNative.mpvCommand(this.handle, ['seek', String(safe), 'absolute']);
+        if (this.initializedDirectUsb && this.usbDac) {
+          this.unblockFifoIfDirect(true, 260);
+          this.usbDac.flushDirectPcm();
+          foliaNative.mpvCommand(this.handle, ['seek', safe.toFixed(3), 'absolute', 'exact']);
+        } else {
+          foliaNative.mpvCommand(this.handle, ['seek', String(safe), 'absolute']);
+        }
       }
       this.pushClock('seek');
     }
@@ -1030,6 +1263,12 @@ export class MobileHifiService {
       this.directActive = false;
       this.stopDirectPoll();
     }
+    if (this.initializedDirectUsb && this.usbDac) {
+      this.unblockFifoIfDirect(true, 350);
+      this.usbDac.setDirectStreaming(false);
+      this.usbDac.flushDirectPcm();
+      this.usbDac.setExclusiveAudioSession(false);
+    }
     if (this.handle) {
       foliaNative.mpvCommand(this.handle, ['stop']);
     }
@@ -1045,10 +1284,12 @@ export class MobileHifiService {
   preloadNext(req: MobileHifiLoadReq): boolean {
     if (this.directActive || !this.handle || !req.url) return false;
     if (this.nextReq) {
+      this.unblockFifoIfDirect(false, 180);
       foliaNative.mpvCommand(this.handle, ['playlist-clear']);
       this.nextReq = null;
       this.state.next = null;
     }
+    this.unblockFifoIfDirect(false, 180);
     const rc: number = foliaNative.mpvCommand(this.handle, ['loadfile', req.url, 'append']);
     if (rc < 0) return false;
     this.nextReq = req;
@@ -1079,6 +1320,7 @@ export class MobileHifiService {
       this.usbDac.directSetLoop(loop);
     }
     if (this.handle) {
+      this.unblockFifoIfDirect(false, 180);
       foliaNative.mpvSetPropAsync(this.handle, 'loop-file', loop ? 'inf' : 'no');
     }
     this.pushState();
@@ -1108,10 +1350,18 @@ export class MobileHifiService {
       this.usbDac.directStop();
       this.directActive = false;
     }
+    if (this.initializedDirectUsb && this.usbDac) {
+      this.usbDac.setDirectStreaming(false);
+      this.usbDac.unblockDirectFifo(true, 400);
+      this.usbDac.setExclusiveAudioSession(false);
+    }
     if (this.handle) {
       foliaNative.mpvDestroy(this.handle);
       this.handle = null;
     }
+    this.initializedDirectUsb = false;
+    this.initializedFifoPath = '';
+    this.lastDirectConfiguredRateHz = 0;
     this.state.processRunning = false;
     this.state.status = 'stopped';
   }

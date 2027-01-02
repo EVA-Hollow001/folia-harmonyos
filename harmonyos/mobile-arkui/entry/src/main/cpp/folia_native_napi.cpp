@@ -31,6 +31,7 @@
 #define LOG_TAG "FoliaNative"
 
 void RegisterUsbDacExports(napi_env env, napi_value exports);
+void RegisterSonoraUacExports(napi_env env, napi_value exports);
 
 // Export exact ABI-compatible implementations of std::__n1::__from_chars_floating_point<float/double>
 // required by prebuilt libmpv.so (verified against libmpv_napi.so ARM64 indirect return via x8:
@@ -810,6 +811,7 @@ static napi_value Init(napi_env env, napi_value exports) {
     };
     napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
     RegisterUsbDacExports(env, exports);
+    RegisterSonoraUacExports(env, exports);
     return exports;
 }
 EXTERN_C_END
