@@ -17,6 +17,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <sys/ioctl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -500,6 +501,17 @@ struct DirectState {
     uint8_t outBits = 16;
     uint8_t activeAlt = 0;
     double duration = 0.0;
+    std::string altSummary;
+    int usbSpeed = -1;
+    bool isHighSpeed = false;
+    uint32_t pktsPerSec = 0;
+    uint8_t outEp = 0;
+    uint8_t outInterval = 0;
+    uint16_t outMaxPacket = 0;
+    uint8_t fbEp = 0;
+    uint8_t subslotSize = 0;
+    uint8_t bitResolution = 0;
+    uint32_t bmFormats = 0;
 
     std::atomic<bool> stop{false};
     std::atomic<bool> paused{false};
@@ -509,6 +521,19 @@ struct DirectState {
     std::atomic<int64_t> seekTargetUs{0};
     std::atomic<uint64_t> framesSent{0};
     std::atomic<uint64_t> isoPacketsSent{0};
+    std::atomic<uint64_t> isoUrbsCompleted{0};
+    std::atomic<uint64_t> isoUrbErrCount{0};
+    std::atomic<uint64_t> isoPktOkCount{0};
+    std::atomic<uint64_t> isoPktErrCount{0};
+    std::atomic<int> lastIsoUrbStatus{0};
+    std::atomic<int> lastIsoPktStatus{0};
+    std::atomic<uint32_t> lastIsoActualLen{0};
+    std::atomic<uint32_t> lastIsoReqLen{0};
+    std::atomic<uint32_t> fbErrCount{0};
+    std::atomic<int> lastFbStatus{0};
+    std::atomic<uint64_t> zeroFillPkts{0};
+    std::atomic<uint64_t> decFramesDecoded{0};
+    std::atomic<uint32_t> pcmPeakAbs{0};
     std::atomic<uint64_t> underruns{0};
     std::atomic<double> fbRateHz{0.0};
     std::atomic<uint32_t> fbPackets{0};
@@ -541,11 +566,35 @@ void ResetDirectMetaLocked() {
     g_direct.outBits = 16;
     g_direct.activeAlt = 0;
     g_direct.duration = 0.0;
+    g_direct.altSummary.clear();
+    g_direct.usbSpeed = -1;
+    g_direct.isHighSpeed = false;
+    g_direct.pktsPerSec = 0;
+    g_direct.outEp = 0;
+    g_direct.outInterval = 0;
+    g_direct.outMaxPacket = 0;
+    g_direct.fbEp = 0;
+    g_direct.subslotSize = 0;
+    g_direct.bitResolution = 0;
+    g_direct.bmFormats = 0;
     g_direct.paused.store(false);
     g_direct.eofReached.store(false);
     g_direct.seekPending.store(false);
     g_direct.framesSent.store(0);
     g_direct.isoPacketsSent.store(0);
+    g_direct.isoUrbsCompleted.store(0);
+    g_direct.isoUrbErrCount.store(0);
+    g_direct.isoPktOkCount.store(0);
+    g_direct.isoPktErrCount.store(0);
+    g_direct.lastIsoUrbStatus.store(0);
+    g_direct.lastIsoPktStatus.store(0);
+    g_direct.lastIsoActualLen.store(0);
+    g_direct.lastIsoReqLen.store(0);
+    g_direct.fbErrCount.store(0);
+    g_direct.lastFbStatus.store(0);
+    g_direct.zeroFillPkts.store(0);
+    g_direct.decFramesDecoded.store(0);
+    g_direct.pcmPeakAbs.store(0);
     g_direct.underruns.store(0);
     g_direct.fbRateHz.store(0.0);
     g_direct.fbPackets.store(0);
@@ -1924,11 +1973,11 @@ bool DetectUsbHighSpeed(int fd, int uacVersion, const AltSettingInfo& a, uint32_
     return uacVersion == 2 && a.outInterval >= 1 && a.outInterval <= 4;
 }
 
-const AltSettingInfo* SelectBestPcmAlt(const std::vector<AltSettingInfo>& alts, int uacVersion, uint8_t channels, uint8_t desiredBits, uint32_t sampleRate = 0, int fd = -1) {
+const AltSettingInfo* SelectBestPcmAlt(const std::vector<AltSettingInfo>& alts, int uacVersion, uint8_t channels, uint8_t desiredBits, uint32_t sampleRate = 0, int fd = -1, uint16_t vendorId = 0) {
     auto isPcmAlt = [&](const AltSettingInfo& a) -> bool {
         if (a.outEp == 0 || a.formatType != 1) return false;
         if (uacVersion == 2) {
-            return (a.bmFormats & 0x01u) != 0;
+            return (a.bmFormats & 0x01u) != 0 && (a.bmFormats & 0x80000000u) == 0;
         }
         return a.bmFormats == 0 || a.bmFormats == 1;
     };
@@ -1937,6 +1986,17 @@ const AltSettingInfo* SelectBestPcmAlt(const std::vector<AltSettingInfo>& alts, 
     for (const auto& a : alts) {
         if (!isPcmAlt(a)) continue;
         if (a.subslotSize < 2 || a.subslotSize > 4) continue;
+        // Comtrue CT7601 (0x2fc6, e.g. Luxury & Precision W2) exposes Native DSD RAW on alt >= 3 (4B/32b).
+        if (vendorId == 0x2fc6 && a.altSetting >= 3 && a.subslotSize == 4 && a.bitResolution == 32) {
+            bool hasLowerPcm = false;
+            for (const auto& b : alts) {
+                if (b.ifaceId == a.ifaceId && b.altSetting < a.altSetting && b.subslotSize >= 3 && isPcmAlt(b)) {
+                    hasLowerPcm = true;
+                    break;
+                }
+            }
+            if (hasLowerPcm) continue;
+        }
         if (uacVersion != 2 && sampleRate > 0 && !a.uac1Rates.empty()) {
             bool supportsRate = false;
             for (uint32_t r : a.uac1Rates) {
@@ -1963,6 +2023,7 @@ const AltSettingInfo* SelectBestPcmAlt(const std::vector<AltSettingInfo>& alts, 
         else if (effBits > desiredBits) score += 200 - static_cast<int>(effBits - desiredBits);
         else score -= static_cast<int>(desiredBits - effBits) * 5;
         if (a.subslotSize * 8 == desiredBits) score += 20;
+        score -= static_cast<int>(a.altSetting) * 2;
         if (score > bestScore) {
             bestScore = score;
             best = &a;
@@ -1997,6 +2058,10 @@ bool ApplyHwVolumeLocked(int percent, bool hasMutedArg, bool muted, int& rcMaste
             if (errnoMuteOut == ETIMEDOUT) {
                 return false;
             }
+        }
+        if (!m) {
+            UsbControl(g_st.fd, 0x21, 0x01, 0x0101, wIndex, &muteByte, 1, 80);
+            UsbControl(g_st.fd, 0x21, 0x01, 0x0102, wIndex, &muteByte, 1, 80);
         }
         return true;
     };
@@ -2225,6 +2290,10 @@ bool ApplyHwVolumeUnlocked(const HwVolSnapshot& snap, int percent, bool hasMuted
         if (rcMuteOut < 0) {
             errnoMuteOut = errno;
             return false;
+        }
+        if (!m) {
+            UsbControl(snap.fd, 0x21, 0x01, 0x0101, wIndex, &muteByte, 1, 80);
+            UsbControl(snap.fd, 0x21, 0x01, 0x0102, wIndex, &muteByte, 1, 80);
         }
         return true;
     };
@@ -2721,7 +2790,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
     uint8_t desiredBits = static_cast<uint8_t>(std::min(32, std::max(16, (bitsRaw <= 16 ? 16 : (bitsRaw <= 24 ? 24 : 32)))));
     if (inFmt == 3 || inFmt == 8 || inFmt == 4 || inFmt == 9) desiredBits = 32;
 
-    const AltSettingInfo* best = SelectBestPcmAlt(altSettingsSnap, uacVer, static_cast<uint8_t>(inCh), desiredBits, static_cast<uint32_t>(inSr), fd);
+    const AltSettingInfo* best = SelectBestPcmAlt(altSettingsSnap, uacVer, static_cast<uint8_t>(inCh), desiredBits, static_cast<uint32_t>(inSr), fd, snapVendorId);
     if (!best) {
         setDiagForMe("failed", "no valid PCM AudioStreaming altSetting found (DSD filtered)");
         cleanupFf();
@@ -2729,6 +2798,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
         return;
     }
     chosen = *best;
+    const bool isComtrue = (snapVendorId == 0x2fc6);
 
     g_st.directAudioBusy.store(true);
     bool acAlreadyOwned = g_st.acClaimed.load();
@@ -2781,6 +2851,12 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
     }
 
     {
+        struct usbdevfs_setinterface si0;
+        si0.interface = static_cast<unsigned int>(chosen.ifaceId);
+        si0.altsetting = 0;
+        ioctl(fd, USBDEVFS_SETINTERFACE, &si0);
+        usleep(isComtrue ? 20000 : 10000);
+
         struct usbdevfs_setinterface si;
         si.interface = static_cast<unsigned int>(chosen.ifaceId);
         si.altsetting = static_cast<unsigned int>(chosen.altSetting);
@@ -2797,6 +2873,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
             maybeRestartHid();
             return;
         }
+        usleep(isComtrue ? 20000 : 10000);
     }
     {
         std::lock_guard<std::mutex> lk(g_st.mu);
@@ -2813,6 +2890,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
         };
         uint16_t wIndex = static_cast<uint16_t>((clockId << 8) | (acIface & 0xFF));
         int sRc = UsbControl(fd, 0x21, 0x01, 0x0100, wIndex, rateBytes, 4, 200);
+        usleep(isComtrue ? 20000 : 5000);
         uint8_t rb[4] = {0};
         int gRc = UsbControl(fd, 0xA1, 0x01, 0x0100, wIndex, rb, 4, 200);
         if (gRc >= 4) {
@@ -2870,11 +2948,13 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
     int qRangeRc = -999, qCurRc = -999;
     if (featureUnitId != 0 && acIface >= 0) {
         uint16_t fuIdx = static_cast<uint16_t>((featureUnitId << 8) | (acIface & 0xFF));
+        const useconds_t ctlDelayUs = isComtrue ? 5000 : 1000;
         if (uacVer == 2) {
             uint8_t rbuf[16] = {0};
             int rrc = UsbControl(fd, 0xA1, 0x02, 0x0200, fuIdx, rbuf, sizeof(rbuf), 100);
             int rErr = (rrc < 0) ? errno : 0;
             if (rrc < 8 && rErr == EPIPE) {
+                usleep(ctlDelayUs);
                 rrc = UsbControl(fd, 0xA1, 0x02, 0x0201, fuIdx, rbuf, sizeof(rbuf), 100);
             }
             qRangeRc = rrc;
@@ -2884,27 +2964,34 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
                 int16_t rs = static_cast<int16_t>(rbuf[6] | (rbuf[7] << 8));
                 if (mx > mn && rs > 0) { qMin = mn; qMax = mx; qRes = rs; }
             }
+            usleep(ctlDelayUs);
             uint8_t cbuf[2] = {0};
             int crc = UsbControl(fd, 0xA1, 0x01, 0x0200, fuIdx, cbuf, 2, 100);
             int cErr = (crc < 0) ? errno : 0;
             if (crc < 2 && cErr == EPIPE) {
+                usleep(ctlDelayUs);
                 crc = UsbControl(fd, 0xA1, 0x01, 0x0201, fuIdx, cbuf, 2, 100);
             }
             qCurRc = crc;
             if (crc >= 2) qCur = static_cast<int16_t>(cbuf[0] | (cbuf[1] << 8));
+            usleep(ctlDelayUs);
         } else {
             uint8_t b[2] = {0};
             int rMn = UsbControl(fd, 0xA1, 0x82, 0x0200, fuIdx, b, 2, 100);
             int16_t mn = static_cast<int16_t>(b[0] | (b[1] << 8));
+            usleep(ctlDelayUs);
             int rMx = UsbControl(fd, 0xA1, 0x83, 0x0200, fuIdx, b, 2, 100);
             int16_t mx = static_cast<int16_t>(b[0] | (b[1] << 8));
+            usleep(ctlDelayUs);
             int rRs = UsbControl(fd, 0xA1, 0x84, 0x0200, fuIdx, b, 2, 100);
             int16_t rs = static_cast<int16_t>(b[0] | (b[1] << 8));
             qRangeRc = (rMn >= 2 && rMx >= 2 && rRs >= 2) ? 6 : -1;
             if (qRangeRc > 0 && mx > mn && rs > 0) { qMin = mn; qMax = mx; qRes = rs; }
+            usleep(ctlDelayUs);
             int crc = UsbControl(fd, 0xA1, 0x81, 0x0200, fuIdx, b, 2, 100);
             qCurRc = crc;
             if (crc >= 2) qCur = static_cast<int16_t>(b[0] | (b[1] << 8));
+            usleep(ctlDelayUs);
         }
         {
             std::lock_guard<std::mutex> lk(g_st.mu);
@@ -2927,6 +3014,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
             uint8_t muteByte = shouldMute ? 1 : 0;
             if (shouldMute) {
                 UsbControl(fd, 0x21, 0x01, 0x0100, fuIdx, &muteByte, 1, 80);
+                usleep(ctlDelayUs);
             }
             int16_t dbVal = (snapVendorId == 0x2fc6 || qMin < 0) ? qMin : static_cast<int16_t>(0x8000);
             if (pct > 0 && qMax > qMin) {
@@ -2944,14 +3032,19 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
             int mErr = (rM < 0) ? errno : 0;
             int rL = -1, rR = -1;
             if (rM >= 0 || mErr == EPIPE) {
+                usleep(ctlDelayUs);
                 rL = UsbControl(fd, 0x21, 0x01, 0x0201, fuIdx, vbuf, 2, 80);
                 int lErr = (rL < 0) ? errno : 0;
                 if (rL >= 0 || lErr == EPIPE) {
+                    usleep(ctlDelayUs);
                     rR = UsbControl(fd, 0x21, 0x01, 0x0202, fuIdx, vbuf, 2, 80);
                 }
             }
             if (!shouldMute) {
+                usleep(ctlDelayUs);
                 UsbControl(fd, 0x21, 0x01, 0x0100, fuIdx, &muteByte, 1, 80);
+                UsbControl(fd, 0x21, 0x01, 0x0101, fuIdx, &muteByte, 1, 80);
+                UsbControl(fd, 0x21, 0x01, 0x0102, fuIdx, &muteByte, 1, 80);
             }
             if (rM >= 0 || rL >= 0 || rR >= 0) {
                 g_st.volCurDb.store(dbVal);
@@ -2971,6 +3064,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
 
     // Determine exact packet rate via USBDEVFS_GET_SPEED (avoid FS UAC2 8x slow-motion)
     {
+        int rawUsbSpeed = (fd >= 0) ? ioctl(fd, USBDEVFS_GET_SPEED, nullptr) : -1;
         bool isHighSpeed = DetectUsbHighSpeed(fd, uacVer, chosen, static_cast<uint32_t>(inSr));
         const uint8_t safeInterval = static_cast<uint8_t>(std::max<int>(1, std::min<int>(4, chosen.outInterval)));
         const uint32_t pktsPerSec = isHighSpeed ? (8000u >> (safeInterval - 1)) : 1000u;
@@ -2978,6 +3072,20 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
         const uint8_t subslot = chosen.subslotSize;
         const size_t frameBytes = static_cast<size_t>(outCh) * subslot;
         const char* outFmtName = (subslot == 4) ? "s32" : ((subslot == 3) ? "s24" : "s16");
+
+        std::ostringstream altSum;
+        for (size_t i = 0; i < altSettingsSnap.size(); i++) {
+            const auto& a = altSettingsSnap[i];
+            if (i > 0) altSum << ';';
+            altSum << 'i' << static_cast<int>(a.ifaceId)
+                   << 'a' << static_cast<int>(a.altSetting)
+                   << ':' << static_cast<int>(a.subslotSize) << "B/"
+                   << static_cast<int>(a.bitResolution) << "b/bm="
+                   << std::hex << a.bmFormats << "/ep=" << static_cast<int>(a.outEp)
+                   << std::dec << "/mp=" << static_cast<int>(a.outMaxPacket)
+                   << "/iv=" << static_cast<int>(a.outInterval)
+                   << "/fb=" << std::hex << static_cast<int>(a.fbEp) << std::dec;
+        }
 
         // Update metadata for JS polling
         {
@@ -2992,6 +3100,17 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
             g_direct.outBits = static_cast<uint8_t>(subslot * 8);
             g_direct.activeAlt = chosen.altSetting;
             g_direct.duration = durSec;
+            g_direct.altSummary = altSum.str();
+            g_direct.usbSpeed = rawUsbSpeed;
+            g_direct.isHighSpeed = isHighSpeed;
+            g_direct.pktsPerSec = pktsPerSec;
+            g_direct.outEp = chosen.outEp;
+            g_direct.outInterval = chosen.outInterval;
+            g_direct.outMaxPacket = chosen.outMaxPacket;
+            g_direct.fbEp = chosen.fbEp;
+            g_direct.subslotSize = chosen.subslotSize;
+            g_direct.bitResolution = chosen.bitResolution;
+            g_direct.bmFormats = chosen.bmFormats;
             g_direct.fbRateHz.store(static_cast<double>(lockedSr));
             g_direct.framesSent.store(static_cast<uint64_t>(std::max(0.0, startSec) * lockedSr));
         }
@@ -3011,10 +3130,45 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
             return;
         }
 
+        // Raise ISO thread priority ahead of UI/compositor jitter
+        setpriority(PRIO_PROCESS, 0, -16);
+
         // 3) Launch FFmpeg decode thread (writes lossless PCM into ring buffer)
         std::atomic<bool> decStop{false};
         std::atomic<bool> decFailed{false};
+        auto recordPcmStats = [&](const std::vector<uint8_t>& buf) {
+            if (buf.empty() || frameBytes == 0 || g_direct.generation.load() != myGen) return;
+            g_direct.decFramesDecoded.fetch_add(static_cast<uint64_t>(buf.size() / frameBytes));
+            uint32_t localPeak = 0;
+            const size_t step = static_cast<size_t>(subslot) * 8;
+            for (size_t off = 0; off + subslot <= buf.size(); off += step) {
+                int64_t sv = 0;
+                if (subslot == 4) {
+                    uint32_t u = static_cast<uint32_t>(buf[off])
+                        | (static_cast<uint32_t>(buf[off + 1]) << 8)
+                        | (static_cast<uint32_t>(buf[off + 2]) << 16)
+                        | (static_cast<uint32_t>(buf[off + 3]) << 24);
+                    sv = static_cast<int32_t>(u);
+                } else if (subslot == 3) {
+                    uint32_t u = (static_cast<uint32_t>(buf[off]) << 8)
+                        | (static_cast<uint32_t>(buf[off + 1]) << 16)
+                        | (static_cast<uint32_t>(buf[off + 2]) << 24);
+                    sv = static_cast<int32_t>(u);
+                } else {
+                    uint16_t u = static_cast<uint16_t>(buf[off]) | (static_cast<uint16_t>(buf[off + 1]) << 8);
+                    sv = static_cast<int16_t>(u);
+                }
+                if (sv < 0) sv = -sv;
+                uint32_t av = static_cast<uint32_t>(sv > 0xFFFFFFFFLL ? 0xFFFFFFFFLL : sv);
+                if (av > localPeak) localPeak = av;
+            }
+            uint32_t curPeak = g_direct.pcmPeakAbs.load();
+            while (localPeak > curPeak && !g_direct.pcmPeakAbs.compare_exchange_weak(curPeak, localPeak)) {
+                // retry
+            }
+        };
         std::thread decThread([&] {
+            setpriority(PRIO_PROCESS, 0, -8);
             std::vector<uint8_t> packBuf;
             bool readEof = false;
             int consecReadErr = 0;
@@ -3065,6 +3219,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
                             PackFrameToPcm(frame, subslot, outCh, packBuf);
                             g_ff.av_frame_unref(frame);
                             if (!packBuf.empty()) {
+                                recordPcmStats(packBuf);
                                 g_direct.ring.WriteBlocking(packBuf.data(), packBuf.size(), decStop, g_direct.seekPending);
                             }
                         }
@@ -3093,6 +3248,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
                             PackFrameToPcm(frame, subslot, outCh, packBuf);
                             g_ff.av_frame_unref(frame);
                             if (!packBuf.empty()) {
+                                recordPcmStats(packBuf);
                                 if (!g_direct.ring.WriteBlocking(packBuf.data(), packBuf.size(), decStop, g_direct.seekPending)) {
                                     break;
                                 }
@@ -3120,9 +3276,9 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
             return;
         }
 
-        // 4) Prepare heap-allocated URBs: ISO OUT (8x8 pkts) + ISO FB (2) + HID IN (1)
-        const int kNumIsoUrbs = 8;
-        const int kPktsPerUrb = 8;
+        // 4) Prepare heap-allocated URBs: ISO OUT (12 x 32/16/8 pkts) + ISO FB (2) + HID IN (1)
+        const int kPktsPerUrb = (pktsPerSec >= 4000) ? 32 : ((pktsPerSec >= 2000) ? 16 : 8);
+        const int kNumIsoUrbs = 12;
         const uint32_t maxFramesPerPkt = std::max<uint32_t>(1, (lockedSr / pktsPerSec) + 4);
         const size_t maxBytesPerPkt = std::max<size_t>(static_cast<size_t>(maxFramesPerPkt) * frameBytes, chosen.outMaxPacket > 0 ? chosen.outMaxPacket : frameBytes);
         const size_t isoUrbStructSz = sizeof(struct usbdevfs_urb) + sizeof(struct usbdevfs_iso_packet_desc) * kPktsPerUrb;
@@ -3213,6 +3369,8 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
                     if (got > 0) {
                         anyAudioBytes = true;
                         ringDrainedAtEof = false;
+                    } else if (g_direct.generation.load() == myGen) {
+                        g_direct.zeroFillPkts.fetch_add(1);
                     }
                     if (got < pktBytes) {
                         memset(dst + got, 0, pktBytes - got);
@@ -3300,6 +3458,8 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
         }
 
         bool fdGone = false;
+        int fbConsecErr = 0;
+        bool fbDisabled = false;
         int hidRetryCount = 0;
         auto lastHidRetryAt = std::chrono::steady_clock::now();
         while (submittedAny && !aborted()) {
@@ -3356,14 +3516,28 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
                 if (hitFb) {
                     hitFb->inFlight = false;
                     int act = rUrb->iso_frame_desc[0].actual_length;
-                    if (rUrb->status == 0 && rUrb->iso_frame_desc[0].status == 0 && act >= 3) {
+                    int fbPktSt = rUrb->iso_frame_desc[0].status;
+                    if (rUrb->status != 0 || fbPktSt != 0) {
+                        fbConsecErr++;
+                        if (g_direct.generation.load() == myGen) {
+                            g_direct.fbErrCount.fetch_add(1);
+                            g_direct.lastFbStatus.store(rUrb->status != 0 ? rUrb->status : fbPktSt);
+                        }
+                        if (fbConsecErr >= 16) fbDisabled = true;
+                    } else if (act >= 3) {
+                        fbConsecErr = 0;
                         double candHz = 0.0;
                         if (act >= 4) {
                             uint32_t raw = static_cast<uint32_t>(hitFb->buf[0])
                                 | (static_cast<uint32_t>(hitFb->buf[1]) << 8)
                                 | (static_cast<uint32_t>(hitFb->buf[2]) << 16)
                                 | (static_cast<uint32_t>(hitFb->buf[3]) << 24);
-                            candHz = (static_cast<double>(raw) / 65536.0) * (isHighSpeed ? 8000.0 : 1000.0);
+                            if (isHighSpeed) {
+                                candHz = (static_cast<double>(raw) / 65536.0) * 8000.0;
+                            }
+                            if (candHz < srMinClamp || candHz > srMaxClamp) {
+                                candHz = (static_cast<double>(raw) / 65536.0) * static_cast<double>(pktsPerSec);
+                            }
                             if (candHz < srMinClamp || candHz > srMaxClamp) {
                                 double alt1014 = (static_cast<double>(raw & 0xFFFFFFu) / 16384.0) * 1000.0;
                                 if (alt1014 >= srMinClamp && alt1014 <= srMaxClamp) candHz = alt1014;
@@ -3379,7 +3553,7 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
                             g_direct.fbPackets.fetch_add(1);
                         }
                     }
-                    if (!aborted()) submitFb(hitFb);
+                    if (!aborted() && !fbDisabled) submitFb(hitFb);
                     continue;
                 }
 
@@ -3389,6 +3563,24 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
                 }
                 if (hitIso) {
                     hitIso->inFlight = false;
+                    if (g_direct.generation.load() == myGen) {
+                        g_direct.isoUrbsCompleted.fetch_add(1);
+                        g_direct.lastIsoUrbStatus.store(rUrb->status);
+                        if (rUrb->status != 0) {
+                            g_direct.isoUrbErrCount.fetch_add(1);
+                        }
+                        for (int p = 0; p < rUrb->number_of_packets; p++) {
+                            const auto& pd = rUrb->iso_frame_desc[p];
+                            g_direct.lastIsoActualLen.store(pd.actual_length);
+                            g_direct.lastIsoReqLen.store(pd.length);
+                            if (pd.status == 0) {
+                                g_direct.isoPktOkCount.fetch_add(1);
+                            } else {
+                                g_direct.isoPktErrCount.fetch_add(1);
+                                g_direct.lastIsoPktStatus.store(pd.status);
+                            }
+                        }
+                    }
                     if (hitIso->hasAudioData && tailAudioInFlight > 0) tailAudioInFlight--;
                     if (ringDrainedAtEof && tailAudioInFlight == 0 && g_direct.ring.IsEofAndEmpty() && g_direct.generation.load() == myGen) {
                         if (decFailed.load()) {
@@ -4467,7 +4659,7 @@ napi_value StartPcmIsoStream(napi_env env, napi_callback_info info) {
     }
     StopIsoLocked();
 
-    const AltSettingInfo* best = SelectBestPcmAlt(g_st.altSettings, g_st.uacVersion, static_cast<uint8_t>(ch), static_cast<uint8_t>(bits));
+    const AltSettingInfo* best = SelectBestPcmAlt(g_st.altSettings, g_st.uacVersion, static_cast<uint8_t>(ch), static_cast<uint8_t>(bits), static_cast<uint32_t>(sr), g_st.fd, g_st.vendorId);
     if (!best) {
         return MakeString(env, "{\"ok\":false,\"stage\":\"no_altsetting\",\"error\":\"no valid PCM AudioStreaming altSetting found (DSD filtered)\"}");
     }
@@ -4832,9 +5024,33 @@ napi_value GetDirectStatus(napi_env env, napi_callback_info) {
       << ",\"outFormat\":\"" << EscapeJson(g_direct.outFormat) << "\""
       << ",\"outBits\":" << static_cast<int>(g_direct.outBits)
       << ",\"activeAlt\":" << static_cast<int>(g_direct.activeAlt)
+      << ",\"usbSpeed\":" << g_direct.usbSpeed
+      << ",\"isHighSpeed\":" << (g_direct.isHighSpeed ? "true" : "false")
+      << ",\"pktsPerSec\":" << g_direct.pktsPerSec
+      << ",\"outEp\":" << static_cast<int>(g_direct.outEp)
+      << ",\"outInterval\":" << static_cast<int>(g_direct.outInterval)
+      << ",\"outMaxPacket\":" << static_cast<int>(g_direct.outMaxPacket)
+      << ",\"fbEp\":" << static_cast<int>(g_direct.fbEp)
+      << ",\"subslotSize\":" << static_cast<int>(g_direct.subslotSize)
+      << ",\"bitResolution\":" << static_cast<int>(g_direct.bitResolution)
+      << ",\"bmFormats\":" << g_direct.bmFormats
+      << ",\"altSummary\":\"" << EscapeJson(g_direct.altSummary) << "\""
       << ",\"fbRateHz\":" << g_direct.fbRateHz.load()
       << ",\"fbPackets\":" << g_direct.fbPackets.load()
+      << ",\"fbErrCount\":" << g_direct.fbErrCount.load()
+      << ",\"lastFbStatus\":" << g_direct.lastFbStatus.load()
       << ",\"isoPacketsSent\":" << g_direct.isoPacketsSent.load()
+      << ",\"isoUrbsCompleted\":" << g_direct.isoUrbsCompleted.load()
+      << ",\"isoUrbErrCount\":" << g_direct.isoUrbErrCount.load()
+      << ",\"isoPktOkCount\":" << g_direct.isoPktOkCount.load()
+      << ",\"isoPktErrCount\":" << g_direct.isoPktErrCount.load()
+      << ",\"lastIsoUrbStatus\":" << g_direct.lastIsoUrbStatus.load()
+      << ",\"lastIsoPktStatus\":" << g_direct.lastIsoPktStatus.load()
+      << ",\"lastIsoActualLen\":" << g_direct.lastIsoActualLen.load()
+      << ",\"lastIsoReqLen\":" << g_direct.lastIsoReqLen.load()
+      << ",\"zeroFillPkts\":" << g_direct.zeroFillPkts.load()
+      << ",\"decFramesDecoded\":" << g_direct.decFramesDecoded.load()
+      << ",\"pcmPeakAbs\":" << g_direct.pcmPeakAbs.load()
       << ",\"underruns\":" << g_direct.underruns.load()
       << ",\"hwVolumeDb\":" << (curRc >= 0 ? std::to_string(static_cast<double>(curDb) / 256.0) : "null")
       << ",\"acClaimed\":" << (acClaimed ? "true" : "false")

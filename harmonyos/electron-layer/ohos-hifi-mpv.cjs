@@ -803,6 +803,8 @@ function ohosSpawnMpv(cmd, args, opts) {
 
     const startDirectPolling = (usbDac, myEntryId, devLabel) => {
       stopDirectTimers();
+      let directStatsTicks = 0;
+      let directErrLogged = false;
       directStartTimer = setTimeout(() => {
         if (directStarting && !directStartedSent) {
           const st = usbDac.getDirectStatus();
@@ -832,7 +834,7 @@ function ohosSpawnMpv(cmd, args, opts) {
           directStarting = false;
           directActive = true;
           if (directStartTimer) { clearTimeout(directStartTimer); directStartTimer = null; }
-          log(`USB UAC2 bit-perfect PLAYING: ${st.codec} ${st.inSampleRate}Hz/${st.inBits}b -> DAC locked ${st.lockedSampleRate}Hz/${st.outBits}b (alt=${st.activeAlt} fb=${Number(st.fbRateHz).toFixed(1)}Hz)`);
+          log(`USB UAC2 bit-perfect PLAYING: ${st.codec} ${st.inSampleRate}Hz/${st.inBits}b -> DAC locked ${st.lockedSampleRate}Hz/${st.outBits}b (alt=${st.activeAlt} sub=${st.subslotSize || 0}B/${st.bitResolution || 0}b bm=0x${Number(st.bmFormats || 0).toString(16)} ep=0x${Number(st.outEp || 0).toString(16)} mp=${st.outMaxPacket || 0} iv=${st.outInterval || 0} spd=${st.usbSpeed ?? -1} hs=${Boolean(st.isHighSpeed)} pps=${st.pktsPerSec || 0} fbEp=0x${Number(st.fbEp || 0).toString(16)} fb=${Number(st.fbRateHz).toFixed(1)}Hz) alts=[${st.altSummary || ''}]`);
           socket.pushFromMpv(JSON.stringify({ event: 'start-file', playlist_entry_id: myEntryId }));
           socket.pushFromMpv(JSON.stringify({ event: 'file-loaded' }));
           const chLayout = st.inChannels === 1 ? 'mono' : 'stereo';
@@ -864,6 +866,12 @@ function ohosSpawnMpv(cmd, args, opts) {
           return;
         }
         if (directActive && directStartedSent) {
+          directStatsTicks += 1;
+          const hasIsoErr = Number(st.isoUrbErrCount || 0) > 0 || Number(st.isoPktErrCount || 0) > 0;
+          if (directStatsTicks === 20 || (hasIsoErr && !directErrLogged)) {
+            if (hasIsoErr) directErrLogged = true;
+            log(`USB UAC2 direct stats: pos=${Number(st.timePos || 0).toFixed(2)}s isoPkts=${st.isoPacketsSent || 0} urbs=${st.isoUrbsCompleted || 0} urbErr=${st.isoUrbErrCount || 0} pktOk=${st.isoPktOkCount || 0} pktErr=${st.isoPktErrCount || 0} lastUrbSt=${st.lastIsoUrbStatus || 0} lastPktSt=${st.lastIsoPktStatus || 0} act=${st.lastIsoActualLen || 0}/${st.lastIsoReqLen || 0} underruns=${st.underruns || 0} zeroPkts=${st.zeroFillPkts || 0} fb=${st.fbPackets || 0}/${st.fbErrCount || 0}(st=${st.lastFbStatus || 0}) fbHz=${Number(st.fbRateHz || 0).toFixed(1)} decFrames=${st.decFramesDecoded || 0} peak=${st.pcmPeakAbs || 0} paused=${Boolean(st.paused)}`);
+          }
           if (Math.abs(Number(st.timePos || 0) - directLastTimePos) >= 0.08) {
             directLastTimePos = Number(st.timePos || 0);
             pushProp('time-pos', directLastTimePos);

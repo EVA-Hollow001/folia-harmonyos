@@ -91,6 +91,9 @@ export class MobileHifiService {
   private lastDirectPaused: boolean = true;
   private lastDirectDur: number = 0;
   private lastDirectRate: number = 0;
+  private directPlayingLogged: boolean = false;
+  private directStatsTicks: number = 0;
+  private directErrLogged: boolean = false;
   private pendingLoads: number = 0;
   private activeEntryId: number = 0;
   private pendingSeekSec: number = -1;
@@ -314,6 +317,9 @@ export class MobileHifiService {
     this.lastDirectPaused = this.state.paused;
     this.lastDirectDur = 0;
     this.lastDirectRate = 0;
+    this.directPlayingLogged = false;
+    this.directStatsTicks = 0;
+    this.directErrLogged = false;
     this.directPollTimer = setInterval(() => {
       if (!this.directActive || !this.usbDac) {
         this.stopDirectPoll();
@@ -409,6 +415,22 @@ export class MobileHifiService {
         return;
       }
       if (st.state === 'playing') {
+        if (!this.directPlayingLogged) {
+          this.directPlayingLogged = true;
+          if (this.onDebugLog) {
+            this.onDebugLog(
+              `[FoliaHifi] USB direct PLAYING: codec=${st.codec} in=${st.inSampleRate}Hz/${st.inBits}b(${st.inFormat}) -> locked=${st.lockedSampleRate}Hz/${st.outBits}b(${st.outFormat}) alt=${st.activeAlt} sub=${st.subslotSize ?? 0}B/${st.bitResolution ?? 0}b bm=0x${(st.bmFormats ?? 0).toString(16)} ep=0x${(st.outEp ?? 0).toString(16)} mp=${st.outMaxPacket ?? 0} iv=${st.outInterval ?? 0} spd=${st.usbSpeed ?? -1} hs=${String(st.isHighSpeed === true)} pps=${st.pktsPerSec ?? 0} fbEp=0x${(st.fbEp ?? 0).toString(16)} alts=[${st.altSummary ?? ''}]`
+            );
+          }
+        }
+        this.directStatsTicks += 1;
+        const hasIsoErr = (st.isoUrbErrCount ?? 0) > 0 || (st.isoPktErrCount ?? 0) > 0;
+        if (this.onDebugLog && (this.directStatsTicks === 7 || this.directStatsTicks === 20 || (hasIsoErr && !this.directErrLogged))) {
+          if (hasIsoErr) this.directErrLogged = true;
+          this.onDebugLog(
+            `[FoliaHifi] USB direct stats: pos=${st.timePos.toFixed(2)}s isoPkts=${st.isoPacketsSent} urbs=${st.isoUrbsCompleted ?? 0} urbErr=${st.isoUrbErrCount ?? 0} pktOk=${st.isoPktOkCount ?? 0} pktErr=${st.isoPktErrCount ?? 0} lastUrbSt=${st.lastIsoUrbStatus ?? 0} lastPktSt=${st.lastIsoPktStatus ?? 0} act=${st.lastIsoActualLen ?? 0}/${st.lastIsoReqLen ?? 0} underruns=${st.underruns} zeroPkts=${st.zeroFillPkts ?? 0} fb=${st.fbPackets}/${st.fbErrCount ?? 0}(st=${st.lastFbStatus ?? 0}) fbHz=${st.fbRateHz.toFixed(1)} decFrames=${st.decFramesDecoded ?? 0} peak=${st.pcmPeakAbs ?? 0} paused=${String(st.paused)}`
+          );
+        }
         const nextStatus: 'paused' | 'playing' = st.paused ? 'paused' : 'playing';
         const nextDur = st.duration > 0 ? st.duration : (this.state.durationSec ?? 0);
         const nextRate = st.lockedSampleRate > 0 ? st.lockedSampleRate : 0;

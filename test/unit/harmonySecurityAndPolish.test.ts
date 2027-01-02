@@ -139,4 +139,22 @@ describe('HarmonyOS USB direct live handoff guards', () => {
         const sysSrc = readFileSync(resolve(process.cwd(), 'harmonyos/electron-layer/ohos-system-features.cjs'), 'utf8');
         expect(sysSrc).toContain('forWebActive: Boolean(p.forWebActive)');
     });
+
+    it('hardens UAC2 PCM altSelection, CT7601 init delays, ISO buffering, and telemetry on both C++ engines', () => {
+        for (const relPath of [
+            'harmonyos/electron-layer/native/ohos_usb_dac_napi.cpp',
+            'harmonyos/mobile-arkui/entry/src/main/cpp/ohos_usb_dac_mobile.cpp',
+        ]) {
+            const cppSrc = readFileSync(resolve(process.cwd(), relPath), 'utf8');
+            expect(cppSrc, `${relPath} missing DSD RAW rejection`).toContain('(a.bmFormats & 0x80000000u) == 0');
+            expect(cppSrc, `${relPath} missing CT7601 Alt>=3 DSD guard`).toContain('vendorId == 0x2fc6 && a.altSetting >= 3 && a.subslotSize == 4 && a.bitResolution == 32');
+            expect(cppSrc, `${relPath} missing Alt 0 reset`).toContain('si0.altsetting = 0;');
+            expect(cppSrc, `${relPath} missing CT7601 control delay`).toContain('isComtrue ? 20000 : 10000');
+            expect(cppSrc, `${relPath} missing dynamic kPktsPerUrb`).toContain('const int kPktsPerUrb = (pktsPerSec >= 4000) ? 32 : ((pktsPerSec >= 2000) ? 16 : 8);');
+            expect(cppSrc, `${relPath} missing kNumIsoUrbs = 12`).toContain('const int kNumIsoUrbs = 12;');
+            expect(cppSrc, `${relPath} missing isoPktErrCount`).toContain('isoPktErrCount');
+            expect(cppSrc, `${relPath} missing altSummary`).toContain('altSummary');
+            expect(cppSrc, `${relPath} missing pcmPeakAbs`).toContain('pcmPeakAbs');
+        }
+    });
 });
