@@ -81,6 +81,8 @@ export interface UsbDirectStatus {
   lastIsoReqLen?: number;
   zeroFillPkts?: number;
   decFramesDecoded?: number;
+  decReadErrCount?: number;
+  ringAvailBytes?: number;
   pcmPeakAbs?: number;
   underruns: number;
   hwVolumeDb: number | null;

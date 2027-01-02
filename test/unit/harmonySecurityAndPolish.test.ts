@@ -140,21 +140,29 @@ describe('HarmonyOS USB direct live handoff guards', () => {
         expect(sysSrc).toContain('forWebActive: Boolean(p.forWebActive)');
     });
 
-    it('hardens UAC2 PCM altSelection, CT7601 init delays, ISO buffering, and telemetry on both C++ engines', () => {
+    it('hardens UAC2 PCM altSelection, CT7601 init delays, ISO buffering, reconnect, and proxy chunk chaining', () => {
         for (const relPath of [
             'harmonyos/electron-layer/native/ohos_usb_dac_napi.cpp',
             'harmonyos/mobile-arkui/entry/src/main/cpp/ohos_usb_dac_mobile.cpp',
         ]) {
             const cppSrc = readFileSync(resolve(process.cwd(), relPath), 'utf8');
             expect(cppSrc, `${relPath} missing DSD RAW rejection`).toContain('(a.bmFormats & 0x80000000u) == 0');
-            expect(cppSrc, `${relPath} missing CT7601 Alt>=3 DSD guard`).toContain('vendorId == 0x2fc6 && a.altSetting >= 3 && a.subslotSize == 4 && a.bitResolution == 32');
+            expect(cppSrc, `${relPath} should not blanket-skip CT7601 Alt>=3 PCM`).not.toContain('vendorId == 0x2fc6 && a.altSetting >= 3');
             expect(cppSrc, `${relPath} missing Alt 0 reset`).toContain('si0.altsetting = 0;');
             expect(cppSrc, `${relPath} missing CT7601 control delay`).toContain('isComtrue ? 20000 : 10000');
             expect(cppSrc, `${relPath} missing dynamic kPktsPerUrb`).toContain('const int kPktsPerUrb = (pktsPerSec >= 4000) ? 32 : ((pktsPerSec >= 2000) ? 16 : 8);');
             expect(cppSrc, `${relPath} missing kNumIsoUrbs = 12`).toContain('const int kNumIsoUrbs = 12;');
+            expect(cppSrc, `${relPath} missing reconnect_at_eof`).toContain('reconnect_at_eof');
+            expect(cppSrc, `${relPath} missing reconnect_on_network_error`).toContain('reconnect_on_network_error');
+            expect(cppSrc, `${relPath} missing ringAvailBytes`).toContain('ringAvailBytes');
+            expect(cppSrc, `${relPath} missing decReadErrCount`).toContain('decReadErrCount');
             expect(cppSrc, `${relPath} missing isoPktErrCount`).toContain('isoPktErrCount');
             expect(cppSrc, `${relPath} missing altSummary`).toContain('altSummary');
             expect(cppSrc, `${relPath} missing pcmPeakAbs`).toContain('pcmPeakAbs');
         }
+        const proxySrc = readFileSync(resolve(process.cwd(), 'harmonyos/mobile-arkui/entry/src/main/ets/bridge/MobileHifiHttpProxy.ets'), 'utf8');
+        expect(proxySrc).toContain('CHUNK_SIZE');
+        expect(proxySrc).toContain('chainedActive');
+        expect(proxySrc).toContain('parseContentRange');
     });
 });

@@ -19,8 +19,15 @@ interface ProxyConnState {
   closed: boolean;
 }
 
+interface ParsedContentRange {
+  start: number;
+  end: number;
+  total: number;
+}
+
 const MAX_CONCURRENT_CONNS = 16;
 const MAX_PENDING_BYTES = 8 * 1024 * 1024;
+const CHUNK_SIZE = 4 * 1024 * 1024;
 
 /**
  * 本地 HTTPS -> HTTP 流式 Range 代理（127.0.0.1:18931..18945）。
@@ -299,6 +306,17 @@ export class MobileHifiHttpProxy {
     });
   }
 
+  private parseContentRange(cr: string): ParsedContentRange | null {
+    const m = /^bytes\s+(\d+)-(\d+)\/(\d+)$/i.exec(cr.trim());
+    if (!m) return null;
+    const start = parseInt(m[1], 10);
+    const end = parseInt(m[2], 10);
+    const total = parseInt(m[3], 10);
+    if (!Number.isFinite(start) || !Number.isFinite(end) || !Number.isFinite(total)) return null;
+    if (start < 0 || end < start || total <= 0) return null;
+    return { start, end, total };
+  }
+
   private pumpUpstream(
     conn: socket.TCPSocketConnection,
     initialClient: http.HttpRequest,
@@ -309,29 +327,53 @@ export class MobileHifiHttpProxy {
     setActiveClient: (next: http.HttpRequest | null) => void,
   ): void {
     let activeClient: http.HttpRequest | null = initialClient;
-    const reqHeaders: Record<string, string> = {};
+    const baseHeaders: Record<string, string> = {};
     const eKeys = Object.keys(entry.headers);
     for (let i = 0; i < eKeys.length; i++) {
       const k = eKeys[i];
-      reqHeaders[k] = entry.headers[k];
+      if (k.toLowerCase() === 'range') continue;
+      baseHeaders[k] = entry.headers[k];
     }
     const isHead = parsed.method === 'HEAD';
-    if (parsed.range) {
-      const openRangeMatch = /^bytes=(\d+)-\s*$/i.exec(parsed.range.trim());
-      if (openRangeMatch) {
-        const rangeStart = parseInt(openRangeMatch[1], 10);
-        if (Number.isFinite(rangeStart) && rangeStart >= 0) {
-          reqHeaders['Range'] = `bytes=${rangeStart}-${rangeStart + (4 * 1024 * 1024) - 1}`;
-        } else {
-          reqHeaders['Range'] = parsed.range;
-        }
+    const openRangeMatch = !isHead && parsed.range
+      ? /^bytes=(\d+)-\s*$/i.exec(parsed.range.trim())
+      : null;
+    const isOpenRange = !isHead && openRangeMatch !== null;
+    const isPlainFullGet = !isHead && !parsed.range;
+    let allowChunkChain = isOpenRange || isPlainFullGet;
+    let disableRangeFallback = false;
+    let rangeStart = 0;
+    if (isOpenRange && openRangeMatch) {
+      const parsedStart = parseInt(openRangeMatch[1], 10);
+      if (Number.isFinite(parsedStart) && parsedStart >= 0) {
+        rangeStart = parsedStart;
       } else {
-        reqHeaders['Range'] = parsed.range;
+        allowChunkChain = false;
       }
-    } else if (isHead) {
-      // 兼容禁 HEAD 的 CDN（如 B 站音频节点）：内部改用 GET + Range: bytes=0-0 探测真实长度与类型
-      reqHeaders['Range'] = 'bytes=0-0';
     }
+
+    let chainedActive = false;
+    let chunkStart = rangeStart;
+    let totalSize = -1;
+    let chunkRetry = 0;
+    let resolvedUrl = entry.url;
+    let resolvedHeaders: Record<string, string> = {};
+    const bk = Object.keys(baseHeaders);
+    for (let i = 0; i < bk.length; i++) {
+      resolvedHeaders[bk[i]] = baseHeaders[bk[i]];
+    }
+    let retryTimer: number = -1;
+
+    const clearRetryTimer = (): void => {
+      if (retryTimer >= 0) {
+        clearTimeout(retryTimer);
+        retryTimer = -1;
+      }
+    };
+    const cleanupAll = (): void => {
+      clearRetryTimer();
+      cleanup();
+    };
 
     let sendChain: Promise<void> = Promise.resolve();
     let headersSent = false;
@@ -344,11 +386,36 @@ export class MobileHifiHttpProxy {
     let upstreamDone = false;
     const MAX_SUSPECT_BUFFER = 64 * 1024;
 
-    const buildHeadText = (norm: Record<string, string>): string => {
+    const buildHeadText = (norm: Record<string, string>, overrideRange: ParsedContentRange | null): string => {
       const contentRange = norm['content-range'] ?? '';
       const hasValidPartialRange = contentRange.length > 0 && !/^bytes\s+\*\//i.test(contentRange.trim());
       const contentType = norm['content-type'] ?? 'application/octet-stream';
       let contentLength = norm['content-length'] ?? '';
+      if (overrideRange && allowChunkChain && !disableRangeFallback) {
+        const effTotal = overrideRange.total;
+        if (isOpenRange) {
+          const effLen = Math.max(0, effTotal - rangeStart);
+          let respHead = 'HTTP/1.1 206 Partial Content\r\n';
+          respHead += 'Content-Type: ' + contentType + '\r\n';
+          respHead += 'Accept-Ranges: bytes\r\n';
+          respHead += 'Access-Control-Allow-Origin: *\r\n';
+          respHead += 'Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\n';
+          respHead += `Content-Range: bytes ${rangeStart}-${effTotal - 1}/${effTotal}\r\n`;
+          respHead += `Content-Length: ${effLen}\r\n`;
+          respHead += 'Connection: close\r\n\r\n';
+          return respHead;
+        }
+        if (isPlainFullGet) {
+          let respHead = 'HTTP/1.1 200 OK\r\n';
+          respHead += 'Content-Type: ' + contentType + '\r\n';
+          respHead += 'Accept-Ranges: bytes\r\n';
+          respHead += 'Access-Control-Allow-Origin: *\r\n';
+          respHead += 'Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\n';
+          respHead += `Content-Length: ${effTotal}\r\n`;
+          respHead += 'Connection: close\r\n\r\n';
+          return respHead;
+        }
+      }
       if (isHead && hasValidPartialRange) {
         const slashIdx = contentRange.lastIndexOf('/');
         if (slashIdx >= 0) {
@@ -397,7 +464,7 @@ export class MobileHifiHttpProxy {
         if (state.closed) return;
         return this.sendText(conn, head);
       }).catch(() => {
-        cleanup();
+        cleanupAll();
       });
       if (!isHead) {
         for (let i = 0; i < chunksToFlush.length; i++) {
@@ -408,7 +475,7 @@ export class MobileHifiHttpProxy {
             if (state.closed) return;
             return this.sendBytes(conn, buf);
           }).catch(() => {
-            cleanup();
+            cleanupAll();
           }).finally(() => {
             pendingBytes = Math.max(0, pendingBytes - byteLen);
           });
@@ -416,7 +483,7 @@ export class MobileHifiHttpProxy {
       }
       if (finishAfter || isHead) {
         sendChain = sendChain.finally(() => {
-          cleanup();
+          cleanupAll();
         });
       }
     };
@@ -434,41 +501,112 @@ export class MobileHifiHttpProxy {
       }).catch(() => {
         // ignore
       }).finally(() => {
-        cleanup();
+        cleanupAll();
       });
     };
 
-    let redirectLocation = '';
-    const opts: http.HttpRequestOptions = {
-      method: http.RequestMethod.GET,
-      header: reqHeaders,
-      connectTimeout: 15000,
-      readTimeout: 60000,
-      maxRedirects: 0,
-      remoteValidation: 'skip',
-    };
-    const runAttempt = (targetUrl: string, headersMap: Record<string, string>, hop: number): void => {
-      const attemptClient = hop === 0 && activeClient ? activeClient : http.createHttp();
-      if (hop > 0) {
-        if (activeClient && activeClient !== attemptClient) {
-          this.detachAndDestroyClient(activeClient);
-        }
-        activeClient = attemptClient;
-        setActiveClient(attemptClient);
+    const copyHeaders = (src: Record<string, string>): Record<string, string> => {
+      const dst: Record<string, string> = {};
+      const keys = Object.keys(src);
+      for (let i = 0; i < keys.length; i++) {
+        dst[keys[i]] = src[keys[i]];
       }
-      redirectLocation = '';
-      let hopStatus = 0;
+      return dst;
+    };
+
+    const buildChunkHeaders = (base: Record<string, string>, chunkIndex: number): Record<string, string> => {
+      const reqHeaders = copyHeaders(base);
+      if (allowChunkChain && !disableRangeFallback) {
+        const endByte = totalSize > 0
+          ? Math.min(totalSize - 1, chunkStart + CHUNK_SIZE - 1)
+          : (chunkStart + CHUNK_SIZE - 1);
+        reqHeaders['Range'] = `bytes=${chunkStart}-${endByte}`;
+      } else if (chunkIndex === 0 && parsed.range && !disableRangeFallback) {
+        reqHeaders['Range'] = parsed.range;
+      } else if (chunkIndex === 0 && isHead) {
+        // 兼容禁 HEAD 的 CDN（如 B 站音频节点）：内部改用 GET + Range: bytes=0-0 探测真实长度与类型
+        reqHeaders['Range'] = 'bytes=0-0';
+      }
+      return reqHeaders;
+    };
+
+    const runChunkAttempt = (targetUrl: string, headersNoRange: Record<string, string>, chunkIndex: number, hop: number): void => {
+      if (state.closed) return;
+      const attemptClient = (chunkIndex === 0 && hop === 0 && activeClient) ? activeClient : http.createHttp();
+      if (activeClient && activeClient !== attemptClient) {
+        this.detachAndDestroyClient(activeClient);
+      }
+      activeClient = attemptClient;
+      setActiveClient(attemptClient);
+
+      let redirectLocation = '';
       let hopIsRedirect = false;
+      let chunkBytesReceived = 0;
+      let chunkEnded = false;
+      let chunkReqDone = false;
+      let chunkCode = 0;
+      let chunkFailed = false;
+      let chunkFinishedHandled = false;
+      const isChainedFollowup = chunkIndex > 0;
+      const reqHeaders = buildChunkHeaders(headersNoRange, chunkIndex);
+
       const attemptOpts: http.HttpRequestOptions = {
         method: http.RequestMethod.GET,
-        header: headersMap,
+        header: reqHeaders,
         connectTimeout: 15000,
         readTimeout: 60000,
         maxRedirects: 0,
         remoteValidation: 'skip',
       };
+
+      const maybeFinishChained = (): void => {
+        if (chunkFinishedHandled || state.closed || hopIsRedirect) return;
+        if (!chunkReqDone) return;
+        if (!chunkFailed && chunkCode >= 200 && chunkCode < 300 && !chunkEnded) {
+          return;
+        }
+        chunkFinishedHandled = true;
+        if (!chunkFailed && chunkCode >= 200 && chunkCode < 300) {
+          chunkStart += chunkBytesReceived;
+          chunkRetry = 0;
+          if (chunkStart >= totalSize || chunkBytesReceived === 0 || state.closed) {
+            sendChain = sendChain.finally(() => {
+              cleanupAll();
+            });
+            return;
+          }
+          sendChain = sendChain.then(() => {
+            if (!state.closed) {
+              runChunkAttempt(resolvedUrl, resolvedHeaders, chunkIndex + 1, 0);
+            }
+          });
+          return;
+        }
+        // Transient upstream error during chunk N > 0
+        if ((chunkFailed || chunkCode >= 500) && chunkRetry < 2 && !state.closed) {
+          chunkStart += chunkBytesReceived;
+          chunkRetry += 1;
+          clearRetryTimer();
+          retryTimer = setTimeout(() => {
+            retryTimer = -1;
+            if (!state.closed) {
+              runChunkAttempt(resolvedUrl, resolvedHeaders, chunkIndex + 1, 0);
+            }
+          }, 300);
+          return;
+        }
+        this.log(`[FoliaHifiProxy] chunk chain aborted offset=${chunkStart}/${totalSize} code=${chunkCode}`);
+        sendChain = sendChain.finally(() => {
+          cleanupAll();
+        });
+      };
+
       attemptClient.on('headersReceive', (rawHeaders: Object) => {
         if (state.closed) return;
+        if (isChainedFollowup) {
+          // Headers already sent on Chunk 0; ignore follow-up chunk headers.
+          return;
+        }
         const norm: Record<string, string> = {};
         const keys = Object.keys(rawHeaders);
         for (let i = 0; i < keys.length; i++) {
@@ -482,12 +620,23 @@ export class MobileHifiHttpProxy {
         if (loc && hop < 5) {
           redirectLocation = loc;
           hopIsRedirect = true;
-          pendingRespHead = buildHeadText(norm);
+          pendingRespHead = buildHeadText(norm, null);
           headersDeferred = true;
           return;
         }
         if (headersSent || headersDeferred) return;
-        pendingRespHead = buildHeadText(norm);
+        const parsedCr = (allowChunkChain && !disableRangeFallback)
+          ? this.parseContentRange(norm['content-range'] ?? '')
+          : null;
+        if (parsedCr && parsedCr.total > 0) {
+          totalSize = parsedCr.total;
+          if (parsedCr.end + 1 < parsedCr.total) {
+            chainedActive = true;
+          }
+          resolvedUrl = targetUrl;
+          resolvedHeaders = copyHeaders(headersNoRange);
+        }
+        pendingRespHead = buildHeadText(norm, parsedCr);
         if (isSuspectMime(norm)) {
           if (upstreamDone && upstreamStatus >= 400) {
             sendErrorStatus(upstreamStatus);
@@ -505,17 +654,19 @@ export class MobileHifiHttpProxy {
           if (state.closed) return;
           return this.sendText(conn, pendingRespHead);
         }).catch(() => {
-          cleanup();
+          cleanupAll();
         });
         if (isHead) {
           sendChain = sendChain.finally(() => {
-            cleanup();
+            cleanupAll();
           });
         }
       });
+
       attemptClient.on('dataReceive', (data: ArrayBuffer) => {
         if (state.closed || isHead || hopIsRedirect) return;
         const byteLen = data.byteLength;
+        chunkBytesReceived += byteLen;
         if (headersDeferred) {
           if (bufferedBytes + byteLen <= MAX_SUSPECT_BUFFER) {
             bufferedChunks.push(data.slice(0));
@@ -526,7 +677,7 @@ export class MobileHifiHttpProxy {
         }
         if (pendingBytes + byteLen > MAX_PENDING_BYTES) {
           this.log(`[FoliaHifiProxy] backpressure abort pending=${pendingBytes} add=${byteLen}`);
-          cleanup();
+          cleanupAll();
           return;
         }
         const copy = data.slice(0);
@@ -537,7 +688,7 @@ export class MobileHifiHttpProxy {
             if (state.closed) return;
             return this.sendText(conn, fallbackHead);
           }).catch(() => {
-            cleanup();
+            cleanupAll();
           });
         }
         pendingBytes += byteLen;
@@ -545,13 +696,19 @@ export class MobileHifiHttpProxy {
           if (state.closed) return;
           return this.sendBytes(conn, copy);
         }).catch(() => {
-          cleanup();
+          cleanupAll();
         }).finally(() => {
           pendingBytes = Math.max(0, pendingBytes - byteLen);
         });
       });
+
       attemptClient.on('dataEnd', () => {
         if (hopIsRedirect) return;
+        chunkEnded = true;
+        if (chainedActive) {
+          maybeFinishChained();
+          return;
+        }
         if (headersDeferred) {
           if (upstreamDone && upstreamStatus >= 400) {
             sendErrorStatus(upstreamStatus);
@@ -561,12 +718,13 @@ export class MobileHifiHttpProxy {
           return;
         }
         sendChain = sendChain.finally(() => {
-          cleanup();
+          cleanupAll();
         });
       });
+
       void attemptClient.requestInStream(targetUrl, attemptOpts).then((code: number) => {
-        hopStatus = code;
-        if ((code === 301 || code === 302 || code === 303 || code === 307 || code === 308) && redirectLocation && hop < 5 && !state.closed) {
+        chunkCode = code;
+        if (!isChainedFollowup && (code === 301 || code === 302 || code === 303 || code === 307 || code === 308) && redirectLocation && hop < 5 && !state.closed) {
           let nextUrl = redirectLocation.trim();
           const lowerNext = nextUrl.toLowerCase();
           if (!lowerNext.startsWith('http://') && !lowerNext.startsWith('https://')) {
@@ -587,26 +745,48 @@ export class MobileHifiHttpProxy {
             const origOrigin = targetUrl.replace(/^(https?:\/\/[^/?#]+).*$/i, '$1').toLowerCase();
             const nextOrigin = nextUrl.replace(/^(https?:\/\/[^/?#]+).*$/i, '$1').toLowerCase();
             const nextHeaders: Record<string, string> = {};
-            const hk = Object.keys(headersMap);
+            const hk = Object.keys(headersNoRange);
             for (let i = 0; i < hk.length; i++) {
               const k = hk[i];
               if (origOrigin !== nextOrigin && (k.toLowerCase() === 'authorization' || k.toLowerCase() === 'cookie')) continue;
-              nextHeaders[k] = headersMap[k];
+              nextHeaders[k] = headersNoRange[k];
             }
+            resolvedUrl = nextUrl;
+            resolvedHeaders = copyHeaders(nextHeaders);
             if (activeClient === attemptClient) {
               activeClient = null;
               setActiveClient(null);
             }
             this.detachAndDestroyClient(attemptClient);
-            runAttempt(nextUrl, nextHeaders, hop + 1);
+            runChunkAttempt(nextUrl, nextHeaders, 0, hop + 1);
             return;
           }
         }
         if (hopIsRedirect) {
           hopIsRedirect = false;
         }
+        if (!isChainedFollowup && isPlainFullGet && code === 416 && !headersSent && !disableRangeFallback && !state.closed) {
+          disableRangeFallback = true;
+          allowChunkChain = false;
+          chainedActive = false;
+          headersDeferred = false;
+          bufferedChunks.length = 0;
+          bufferedBytes = 0;
+          if (activeClient === attemptClient) {
+            activeClient = null;
+            setActiveClient(null);
+          }
+          this.detachAndDestroyClient(attemptClient);
+          runChunkAttempt(targetUrl, headersNoRange, 0, hop + 1);
+          return;
+        }
+        chunkReqDone = true;
         upstreamStatus = code;
         upstreamDone = true;
+        if (chainedActive) {
+          maybeFinishChained();
+          return;
+        }
         if (code >= 400 && !headersSent && !state.closed) {
           sendErrorStatus(code);
           return;
@@ -617,26 +797,31 @@ export class MobileHifiHttpProxy {
         }
         if (!headersDeferred && headersSent && !state.closed) {
           sendChain = sendChain.finally(() => {
-            cleanup();
+            cleanupAll();
           });
         }
       }).catch((err: BusinessError) => {
+        chunkFailed = true;
+        chunkReqDone = true;
         upstreamDone = true;
+        if (chainedActive && !state.closed) {
+          maybeFinishChained();
+          return;
+        }
         const msg = err?.message ?? String(err);
         if (!state.closed && msg.indexOf('Failed to write the received data') < 0) {
           this.log(`[FoliaHifiProxy] stream err: ${msg}`);
         }
         if (!headersSent && !state.closed) {
-          void this.sendText(conn, 'HTTP/1.1 502 Bad Gateway\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\nContent-Length: 0\r\n\r\n').catch(() => { /* ignore */ }).finally(cleanup);
+          void this.sendText(conn, 'HTTP/1.1 502 Bad Gateway\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\nContent-Length: 0\r\n\r\n').catch(() => { /* ignore */ }).finally(cleanupAll);
         } else {
           sendChain = sendChain.finally(() => {
-            cleanup();
+            cleanupAll();
           });
         }
       });
     };
-    void opts;
-    runAttempt(entry.url, reqHeaders, 0);
+    runChunkAttempt(entry.url, baseHeaders, 0, 0);
   }
 
   destroy(): void {

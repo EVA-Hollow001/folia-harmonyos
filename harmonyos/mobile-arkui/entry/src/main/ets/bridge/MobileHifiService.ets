@@ -94,6 +94,9 @@ export class MobileHifiService {
   private directPlayingLogged: boolean = false;
   private directStatsTicks: number = 0;
   private directErrLogged: boolean = false;
+  private lastLoggedUnderruns: number = 0;
+  private lastLoggedZeroPkts: number = 0;
+  private lastLoggedIsoErrs: number = 0;
   private pendingLoads: number = 0;
   private activeEntryId: number = 0;
   private pendingSeekSec: number = -1;
@@ -320,6 +323,9 @@ export class MobileHifiService {
     this.directPlayingLogged = false;
     this.directStatsTicks = 0;
     this.directErrLogged = false;
+    this.lastLoggedUnderruns = 0;
+    this.lastLoggedZeroPkts = 0;
+    this.lastLoggedIsoErrs = 0;
     this.directPollTimer = setInterval(() => {
       if (!this.directActive || !this.usbDac) {
         this.stopDirectPoll();
@@ -384,6 +390,9 @@ export class MobileHifiService {
         return;
       }
       if (st.state === 'stopped' || st.state === 'idle') {
+        if (this.onDebugLog) {
+          this.onDebugLog(`[FoliaHifi] USB direct transitioned to ${st.state} pos=${st.timePos.toFixed(2)}s ur=${st.underruns} zero=${st.zeroFillPkts ?? 0} decErr=${st.decReadErrCount ?? 0}`);
+        }
         this.directActive = false;
         this.stopDirectPoll();
         if (this.state.status !== 'idle' && this.state.status !== 'ended' && this.state.status !== 'error') {
@@ -400,6 +409,9 @@ export class MobileHifiService {
       this.state.positionSec = st.timePos;
       this.state.paused = st.paused;
       if (st.eofReached) {
+        if (this.onDebugLog) {
+          this.onDebugLog(`[FoliaHifi] USB direct EOF pos=${st.timePos.toFixed(2)}s dur=${st.duration.toFixed(2)}s ur=${st.underruns} zero=${st.zeroFillPkts ?? 0} decErr=${st.decReadErrCount ?? 0}`);
+        }
         if (this.usbDac) {
           this.usbDac.directStop();
         }
@@ -424,11 +436,21 @@ export class MobileHifiService {
           }
         }
         this.directStatsTicks += 1;
-        const hasIsoErr = (st.isoUrbErrCount ?? 0) > 0 || (st.isoPktErrCount ?? 0) > 0;
-        if (this.onDebugLog && (this.directStatsTicks === 7 || this.directStatsTicks === 20 || (hasIsoErr && !this.directErrLogged))) {
-          if (hasIsoErr) this.directErrLogged = true;
+        const isoErrs = (st.isoUrbErrCount ?? 0) + (st.isoPktErrCount ?? 0);
+        const zeroPktsNow = st.zeroFillPkts ?? 0;
+        const shouldLogPeriodic = this.directStatsTicks === 7
+          || this.directStatsTicks === 20
+          || (this.directStatsTicks > 20 && (this.directStatsTicks - 20) % 30 === 0);
+        const shouldLogSpike = (st.underruns - this.lastLoggedUnderruns) >= 20
+          || (zeroPktsNow - this.lastLoggedZeroPkts) >= 20
+          || (isoErrs > this.lastLoggedIsoErrs);
+        if (this.onDebugLog && (shouldLogPeriodic || shouldLogSpike)) {
+          this.lastLoggedUnderruns = st.underruns;
+          this.lastLoggedZeroPkts = zeroPktsNow;
+          this.lastLoggedIsoErrs = isoErrs;
+          if (isoErrs > 0) this.directErrLogged = true;
           this.onDebugLog(
-            `[FoliaHifi] USB direct stats: pos=${st.timePos.toFixed(2)}s isoPkts=${st.isoPacketsSent} urbs=${st.isoUrbsCompleted ?? 0} urbErr=${st.isoUrbErrCount ?? 0} pktOk=${st.isoPktOkCount ?? 0} pktErr=${st.isoPktErrCount ?? 0} lastUrbSt=${st.lastIsoUrbStatus ?? 0} lastPktSt=${st.lastIsoPktStatus ?? 0} act=${st.lastIsoActualLen ?? 0}/${st.lastIsoReqLen ?? 0} underruns=${st.underruns} zeroPkts=${st.zeroFillPkts ?? 0} fb=${st.fbPackets}/${st.fbErrCount ?? 0}(st=${st.lastFbStatus ?? 0}) fbHz=${st.fbRateHz.toFixed(1)} decFrames=${st.decFramesDecoded ?? 0} peak=${st.pcmPeakAbs ?? 0} paused=${String(st.paused)}`
+            `[FoliaHifi] USB direct stats: pos=${st.timePos.toFixed(2)}s isoPkts=${st.isoPacketsSent} urbs=${st.isoUrbsCompleted ?? 0} urbErr=${st.isoUrbErrCount ?? 0} pktOk=${st.isoPktOkCount ?? 0} pktErr=${st.isoPktErrCount ?? 0} lastUrbSt=${st.lastIsoUrbStatus ?? 0} lastPktSt=${st.lastIsoPktStatus ?? 0} act=${st.lastIsoActualLen ?? 0}/${st.lastIsoReqLen ?? 0} underruns=${st.underruns} zeroPkts=${zeroPktsNow} ringB=${st.ringAvailBytes ?? 0} fb=${st.fbPackets}/${st.fbErrCount ?? 0}(st=${st.lastFbStatus ?? 0}) fbHz=${st.fbRateHz.toFixed(1)} decFrames=${st.decFramesDecoded ?? 0} decErr=${st.decReadErrCount ?? 0} peak=${st.pcmPeakAbs ?? 0} paused=${String(st.paused)}`
           );
         }
         const nextStatus: 'paused' | 'playing' = st.paused ? 'paused' : 'playing';
@@ -918,6 +940,7 @@ export class MobileHifiService {
 
   play(): void {
     if (this.directActive && this.usbDac) {
+      if (this.onDebugLog) this.onDebugLog(`[FoliaHifi] USB direct play pos=${this.state.positionSec.toFixed(2)}s`);
       this.state.paused = false;
       this.state.status = 'playing';
       this.usbDac.directSetPaused(false);
@@ -951,6 +974,7 @@ export class MobileHifiService {
 
   pause(): void {
     if (this.directActive && this.usbDac) {
+      if (this.onDebugLog) this.onDebugLog(`[FoliaHifi] USB direct pause pos=${this.state.positionSec.toFixed(2)}s`);
       this.state.paused = true;
       if (this.state.status === 'playing') this.state.status = 'paused';
       this.usbDac.directSetPaused(true);
@@ -970,6 +994,7 @@ export class MobileHifiService {
   seek(sec: number): void {
     const safe = Math.max(0, sec);
     if (this.directActive && this.usbDac) {
+      if (this.onDebugLog) this.onDebugLog(`[FoliaHifi] USB direct seek -> ${safe.toFixed(2)}s`);
       this.state.positionSec = safe;
       this.usbDac.directSeek(safe);
       this.pushClock('seek');
@@ -995,6 +1020,7 @@ export class MobileHifiService {
     this.nextReq = null;
     this.state.next = null;
     if (this.directActive && this.usbDac) {
+      if (this.onDebugLog) this.onDebugLog(`[FoliaHifi] USB direct stop pos=${this.state.positionSec.toFixed(2)}s`);
       this.usbDac.directStop();
       this.directActive = false;
       this.stopDirectPoll();
@@ -1073,6 +1099,7 @@ export class MobileHifiService {
     this.lastDirectReq = null;
     this.stopDirectPoll();
     if (this.directActive && this.usbDac) {
+      if (this.onDebugLog) this.onDebugLog(`[FoliaHifi] USB direct stop pos=${this.state.positionSec.toFixed(2)}s`);
       this.usbDac.directStop();
       this.directActive = false;
     }

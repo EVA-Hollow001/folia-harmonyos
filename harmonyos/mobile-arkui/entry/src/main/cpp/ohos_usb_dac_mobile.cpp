@@ -533,6 +533,7 @@ struct DirectState {
     std::atomic<int> lastFbStatus{0};
     std::atomic<uint64_t> zeroFillPkts{0};
     std::atomic<uint64_t> decFramesDecoded{0};
+    std::atomic<uint32_t> decReadErrCount{0};
     std::atomic<uint32_t> pcmPeakAbs{0};
     std::atomic<uint64_t> underruns{0};
     std::atomic<double> fbRateHz{0.0};
@@ -594,6 +595,7 @@ void ResetDirectMetaLocked() {
     g_direct.lastFbStatus.store(0);
     g_direct.zeroFillPkts.store(0);
     g_direct.decFramesDecoded.store(0);
+    g_direct.decReadErrCount.store(0);
     g_direct.pcmPeakAbs.store(0);
     g_direct.underruns.store(0);
     g_direct.fbRateHz.store(0.0);
@@ -1986,17 +1988,6 @@ const AltSettingInfo* SelectBestPcmAlt(const std::vector<AltSettingInfo>& alts, 
     for (const auto& a : alts) {
         if (!isPcmAlt(a)) continue;
         if (a.subslotSize < 2 || a.subslotSize > 4) continue;
-        // Comtrue CT7601 (0x2fc6, e.g. Luxury & Precision W2) exposes Native DSD RAW on alt >= 3 (4B/32b).
-        if (vendorId == 0x2fc6 && a.altSetting >= 3 && a.subslotSize == 4 && a.bitResolution == 32) {
-            bool hasLowerPcm = false;
-            for (const auto& b : alts) {
-                if (b.ifaceId == a.ifaceId && b.altSetting < a.altSetting && b.subslotSize >= 3 && isPcmAlt(b)) {
-                    hasLowerPcm = true;
-                    break;
-                }
-            }
-            if (hasLowerPcm) continue;
-        }
         if (uacVersion != 2 && sampleRate > 0 && !a.uac1Rates.empty()) {
             bool supportsRate = false;
             for (uint32_t r : a.uac1Rates) {
@@ -2059,7 +2050,7 @@ bool ApplyHwVolumeLocked(int percent, bool hasMutedArg, bool muted, int& rcMaste
                 return false;
             }
         }
-        if (!m) {
+        if (!m && rcMuteOut < 0 && errnoMuteOut == EPIPE) {
             UsbControl(g_st.fd, 0x21, 0x01, 0x0101, wIndex, &muteByte, 1, 80);
             UsbControl(g_st.fd, 0x21, 0x01, 0x0102, wIndex, &muteByte, 1, 80);
         }
@@ -2098,7 +2089,10 @@ bool ApplyHwVolumeLocked(int percent, bool hasMutedArg, bool muted, int& rcMaste
     }
     int rcLeft = -1;
     int rcRight = -1;
-    if (rcMasterOut >= 0 || errnoMasterOut == EPIPE) {
+    const bool needChVol = (g_st.vendorId == 0x2fc6)
+        ? (rcMasterOut < 0 && errnoMasterOut == EPIPE)
+        : (rcMasterOut >= 0 || errnoMasterOut == EPIPE);
+    if (needChVol) {
         rcLeft = UsbControl(g_st.fd, 0x21, 0x01, 0x0201, wIndex, buf, 2, 80);
         int leftErr = (rcLeft < 0) ? errno : 0;
         if (!(rcLeft < 0 && (leftErr == EBUSY || leftErr == ETIMEDOUT || leftErr == ENODEV || leftErr == ESHUTDOWN || leftErr == EBADF))) {
@@ -2106,6 +2100,7 @@ bool ApplyHwVolumeLocked(int percent, bool hasMutedArg, bool muted, int& rcMaste
         }
     }
     if (wantMuteCmd && !shouldMute) {
+        if (g_st.vendorId == 0x2fc6) usleep(3000);
         if (!sendMute(false)) return false;
     }
     dbOut = dbVal;
@@ -2291,7 +2286,7 @@ bool ApplyHwVolumeUnlocked(const HwVolSnapshot& snap, int percent, bool hasMuted
             errnoMuteOut = errno;
             return false;
         }
-        if (!m) {
+        if (!m && rcMuteOut < 0 && errnoMuteOut == EPIPE) {
             UsbControl(snap.fd, 0x21, 0x01, 0x0101, wIndex, &muteByte, 1, 80);
             UsbControl(snap.fd, 0x21, 0x01, 0x0102, wIndex, &muteByte, 1, 80);
         }
@@ -2314,14 +2309,20 @@ bool ApplyHwVolumeUnlocked(const HwVolSnapshot& snap, int percent, bool hasMuted
     rcMasterOut = UsbControl(snap.fd, 0x21, 0x01, 0x0200, wIndex, vbuf, 2, 80);
     if (rcMasterOut < 0) errnoMasterOut = errno;
     int rcL = -1, rcR = -1;
-    if (rcMasterOut >= 0 || errnoMasterOut == EPIPE) {
+    const bool needChVol = (snap.vendorId == 0x2fc6)
+        ? (rcMasterOut < 0 && errnoMasterOut == EPIPE)
+        : (rcMasterOut >= 0 || errnoMasterOut == EPIPE);
+    if (needChVol) {
         rcL = UsbControl(snap.fd, 0x21, 0x01, 0x0201, wIndex, vbuf, 2, 80);
         int errL = (rcL < 0) ? errno : 0;
         if (rcL >= 0 || errL == EPIPE) {
             rcR = UsbControl(snap.fd, 0x21, 0x01, 0x0202, wIndex, vbuf, 2, 80);
         }
     }
-    if (wantMuteCmd && !shouldMute) sendMute(false);
+    if (wantMuteCmd && !shouldMute) {
+        if (snap.vendorId == 0x2fc6) usleep(3000);
+        sendMute(false);
+    }
     return (rcMasterOut >= 0 || rcL >= 0 || rcR >= 0);
 }
 
@@ -2375,6 +2376,7 @@ void SysVolWorkerLoop() {
             return e == ENODEV || e == EBADF || e == ESHUTDOWN || e == ENXIO;
         };
         const bool initialSync = !wasAcClaimed;
+        bool muteChanged = initialSync || (curMuted != prevMuted);
         if (initialSync) {
             wasAcClaimed = true;
             prevLevel = curLevel;
@@ -2410,7 +2412,7 @@ void SysVolWorkerLoop() {
 
         int rcM = -1, errM = 0, rcMu = 0, errMu = 0;
         int16_t dbVal = 0;
-        bool applyOk = ApplyHwVolumeUnlocked(snap, curPct, true, curMuted, rcM, errM, rcMu, errMu, dbVal);
+        bool applyOk = ApplyHwVolumeUnlocked(snap, curPct, muteChanged, curMuted, rcM, errM, rcMu, errMu, dbVal);
         int fatalErr = 0;
         bool firstDisc = false;
         bool shouldEmit = false;
@@ -2600,8 +2602,10 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
     }
     g_ff.av_dict_set(&opts, "reconnect", "1", 0);
     g_ff.av_dict_set(&opts, "reconnect_streamed", "1", 0);
-    g_ff.av_dict_set(&opts, "reconnect_delay_max", "1", 0);
-    g_ff.av_dict_set(&opts, "rw_timeout", "3000000", 0);
+    g_ff.av_dict_set(&opts, "reconnect_at_eof", "1", 0);
+    g_ff.av_dict_set(&opts, "reconnect_on_network_error", "1", 0);
+    g_ff.av_dict_set(&opts, "reconnect_delay_max", "2", 0);
+    g_ff.av_dict_set(&opts, "rw_timeout", "10000000", 0);
 
     int rc = g_ff.avformat_open_input(&fmt, url.c_str(), nullptr, &opts);
     g_ff.av_dict_free(&opts);
@@ -3031,7 +3035,8 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
             int rM = UsbControl(fd, 0x21, 0x01, 0x0200, fuIdx, vbuf, 2, 80);
             int mErr = (rM < 0) ? errno : 0;
             int rL = -1, rR = -1;
-            if (rM >= 0 || mErr == EPIPE) {
+            const bool needChVol = isComtrue ? (rM < 0 && mErr == EPIPE) : (rM >= 0 || mErr == EPIPE);
+            if (needChVol) {
                 usleep(ctlDelayUs);
                 rL = UsbControl(fd, 0x21, 0x01, 0x0201, fuIdx, vbuf, 2, 80);
                 int lErr = (rL < 0) ? errno : 0;
@@ -3042,9 +3047,12 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
             }
             if (!shouldMute) {
                 usleep(ctlDelayUs);
-                UsbControl(fd, 0x21, 0x01, 0x0100, fuIdx, &muteByte, 1, 80);
-                UsbControl(fd, 0x21, 0x01, 0x0101, fuIdx, &muteByte, 1, 80);
-                UsbControl(fd, 0x21, 0x01, 0x0102, fuIdx, &muteByte, 1, 80);
+                int muRc = UsbControl(fd, 0x21, 0x01, 0x0100, fuIdx, &muteByte, 1, 80);
+                int muErr = (muRc < 0) ? errno : 0;
+                if (muRc < 0 && muErr == EPIPE) {
+                    UsbControl(fd, 0x21, 0x01, 0x0101, fuIdx, &muteByte, 1, 80);
+                    UsbControl(fd, 0x21, 0x01, 0x0102, fuIdx, &muteByte, 1, 80);
+                }
             }
             if (rM >= 0 || rL >= 0 || rR >= 0) {
                 g_st.volCurDb.store(dbVal);
@@ -3115,8 +3123,8 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
             g_direct.framesSent.store(static_cast<uint64_t>(std::max(0.0, startSec) * lockedSr));
         }
 
-        // Ring buffer ~0.6s capacity (clamped 256KB..2MB, strictly aligned to frameBytes)
-        const size_t ringCapRaw = std::min<size_t>(2 * 1024 * 1024, std::max<size_t>(256 * 1024, static_cast<size_t>(lockedSr) * frameBytes * 6 / 10));
+        // Ring buffer ~3.0s capacity (clamped 512KB..6MB, strictly aligned to frameBytes)
+        const size_t ringCapRaw = std::min<size_t>(6 * 1024 * 1024, std::max<size_t>(512 * 1024, static_cast<size_t>(lockedSr) * frameBytes * 3));
         const size_t ringCap = (ringCapRaw / frameBytes) * frameBytes;
         g_direct.ring.Reset(ringCap, frameBytes);
 
@@ -3227,6 +3235,9 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
                         if (!g_direct.loopFile.load()) g_direct.ring.SetEof();
                         continue;
                     }
+                    if (g_direct.generation.load() == myGen) {
+                        g_direct.decReadErrCount.fetch_add(1);
+                    }
                     consecReadErr++;
                     if (consecReadErr > 50) {
                         decFailed.store(true);
@@ -3260,8 +3271,8 @@ void DirectPlaybackWorker(int myGen, std::string url, std::string headersJson, d
             }
         });
 
-        // Prebuffer ~80ms (or EOF for very short tracks) before submitting ISO stream
-        const size_t targetPrebuf = static_cast<size_t>(lockedSr) * frameBytes * 8 / 100;
+        // Prebuffer ~120ms (or EOF for very short tracks) before submitting ISO stream
+        const size_t targetPrebuf = static_cast<size_t>(lockedSr) * frameBytes * 12 / 100;
         for (int wait = 0; wait < 250 && !aborted(); wait++) {
             if (g_direct.ring.Available() >= targetPrebuf || g_direct.ring.IsEof()) break;
             usleep(10000);
@@ -5050,6 +5061,8 @@ napi_value GetDirectStatus(napi_env env, napi_callback_info) {
       << ",\"lastIsoReqLen\":" << g_direct.lastIsoReqLen.load()
       << ",\"zeroFillPkts\":" << g_direct.zeroFillPkts.load()
       << ",\"decFramesDecoded\":" << g_direct.decFramesDecoded.load()
+      << ",\"decReadErrCount\":" << g_direct.decReadErrCount.load()
+      << ",\"ringAvailBytes\":" << g_direct.ring.Available()
       << ",\"pcmPeakAbs\":" << g_direct.pcmPeakAbs.load()
       << ",\"underruns\":" << g_direct.underruns.load()
       << ",\"hwVolumeDb\":" << (curRc >= 0 ? std::to_string(static_cast<double>(curDb) / 256.0) : "null")
